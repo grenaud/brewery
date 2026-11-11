@@ -1,0 +1,14 @@
+# local data, scratch and research clones (not part of the source tree)
+/data/
+/work/
+/third_party/
+/build*/
+
+# build artifacts and local session notes
+__pycache__/
+*.pyc
+*.o
+/tools/oracle/oracle
+/tools/oracle/oracle-asan
+PROGRESS.md
+/claude.id

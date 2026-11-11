@@ -1,0 +1,326 @@
+# BreWeRY design (draft v0.1, 2026-10-21)
+
+BreWeRY is a `bwa aln`-style aligner for ancient DNA. Its FM-index is built over the RY alphabet
+(A,G → R; C,T → Y), so C→T and G→A deamination is invisible to the index search. Hits are then
+checked in DNA space against the 2-bit reference, where damage-compatible substitutions are scored with a
+damage model instead of as ordinary mismatches.
+
+Research behind the decisions below is in `docs/research/`.
+
+## 1. Requirements (decided with the user)
+
+1. **More damaged hits than bwa.** BreWeRY should map what `bwa aln -n 0.01 -o 2 -l 16500` maps, plus
+   the highly damaged fragments bwa misses because damage used up its difference budget. Exact bwa
+   equivalence is not the goal. Missing a few bwa hits, for example reads with real mutations, is
+   acceptable if rare (user, 2026-10-23). The exhaustive engine and `--bwa-compat` remain the
+   reference for measuring such losses. Lossy speed-ups are allowed when their loss is measured: caps,
+   smaller RY budgets, and long exact RY seeds, which are possible because damage does not break RY
+   matches.
+2. **Faster than that bwa command** (the long-term goal). SIMD and multithreading come after correctness.
+3. **Everything goes through the RY index.** There is no DNA or 3-letter fallback index.
+4. **Damage model:** a single constant probability δ for C→T and G→A. It does not depend on position and
+   uses no profiles for now. Ref T→read C and ref A→read G are never damage.
+5. **Input:** BAM/SAM/FASTQ(.gz) read from a path, `-` or `/dev/fd/N` in a single pass. A single BAM can
+   mix merged reads and paired-end reads. **Output:** SAM/BAM with bwa-style fields and tags, with the
+   input's aux tags passed through.
+6. C++17, GPLv3, vendored htslib, bwa code reused where it fits. Development uses rCRS, gargammel
+   simulations and leeHom merging. Full-genome (hg38) work starts only after the user approves it,
+   once mtDNA results are correct.
+7. **hg38 targets** (when approved): reads from 25 bp must be fast, and index memory may be slightly
+   above bwa's DNA index.
+
+## 2. Pipeline
+
+```
+brewery index ref.fa            -> ref.fa.{pac,ann,amb}   (bwa-compatible, via bwa's bntseq)
+                                   ref.fa.rybwt            (RY BWT + rank blocks)
+                                   ref.fa.rysa             (sampled suffix array)
+brewery aln [opts] ref.fa in1 [in2] > out.sam|bam    (single step: no .sai, so stdin/fd input works)
+```
+
+## 3. Index
+
+**Text.** Let F be the forward reference after bwa's N handling (runs of N become random bases and are
+recorded as holes in `.amb`, exactly as bwa does). The indexed text is
+`T = RY(F) · RY(revcomp(F)) · $`, with length 2n+1. With RY codes R=0 and Y=1, the RY value is the low
+bit of the 2-bit DNA code (A=0, C=1, G=2, T=3). Complementing a base flips the RY bit, so
+`RY(revcomp(F)) = reverse(not RY(F))`.
+
+**Same coordinates, different suffix order.** Text position i is the same in RY and DNA, but the RY
+suffix array is a different permutation. The RY index therefore carries its own sampled SA. No DNA
+FM-index is built; verification reads the 2-bit `.pac`.
+
+**BWT + rank.** The BWT is a 1-bit-per-symbol bitvector (1 = Y). The `$` row (`primary`) stores 0 and is
+corrected for in rank. It is stored in 64-byte cache-line blocks: a `uint64_t` count of Y symbols before
+the block, followed by 448 BWT bits. `rank1(i)` costs one cache line: count + popcount of at most 7
+words. `rank0(i) = i - rank1(i) - [primary < i]`. Ordering is `$ < R < Y`, with `C[R] = 1` and
+`C[Y] = 1 + #R`. Extending an interval `[k,l)` by both symbols costs two rank queries, as in
+`bwt_2occ4`.
+
+**SA sampling.** SA values are sampled at rows `i % s == 0`, as in bwa. s is configurable; the default
+is the densest power of 2 up to 32 whose samples fit in 64 MiB (1 for mtDNA, 16 for chr21, 32 for
+hg38), with 16 suggested for hg38 at about 3.2 GB of samples. `locate` walks LF to a sampled row, and
+each LF step is a single rank query because the alphabet is binary. Locate is RY's bottleneck on large
+genomes (`fast_search.md` §4.1, §6). Text-position sampling gains nothing at equal memory and was
+dropped. Batched, prefetched locate walks are about 5x faster per step.
+
+**Construction.** For 2n+1 < 2^31 (rCRS, bacteria, chromosomes), use SA-IS (bwa's `is.c`, MIT) on the
+byte-per-symbol RY text, then derive the BWT and SA samples. For human-size genomes (6.2e9 symbols;
+a full 64-bit SA would need 50 GB) there are two options for phase 3: bwa's `bwt_gen` fed a text that
+only uses symbols 0 and 1, then `bwt_cal_sa`-style sampling from the BWT; or a dedicated binary-alphabet
+BWT construction. Estimated human index size: RY BWT ≈ 0.9 GB, SA samples at s=32 ≈ 1.6 GB (64-bit),
+`.pac` ≈ 0.8 GB.
+
+**Strand/coordinates.** These follow `bwa_sa2pos` exactly (spec §1.6; `Reference::sa_to_fwd`).
+* Candidates that cross the F/RC junction are rejected, as bwa leaves such reads unmapped.
+* Candidates that cross a contig end are rejected. bwa prints them with flag 0x4.
+* Candidates over reference N holes are **not** rejected. As in bwa (and the oracle), they are scored
+  against the `.pac`'s pseudo-random bases and reported with XN.
+
+## 4. Search: a port of `bwt_match_gap` to RY
+
+Contract: `src/align/ry_search.hpp`. Spec: `docs/research/bwa_aln_spec.md` §3, §3.12.
+
+The read is encoded as 2-bit DNA plus N=4. As in bwa, the search string is `S = revcomp(read)`.
+S is searched backward in BWT(T) using its RY image (`code & 1`; N stays N). A hit in the rc(F) half
+is a forward-strand read (spec §1.6). Because T contains both strands, one search finds hits on both
+strands. The following were settled from the spec:
+
+* **Reporting window.** bwa reports this window, not every hit:
+  `{score ≤ s* + s_mm and diffs ≤ min(D, d*+1)}`, with top2b applied when more than `-R` hits share
+  the best score. BreWeRY reproduces the window in DNA space.
+  * d* is taken as the **max** diffs over best-score DNA hits. bwa's own d* depends on LIFO order, so
+    the max gives a window that contains bwa's.
+  * top2b: stop once the popped RY score exceeds s* while more than `-R` occurrences sit at s*.
+* **Not ported:** `gap_shadow`, a heuristic that can lose loci; duplicate loci are merged after
+  verification instead. The `max_entries` abort is kept only as a reported safety cap.
+* **Text mode** (implemented; on with `--bwa-compat` or an SA interval ≤ 4): once an entry's SA
+  interval is a single row, the search locates it and continues on the 2-bit text, counting the
+  transitions that count against the budget, and the D array's segments also break once none of the
+  rows of a small interval (at most 64/s rows) still matches in DNA. In RY a read
+  whose damage exceeds bwa's budget looks almost exact, so without this it is searched to the full RY
+  budget; with it, it is pruned as bwa's DNA D array prunes it (7-10x faster on damaged sets in compat
+  mode). It never changes a result. With the default scoring damage is free, and the extra locates pay
+  only when they are cheap: on rCRS (s = 1) text mode saves 25-45% of the CPU time, on chr21 (s = 16)
+  it costs more than it saves (docs/STATUS.md).
+* **Seed rule (`-l/-k`)** is applied to RY differences, which is a relaxation. aDNA runs use
+  `-l 16500` anyway.
+* **BWT construction:** bwa's `is` and `bwt_gen` build a binary {0,1} text unchanged (verified,
+  spec §1.7). hg38 RY takes 56 min and 1.75 GB RSS.
+
+* **D array (`bwt_cal_width`):** a lower bound on the differences needed for each remaining prefix.
+  Forward extension of `P[0..j]` is computed as backward extension of `revcomp(P[0..j])`, which is valid
+  because T is reverse-complement closed. So one BWT is enough, as in bwa 0.6+. The RY bound is weaker
+  than the DNA bound but still admissible.
+* **State:** the same as bwa's `gap_entry_t`: i, [k,l), n_mm, n_gapo, n_gape, n_ins, n_del, state M/I/D,
+  last_diff_pos. Entries are kept in a bucket priority queue keyed by score.
+* **Transitions:** the same as bwa. A mismatch has exactly one alternative symbol, the other RY letter;
+  an N in the read is a mismatch against both. A deletion branches over {R,Y}. The `-i` (no indel near the
+  ends), `-d` (`max_del_occ`), `-e`/GAPE mode, `-o` (max gap opens) and seed (`-l/-k`) rules are applied
+  exactly as bwa applies them.
+* **Budgets (Step 1, 2026-11-06).** Two budgets apply to every search path:
+  * the DNA budget `D = bwa_cal_maxdiff(L, 0.02, -n)`, bwa's, on the differences the path counts
+    (RY mismatches and gaps, plus the transitions text mode counts or row mode folds), which DNA
+    acceptance (§5.4) also uses unchanged;
+  * the **RY budget** `k_RY = min(D, bwa_cal_maxdiff(L, E, -n))` on the RY differences alone
+    (transversions, read Ns, gap opens and, in GAPE mode, extensions), with `E = --ry-err`
+    (default 0.005: `k_RY` = 1 below 30 bp, 2 for 30-87 bp, 3 for 88-164 bp; chosen on chr1 in
+    STATUS.md §6.6) or a fixed `--ry-maxdiff K`. It is pruned with the RY D array
+    (`bwt_cal_width`), and the window prune `min(D, d*+1)` is further capped by it.
+
+  A DNA alignment is therefore found iff its RY projection has at most `k_RY` differences (and it
+  fits D and bwa's other rules). The verifier and the oracle apply the same limit (`accept()`
+  and the banded DP take `ry_max_diff`; ORACLE.md P5), so exact equality validation still holds.
+  In RY, damage and every other transition are invisible: real reads rarely need more than 1-2
+  RY differences, while the backtracking cost grows steeply with the budget, above all for the
+  unmappable reads that are searched to it. `E = 0.02` gives `k_RY = D`, the old exhaustive
+  search, whose space contains bwa's (transitions vanish in RY); `--bwa-compat` keeps it unless
+  an `--ry-*` option is given. The mate rescue (Smith-Waterman, §7) is not limited by `k_RY`.
+  Reads lost to the budget are bwa hits with more than `k_RY` transversions/indels: rare for
+  ancient DNA against its own species, but a divergent reference (another species, a distant
+  haplogroup, a bacterial genus) needs a larger budget (STATUS.md §6.6, "Choosing --ry-err").
+* **Score units:** bwa penalties multiplied by 10 internally (s_mm=30, s_gapo=110, s_gape=40 by
+  default), so a damage penalty can sit between 0 and s_mm.
+* **RY score r is a lower bound on the DNA score S**, defined in §5.
+* **Stopping:**
+  * Pop states in increasing r. Stop when the popped r exceeds `best_S + s_mm`, where best_S is the best
+    DNA-verified score so far. This is the RY analogue of bwa's top2 rule, and it is admissible: no
+    unpopped state can yield a hit within one mismatch of the best.
+  * Also stop when the count of best-scoring hits exceeds `-R` (as bwa does), or the queue exceeds
+    `max_entries`.
+  * Verification is interleaved with the search, so best_S tightens as the search runs. A typical damaged
+    endogenous read (0 transversions) stops after exploring the r ≤ best_S + s_mm region: roughly an RY
+    exact search plus a 1-transversion search.
+* **Seed search (Step 2, `--search`, default `auto`; `src/align/scheme_search.hpp`).** Damage never
+  breaks an RY match, so an alignment with at most `e` RY differences leaves at least one of `e + 1`
+  pieces of S exactly matched (pigeonhole). The seed search runs strata `e = 0..min(k_RY, D)`; stratum
+  `e` cuts S into `e + 1` pieces, matches piece `i` exactly on the bidirectional RY index (FMD: T =
+  F.rc(F) is reverse-complement closed and RY complement is `1 - x`, so the rows of rc(W) are an
+  interval of the same index; one `occ2` call per extension), extends the alignment to the right end
+  of S and then to S[0] with mismatches, insertions and deletions under bwa's rules (gap opens and
+  extensions, no I next to D, `-i`/`-L` end margins, no deletion before S[0]), and skips alignments
+  in which a lower piece is exact (Columba-style redundancy elimination: every alignment is
+  enumerated once). Each locus (SA interval, n_ins, n_del) keeps the Pareto set of its (RY score,
+  RY differences) and is delivered in score order once the strata guarantee nothing cheaper can
+  follow, under the same window, d* and top2b rules as the backtracking search. It enumerates
+  exactly the backtracking search's admissible set and hands the verifier the same candidates, so
+  the output is identical (unit tests against the brute-force oracle and RySearcher; byte-identical
+  records on every rCRS set, chr21 and chr1, STATUS.md §6.7). `auto` uses it except with `-e`, an
+  active `-l` seed, `--hi-rows` (row mode is a filter of the backtracking queue) or `--bwa-compat`
+  (text mode with counted transitions prunes damaged reads in DNA during the backtracking, which the
+  seed search cannot: on damaged rCRS sets it was up to 35x slower), where backtracking runs; `--search backtrack` forces the port of `bwt_match_gap`, which stays the
+  reference. Text mode does not apply to the seed search (it is a lossless filter; the verifier
+  rejects the same rows). Exceptions to the identity: `--max-verify` (its sampling depends on the order of
+  equal-score hits, which differs between the engines), and `-m`: the seed search aborts after 16 nodes
+  per `-m` entry, which on RY-homopolymer references (gap placements multiply) can be reached where the
+  backtracking search completes; there it is also slower than backtracking. A zero penalty (`-M 0`, `-O 0`
+  or `-E 0`) disables the strata's early delivery and stops, correct but slower. Lossy piece layouts (`--seed-min-len`, `--seed-fixed`) and extra pieces
+  (`--seed-extra`) are measured in [SEEDS.md](SEEDS.md); they are off by default.
+
+## 5. Verification in DNA space
+
+For each RY hit (SA interval and path counters):
+
+1. **Locate** each row's text position. Every row is verified by default.
+   * **Batched locate (Step 3):** the rows of a hit are located 64 at a time with 16 interleaved LF walks
+     (`RyIndex::sa_batch`), each lane prefetching the rank block of its next step, so the cache misses of
+     the walks overlap; they are then verified in row order (results unchanged).
+   * A uniform sampling cap is **lossy**. On hg38, a 5000-candidate cap would leave 0.9–3.5% of
+     bwa-mapped endogenous reads unmapped (`fast_search.md` §4.5), which breaks the superset
+     requirement.
+   * **Lossless early stop (Step 3, default; `--full-counts` turns it off):** the search delivers hits in
+     RY-score order and a row's RY score bounds its DNA score from below, so once the next unverified
+     hit's RY score is at least the best DNA score s*, no candidate can beat s*. A read then stops
+     verifying (checked before every hit and after every locate batch) once its MAPQ is settled at 0 and
+     nothing printed but X0/X1 can change: c1 ≥ 2 with c1 > `--xa-hits` + 1 (no XA), or c1 = 1 with
+     `approx_mapq(1, c2) = 0` (about 180 window loci) and fewer than D window differences at the best
+     locus (so no equal-score representative can reach bwa's `n_mm == D → 25` case). Not for pair mates
+     with at most `--max-pair-occ` occurrences (sampe pairs every hit), with `-N` or `--bwa-compat`.
+     X0/X1 of a stopped read are the counts verified so far, and its primary is picked among the best
+     loci found.
+   * `--max-verify` stays only as an explicit, flagged, lossy option. It is never reached on rCRS.
+2. **Compare to the reference.**
+   * Ungapped hits: compare the read to `pac[p, p+L)`. With `x = ref ^ read` on 2-bit codes:
+     * `x == 0`: match.
+     * `x == 2`: transition. It is damage-compatible iff ref is C (C→T) or G (G→A); ref T→C and A→G
+       are non-damage transitions.
+     * `x ∈ {1,3}`: transversion.
+     * N in the read: non-damage mismatch, as in bwa.
+
+     This is branch-free: the read is packed once per read in both orientations (`PackedRead`) and
+     compared 32 bases per word against `Reference::word32` (XOR, lane masks, popcount; Step 3).
+   * The MD string, NM and the reference-N count of an alignment are computed only for the alignments
+     that are printed (`VerifyParams::with_md` off, `Verifier::fill_md`; Step 3): building MD for every
+     verified candidate had been the largest single cost of verification.
+   * Gapped hits: banded semi-global alignment (read global, reference local) in a window around p.
+     Band = max gap length; affine gaps; damage-aware substitution costs. This takes the role of
+     `bwa_refine_gapped`.
+3. **Score:**
+   `S = s_mm·n_other_mm + s_dmg·d + s_gapo·n_gapo + s_gape·n_gape`.
+   * d counts damage-compatible substitutions.
+   * n_other_mm counts transversions + non-damage transitions + N.
+   * `s_dmg = round(−10·log10(δ))` in internal ×10 units, i.e. phred-scaled. δ=0.3 gives s_dmg=5;
+     s_mm=30 corresponds to bwa's 3.
+   * Because {C→T, G→A} in reference orientation is closed under reverse complement, the constant-δ model
+     needs no strand bookkeeping. A position-dependent model would need read orientation (see
+     damage_models research, later).
+4. **Accept** if either rule holds. Both are O(1) table lookups precomputed per read length:
+   * (a) `n_other + d ≤ k` (bwa's own rule, with n_other = n_other_mm + n_gapo + n_gape in GAPE mode).
+     This guarantees the superset property (with `k_RY = D`; a smaller RY budget trades it, §4).
+   * (b) `n_other ≤ k` and `d ≤ d_max(m)`, where m = number of damageable reference sites in the
+     alignment (ref C aligned to read C/T, ref G aligned to read G/A). `d_max(m)` is the smallest x
+     with `P(Binomial(m, δ) > x) < fnr`. This is the binomial analogue of `bwa_cal_maxdiff`'s Poisson
+     tail and uses the same `-n` threshold. It is the "quick likelihood" and the rule that rescues highly
+     damaged fragments.
+
+   Both rules also require the alignment's RY differences to fit `k_RY` (§4).
+
+   Optional calibration tests on rule (b) (`--dmg-*`, off by default; `DamageRule` in scoring.hpp,
+   docs/CALIBRATION.md): a separate tail for `d_max` (`--dmg-fnr`), a minimum read length, a minimum of
+   `m − d` matched read C/G bases, and a multiple-testing test `N · p(d, m) ≤ α` with `N` the read's
+   RY-identical loci and `p` the chance that a random one passes as well; `--dmg-mapq` caps the MAPQ of
+   rule-(b)-only primaries at `phred(1 − exp(−N p))`. All are monotone in `(d, m)`, so the verifier's
+   Pareto DP stays exact.
+5. Duplicates (the same strand and position reached by several RY paths) are merged, keeping the best S.
+
+## 6. Hit selection, MAPQ and tags
+
+* **Best hit:** the lowest S, with ties broken at random (bwa uses `drand48`; we seed reproducibly).
+* **Counts:** c1 = number of hits at best S; c2 = number with `best_S < S ≤ best_S + s_mm`.
+* **MAPQ:** bwa's `bwa_approx_mapQ` on (c1, c2, n_mm vs k): 0 if c1 > 1, 25 if n_mm == k, 37 if
+  c2 == 0, otherwise `23 − log(c2)`. As in bwa, n_mm counts mismatches only (gaps excluded): all of them
+  with `--bwa-compat`, the non-damage ones by default.
+* **Tags:**
+  * XT:A U/R (M once mate rescue exists).
+  * X0 = c1; X1 = c2 (only if c1 ≤ R, as bwa).
+  * XM = all mismatches including damage (bwa-comparable); XO/XG gaps.
+  * NM/MD standard.
+  * YD:i = d (damage-compatible substitutions; BreWeRY-specific).
+* **`--bwa-compat`** sets s_dmg = s_mm and disables rule (b). BreWeRY should then reproduce bwa's hits.
+  This mode is the main correctness check of the RY engine against bwa.
+
+## 7. Paired-end reads
+
+Implemented (2026-10-24) with full `sampe` semantics (`align/pairing.hpp`, DEV.md §4.8): the mates are
+aligned independently, the insert size is inferred per batch (`infer_isize`), the best FR pair is
+chosen with sampe's pair score and MAPQ rules, flags, mate fields, TLEN, SM/AM are set, and unpaired
+ends are rescued by bwa's Smith-Waterman (`bwa_paired_sw`), whose scores are damage-aware by default
+(a C→T/G→A costs round(3·s_dmg/s_mm) instead of 3). `--bwa-compat` reproduces bwa sampe's records.
+* For aDNA, overlapping pairs are normally merged upstream (leeHom), so unmerged pairs are long inserts.
+* Damage on unmerged mates is C→T near each mate's 5' end. Under the constant-δ model this needs no
+  special handling.
+
+## 8. I/O, threads
+
+The I/O contracts (ReadSource, AlignmentWriter, AlnResult, AlnOptions) are specified in `docs/DEV.md`.
+The driver reads batches of read units and aligns them in a worker pool, with per-thread search state
+and no locks on the index. Output is written in input order.
+
+## 9. Correctness strategy
+
+1. **Unit tests per module:** rank/LF/locate against naive computations on random RY texts; SA-IS
+   against a naive sort; verification classification tables; banded alignment against a reference DP.
+2. **Exhaustive oracle on rCRS.** At 2 × 16.6 kb, a brute-force aligner that tries every reference
+   position with banded DNA alignment is cheap. It gives the exact set of acceptable alignments for each
+   read. Test that BreWeRY's RY search finds the oracle's best S (completeness) and the right c1/c2.
+3. **`--bwa-compat` vs bwa 0.7.17** on simulated rCRS reads: same mapped set and positions; differences
+   are reported and explained (random ties, bwa heuristics).
+4. **Superset check (default mode):** every read bwa maps, BreWeRY maps. Report the extra rescued reads
+   and how accurate they are against gargammel truth.
+5. **Accuracy and speed vs truth:** by damage level and length bin (`bench/run_rcrs.sh`).
+
+## 10. Performance roadmap (after correctness)
+
+1. Cache-line rank blocks, prefetching, and batched/interleaved search across reads to hide memory
+   latency.
+2. SIMD verification: XOR + classify + popcount over 2-bit packed windows with AVX2/AVX-512BW.
+3. Search schemes over a bidirectional RY index (FMD-style, since complement = bit flip), so that each
+   of the k mismatches is not explored from every position (see `fast_search.md`).
+4. Thread scaling, NUMA-friendly index loading (mmap), human-genome index construction.
+5. Revisit the damage model: position-dependent δ and library type.
+
+## 11. Open items
+
+* **Default δ calibration** (measured, decision pending: docs/CALIBRATION.md recommends keeping δ = 0.3 and
+  adding `--dmg-fnr 1e-4 --dmg-alpha 1e-3 --dmg-mapq`) on the gargammel datasets (none, ds medium, ds high, ss, extreme). The
+  oracle shows that at δ=0.3, rule (b) also accepts about 1.1% of bacterial reads and about 15% of NuMT
+  reads in the undamaged set (mtDNA-only reference). Damage tolerance trades directly against
+  specificity, and the trade worsens with genome size: against hg38 chr21, 8.5% of bacterial and
+  random reads map (85% of those under 30 bp, about 7 damage events each; docs/STATUS.md §5).
+* **MAPQ's "n_mm == max_diff → 25" rule.** bwa compares mismatches only, gaps excluded. Default mode
+  uses non-damage mismatches, and `--bwa-compat` uses all mismatches.
+* **Performance on hg38** (`fast_search.md` §7): the current engine is the RY port of bwa's
+  backtracking and is projected to be 4–1900x slower than bwa on hg38. The path to beating bwa:
+  1. stratified minU search schemes over the free bidirectional (FMD) RY index;
+  2. an edit-distance search with bwa's constraints at near-Hamming cost (the gating item);
+  3. batched locate, the lossless early stop, and threads.
+
+  The backtracking engine stays as the reference implementation and the `--bwa-compat` oracle.
+* **User decisions pending** (`fast_search.md` §8):
+  * adopting the "hi-plane", one DNA bit per RY row (772 MB for hg38): approved for trial and implemented as
+    the optional `<prefix>.ryhi` and `brewery aln --hi-rows` (off by default; [HIPLANE.md](HIPLANE.md));
+  * the memory budget, which sets s;
+  * the shortest read length that must be fast on hg38;
+  * whether hg38-scale speed is a near-term target.
+* Exact bwa behaviours to mirror (holes, contig-spanning reads, trimming `-q`, `-B`, `-I`, XA/`-n` in
+  samse): see `bwa_aln_spec.md`.

@@ -1,0 +1,16 @@
+diff --git a/src/fragSim.cpp b/src/fragSim.cpp
+index fcf5381..bd84637 100644
+--- a/src/fragSim.cpp
++++ b/src/fragSim.cpp
+@@ -1412,9 +1412,9 @@ int main (int argc, char *argv[]) {
+ 				}else{//need to circularize
+ 				    string temp1=genome->fetchSeq(&faidxForName,
+ 								  coord-chrFound[i].startIndexChr-distFromEnd,
+-								  chrFound[i].endIndexChr-(coord-distFromEnd));
++								  chrFound[i].endIndexChr-(coord-distFromEnd)+1);//BreWeRY patch: endIndexChr is inclusive, +1 keeps the last base of the circular contig
+ 
+-				    int l2= (length+2*distFromEnd-(chrFound[i].endIndexChr-(coord-distFromEnd)));
++				    int l2= (length+2*distFromEnd-(chrFound[i].endIndexChr-(coord-distFromEnd)+1));
+ 				    
+ 				    string temp2=genome->fetchSeq(&faidxForName,
+ 				     				  0,

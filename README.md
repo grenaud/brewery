@@ -1,0 +1,128 @@
+# BreWeRY
+
+BreWeRY is a `bwa aln`-style short-read aligner for ancient DNA. Its FM-index is built over the two-letter
+RY alphabet: A,G → R and C,T → Y, which is the low bit of the 2-bit code. Under this alphabet, C→T and G→A
+deamination is invisible to the backward search. Candidate hits are then verified in DNA space against the
+2-bit reference. Substitutions that damage can explain are scored with a constant C→T / G→A damage
+probability; all other substitutions are scored as ordinary mismatches.
+
+Goals:
+
+- Find every hit that `bwa aln -n 0.01 -o 2 -l 16500` finds.
+- Also rescue highly damaged fragments.
+- Be faster than that bwa command.
+
+BreWeRY runs in a single pass: it reads BAM/SAM/CRAM/FASTQ(.gz) from a file, `-` or `/dev/fd/N` and writes
+SAM/BAM directly, with no `.sai` step. A single input BAM may mix merged reads and paired-end reads, as
+leeHom writes them. Aux tags (XI/YI/XJ/YJ, FF, RG, ZQ, ...) and the QC-fail/duplicate flags are passed
+through, and output records are written in input order.
+
+**Status:** `brewery index`, the single-end engine and bwa sampe's paired-end logic work. On rCRS
+simulations the engine equals an exact oracle, and `--bwa-compat` reproduces `bwa aln` + `samse`/`sampe`
+record by record up to documented bwa quirks. With bwa's aDNA settings (`--adna`) BreWeRY rescues damaged
+reads bwa misses and is faster than bwa: on simulated hg38 chr1 sets it places 85.3% of the endogenous
+reads correctly against bwa's 75.1% at 0.38x bwa's CPU time (`--fast`: 0.25x), on rCRS 0.34x and on chr21
+0.52x ([docs/STEPS.md](docs/STEPS.md)). Its own RY difference budget gives up a few bwa hits with several
+transversions or indels (0-0.1% of bwa's correctly placed reads). Open issues: the damage rule maps more
+decoy reads than bwa (chr1: 1,700 bacterial/random reads at MAPQ ≥ 25 against bwa's 388; calibration
+options in docs/CALIBRATION.md), mtDNA reads across the origin stay unmapped, and hg38 is untested. Details: [docs/STATUS.md](docs/STATUS.md).
+
+## Build
+
+Requirements:
+
+- CMake ≥ 3.16
+- a C++17 compiler (gcc ≥ 9 or clang ≥ 10)
+- make
+- zlib, libbz2 and liblzma development headers
+
+htslib 1.24 is vendored in `deps/htslib` and built statically (see `deps/README.md`); the bwa 0.7.17
+files `brewery index` uses are vendored in `deps/bwa` (see `deps/bwa/README.md`).
+
+```sh
+cmake -S . -B build                  # Release (-O3) by default
+cmake --build build -j8
+(cd build && ctest)                  # CMake >= 3.20 also accepts: ctest --test-dir build
+./build/brewery version
+```
+
+Options:
+
+- `-DBREWERY_NATIVE=ON` adds `-march=native`; otherwise x86-64 builds use `-mpopcnt`
+  (`-DBREWERY_POPCNT=OFF` to drop it).
+- `-DCMAKE_BUILD_TYPE=ASan` builds with AddressSanitizer + LeakSanitizer + UBSan.
+- `-DCMAKE_BUILD_TYPE=UBSan` builds with UBSan only.
+- `Debug` and `RelWithDebInfo` work as usual.
+
+## Usage
+
+```sh
+brewery index ref.fa                 # ref.fa.{pac,ann,amb} (as bwa index) + ref.fa.{rybwt,rysa,ryhi}
+brewery index -p idx/rCRS rCRS.fa    # any prefix
+brewery aln [options] <idxbase> <in1> [in2] > out.sam
+brewery aln --adna -t 0 -f out.bam ref.fa leeHom_output.bam   # aDNA settings (-n 0.01 -o 2 -l 16500), all cores
+brewery aln --fast -t 0 -f out.bam ref.fa leeHom_output.bam   # 4x faster than bwa aln on hg38 chr1
+brewery aln --sensitive -t 0 -f out.bam ref.fa in.bam          # more RY differences, about bwa's CPU time
+samtools view -u raw.bam | brewery aln --adna ref.fa - > out.sam              # any one-shot stream
+brewery aln --adna ref.fa reads_r1.fq.gz reads_r2.fq.gz > out.sam             # two-file paired FASTQ
+brewery aln --bwa-compat -n 0.01 -o 2 -l 16500 ref.fa in.bam > out.sam        # bwa aln + samse/sampe's records
+```
+
+**Modes.** One flag replaces bwa's aDNA incantation (explicit options override a mode's settings):
+
+| mode | settings | hg38 chr1 sets: CPU vs `bwa aln -n 0.01 -o 2 -l 16500` | endogenous reads placed correctly (bwa: 21,312) | decoys at MAPQ ≥ 25 (bwa: 388) |
+|---|---|---:|---:|---:|
+| `--adna` | `-n 0.01 -o 2 -l 16500` | 0.38x | 24,216 | 1,700 |
+| `--fast` | `--adna` with `-n 0.02` | 0.25x | 24,216 | 1,033 |
+| `--fast --seed-min-len 16` | | 0.19x | 24,204 | 485 |
+| `--sensitive` | `--adna` with `--ry-err 0.01` | 0.87x | 24,218 | 1,584 |
+
+(15,000-molecule subsample of each of four damage levels, 62,137 reads; docs/STEPS.md, Step 3. On the
+chr21 and rCRS sets `--fast` places 0.1% fewer reads than `--adna` and `--sensitive` up to 0.1% more.)
+Without a mode, BreWeRY uses `--adna` (`-n 0.01 -o 2 -l 16500`) on every core (`-t 0`). `--bwa-defaults` gives
+bwa aln's generic settings (`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
+
+`brewery aln` options:
+
+- **bwa aln letters**, with the same meanings and defaults as bwa 0.7.17 (except `-m`, see Search):
+  `-n -o -e -i -d -l -k -m -t -M -O -E -R -N -q -I -B -L -Y`. Like bwa, the default is `-n 0.04`. Ancient-DNA runs normally use
+  `-n 0.01 -o 2 -l 16500`, which `--adna` sets. `-t 0` uses every core.
+- **Output:** `-f/--out FILE` with `--sam`, `--bam` or `--ubam`. A file name ending in `.bam` selects BAM.
+- **Input:** `-p` reads an interleaved FASTQ. Merged/single reads and mate pairs (adjacent 0x1 records
+  of a BAM, two FASTQ files or `-p`) can be mixed; pairs get bwa sampe's treatment.
+- **Pairs** (bwa sampe, computed per batch of `--batch-size` units, default 262,144 as sampe):
+  insert-size inference, FR pairing with sampe's pair MAPQ, proper-pair flag, RNEXT/PNEXT/TLEN, SM/AM,
+  and the Smith-Waterman mate rescue (`XT:A:M`; damage-aware scores unless `--bwa-compat`). sampe's
+  options are long options here: `--max-insert` (`-a`), `--max-pair-occ` (`-o`), `--ap-prior` (`-c`),
+  `--xa-hits` (`-n`), `--xa-hits-disc` (`-N`), `--no-mate-sw` (`-s`), `--force-isize` (`-A`).
+- **Read group:** `-r '@RG\tID:..'`.
+- **Damage:** `--damage P` sets the constant C→T / G→A probability. The default of 0.3 is provisional.
+  `--bwa-compat` scores damage like any mismatch, to reproduce bwa's hits. The `YD:i` tag counts the
+  substitutions explained by damage. `--dmg-fnr`, `--dmg-min-len`, `--dmg-min-info`, `--dmg-alpha` and
+  `--dmg-mapq` calibrate the damage acceptance rule; they are off by default, and docs/CALIBRATION.md
+  measures them and proposes presets (recommended: `--dmg-fnr 1e-4 --dmg-alpha 1e-3 --dmg-mapq`).
+- **Search:** `-m` defaults to 8,000,000 (bwa: 2,000,000), because the RY search queues more entries than
+  bwa's for the same reads. A read whose MAPQ is settled at 0 with no XA to print stops verifying candidates
+  (lossless for position class, CIGAR and MAPQ; its X0/X1 then count the hits verified so far);
+  `--full-counts` verifies every candidate for exact X0/X1 (implied by `--bwa-compat`). `--max-verify N` caps the candidate positions verified per read (default 0:
+  all; a cap makes X0/X1 estimates and can miss the best hit of an RY-repetitive read). `--text-mode
+  auto|on|off` never changes results with `-l` at least the read length (seeding off, as in aDNA runs;
+  with seeding, rarely, docs/HIPLANE.md §3.1); auto turns it on where it pays; it is off with `-e`. `--hi-rows T` (row mode,
+  off by default) filters SA intervals of at most T rows with the index's hi-plane; it never changes
+  results, has no effect with `-e` or on reads longer than `-l`, and pays only with `--bwa-compat` on
+  large references (docs/HIPLANE.md). The `.ryhi` records the `.pac` it belongs to; a plane from before
+  2026-10-30 (version 1) must be re-added with `--add-hi-plane`.
+- **`brewery index`:** `-p PREFIX`, `-a auto|is|bwtsw`, `-s` SA interval (default: the densest up to 32
+  whose samples fit in 64 MiB, i.e. 1 for mtDNA, 16 for hg38 chr21, 32 for hg38). The hi-plane `.ryhi`
+  (2 bits per reference base) is written by default; `--no-hi-plane` skips it and `--add-hi-plane PREFIX`
+  adds it to an existing index.
+
+`brewery aln --help` lists everything.
+
+Developer documentation (layout, module contracts, tests) is in [docs/DEV.md](docs/DEV.md). The algorithm
+design is in [docs/DESIGN.md](docs/DESIGN.md).
+
+## License
+
+GPLv3. See [LICENSE](LICENSE). The vendored htslib is MIT/BSD licensed (`deps/htslib/LICENSE`); the
+vendored bwa files are GPLv3 / MIT (`deps/bwa/README.md`).

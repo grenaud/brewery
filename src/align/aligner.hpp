@@ -1,0 +1,37 @@
+// Interface between the `brewery aln` driver and the alignment engine.
+//
+// The driver reads a batch of ReadUnits, calls align_batch() once, then writes
+// results[i] for units[i] in order. An implementation may use opt.n_threads
+// threads internally but must return only when the whole batch is done.
+#pragma once
+
+#include "align/options.hpp"
+#include "align/types.hpp"
+#include "io/read.hpp"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace brewery {
+
+class Aligner {
+public:
+    virtual ~Aligner() = default;
+
+    /// Reference sequences in index order (written as @SQ lines; tid = position).
+    virtual const std::vector<RefSeq>& references() const = 0;
+
+    /// Aligns every unit; on return results.size() == units.size().
+    virtual void align_batch(const std::vector<ReadUnit>& units, std::vector<UnitResult>& results) = 0;
+
+    /// Logs the engine's own end-of-run statistics (called once by the driver).
+    virtual void log_summary() const {}
+};
+
+/// Loads the index named by `prefix` (<prefix>.pac/.ann/.amb/.rybwt/.rysa, written by
+/// `brewery index`) and returns the engine (align/engine.hpp). Throws brewery::Error if
+/// the index is missing or inconsistent.
+std::unique_ptr<Aligner> make_aligner(const std::string& prefix, const AlnOptions& opt);
+
+}  // namespace brewery
