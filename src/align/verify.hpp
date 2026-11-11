@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace brewery {
@@ -121,24 +122,22 @@ bool better_representative(const DnaAln& a, const DnaAln& b, int len);
 /// DP. The engine keeps one per worker and clears it for every read; a damaged read that the
 /// positional model rejects reaches the same locus through many gapped RY paths.
 struct GappedRejects {
-    struct Window {
-        int64_t pos, end;
-        bool reverse;
-    };
-    std::vector<Window> windows;
-    void clear() { windows.clear(); }
+    /// window start (2 * pos + reverse) -> the furthest rejected end at that start. A hash map:
+    /// a rejected read can collect 10^5 windows, which a linear scan made quadratic.
+    std::unordered_map<int64_t, int64_t> ends;
+    void clear() {
+        // clear() writes every bucket: after a read with many windows, give the table back.
+        if (ends.bucket_count() > 4096) std::unordered_map<int64_t, int64_t>().swap(ends);
+        else ends.clear();
+    }
+    static int64_t key(bool reverse, int64_t pos) { return 2 * pos + (reverse ? 1 : 0); }
     bool covers(bool reverse, int64_t pos, int64_t end) const {
-        for (const Window& w : windows)
-            if (w.reverse == reverse && w.pos == pos && end <= w.end) return true;
-        return false;
+        const auto it = ends.find(key(reverse, pos));
+        return it != ends.end() && end <= it->second;
     }
     void add(bool reverse, int64_t pos, int64_t end) {
-        for (Window& w : windows)
-            if (w.reverse == reverse && w.pos == pos) {
-                w.end = std::max(w.end, end);
-                return;
-            }
-        windows.push_back({pos, end, reverse});
+        const auto r = ends.emplace(key(reverse, pos), end);
+        if (!r.second) r.first->second = std::max(r.first->second, end);
     }
 };
 
