@@ -257,7 +257,9 @@ before). With `--damage-decay λ > 0`:
   verifier maps a forward-strand offset k of a reverse-strand hit to read position L−1−k and
   complements the base; the banded DP and the oracle already work in read orientation. A
   damageable site whose read base is C/T is a **C→T site** (target C), one whose read base is A/G
-  a **G→A site** (target G). Position i of a read of length L (after `-q` trimming):
+  a **G→A site** (target G). Position i of a read of length L as sequenced (`-q` trims bases,
+  not the molecule: a trimmed read keeps the curves of its full length, so its 3' curve still
+  starts at its last sequenced base):
 
   | read type (from `ReadKind`) | library | C→T rate | G→A rate |
   |---|---|---|---|
@@ -266,6 +268,13 @@ before). With `--damage-decay λ > 0`:
   | mate 1 or mate 2 of a pair, and lone mates (only their own 5' end is a molecule end) | ds | f(i) | floor |
   | mate 1 | ss | f(i) | floor |
   | mate 2 (the copy strand, read from the molecule's 3' end) | ss | floor | f(i) |
+
+  The read type comes from the input: BAM flags (0x40/0x80 without 0x1 make a lone mate),
+  `-p` / two FASTQ files (mates), and the merged/trimmed name prefixes. A plain single-end FASTQ
+  record is a both-ends read even when its name ends in `/1` or `/2` (the suffix is stripped for
+  output only): single-end aDNA reads are normally adapter-trimmed through the molecule's 3' end.
+  An R1-only file of a paired library should be given as BAM with its flags, or the 3' G→A boost
+  treated as known to be wrong for it.
 
 * **Score.** A damage event at read position i costs `min(s_mm, round(−10·log10 δ(i)))` (internal
   units; δ = 0.3 → 5, 0.01 → 20, below 0.001 → 30 = s_mm). Non-damage differences are scored as
@@ -280,7 +289,18 @@ before). With `--damage-decay λ > 0`:
   (`rule_b_needs_tail`); a per-read cap `k_cap` (the largest d whose tail over *every* non-N read
   position is ≥ fnr) rejects larger d without it. With a flat rate (`floor = δ_end`) the tail is
   the binomial tail, i.e. the constant rule (unit test). The `--dmg-*` knobs keep their (d, m)
-  tests; rule (a), the RY budget, MAPQ and the window are unchanged.
+  tests; rule (a), the RY budget and the window are unchanged. The threshold from `-n` is bwa's C
+  float (`rule_b_fnr`), in both models, as in the oracle.
+* **MAPQ cap.** bwa's MAPQ counts loci in score classes (c1 at s*, c2 in the window). Per-position
+  costs split loci that the constant model ties by as little as one unit: two loci differing only
+  in whether a C→T sits at read position 3 or 4 cost 10 and 11 at λ = 0.3, a likelihood ratio of
+  1.26, yet c1 = 1, c2 = 1 gives MAPQ 23. With the positional model the MAPQ is therefore capped by
+  the phred-scaled posterior error of the best locus among the window loci:
+  `q ≤ round(10·log10(1 + 1/R))`, `R = Σ 10^(−(S_w − s*)/10)` over the other window loci, S_w a
+  locus's lowest in-window score (summed by S_w − s* in increasing order; the oracle computes the
+  same sum). The near-tie above gets 4; a locus one mismatch worse (ΔS = 30) leaves bwa's value
+  (cap 30 > 23). The cap only lowers MAPQ, and only when c1 = 1 and c2 > 0 (`report()`; test
+  `align.engine.positional_mapq_near_ties`). The constant model is unchanged.
 * **Gapped DP.** Substitution costs are per read row. The exact rule-(b) pass keeps, per cell, the
   Pareto set of labels (d, m, damage score, tail vector `P(X ≥ t)`, t ≤ k_cap) under componentwise
   dominance, which is exact because the tail recurrence is monotone in the tail vector (also in
@@ -288,7 +308,12 @@ before). With `--damage-decay λ > 0`:
   the exact path; identical labels keep the first predecessor in the canonical traceback order, and
   ties at the end are resolved by comparing gap placements. A pre-check (fewest damage events of an
   alignment within the budget, a counting DP) rejects windows where that minimum exceeds k_cap and
-  marks the cells the Pareto pass can skip. Insertions are not shifted left afterwards (that would
+  marks the cells the Pareto pass can skip. Before any DP, when rule (a) is out of reach (more than
+  D unit differences), two bounds reject a window that rule (b) cannot accept: the unit-cost
+  bound `d + n_other > D + k_cap` (bit-parallel), then one DP without counting layers with damage
+  costing D+1 and every other difference 1, whose minimum must be at most `(D+1)·k_cap + D`
+  (every alignment with `n_other ≤ D` and `d ≤ k_cap` is below it). Both are exact (unit tests
+  against exhaustive enumeration). Insertions are not shifted left afterwards (that would
   move an aligned base to another read position and change its cost); deletions are.
 * **Pairs.** The Smith-Waterman mate rescue keeps its single damage score (round(3·s_dmg/s_mm)
   from `--damage`); the rescued mate's YD counts are reported as before.
@@ -308,6 +333,10 @@ before). With `--damage-decay λ > 0`:
   (126k, `-t 8`) CPU 2.2 s (constant) → 29.8 s (`--damage-decay 0.3`), 13.9 s (`--damage 0.5
   --damage-decay 0.1 --damage-floor 0.03`); mapped 97,065 → 78,153 / 96,232 (mapped, not correct:
   the choice of λ, δ_end and floor is for calibration on chr1/hg38 with truth).
+* **Review fixes (2026-11-11, after bb8b40a).** MAPQ cap (above); `-q` keeps the full-length curves;
+  rule (b)'s `-n` threshold is a float in the engine as in the oracle; `--ss-library` /
+  `--damage-floor` without `--damage-decay`, and the three options with `--bwa-compat`, log a
+  warning that they are ignored; the two cheap rejection bounds above. Speed is in STATUS.md.
 
 ## 6. Hit selection, MAPQ and tags
 

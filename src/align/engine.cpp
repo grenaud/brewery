@@ -178,6 +178,7 @@ EngineStats& EngineStats::operator+=(const EngineStats& o) {
     aborted += o.aborted;
     sampled += o.sampled;
     early_stops += o.early_stops;
+    window_queries += o.window_queries;
     verified += o.verified;
     popped += o.popped;
     located += o.located;
@@ -217,6 +218,13 @@ struct Locus {
     DnaAln aln;           ///< representative: the best of its verified alignments
     VerifySource src;     ///< how `aln` was verified
     double weight = 1.0;  ///< loci it stands for: > 1 only when its RY hit was sampled
+    /// The widest gapped window verified at the locus (all of them start at the locus, so it holds
+    /// every alignment of the others), for report()'s window query; has_wide false: none.
+    VerifySource wide;
+    bool has_wide = false;
+    /// report()'s window query on `wide` (Engine::Impl::window_query): -1 not run, INT_MAX no
+    /// accepted alignment in the window, else the lowest score of one.
+    int wq_score = -1;
     /// Pareto frontier of (score, window differences) over every verified alignment of the
     /// locus: the locus is in the reporting window if any of them is (ORACLE.md §2.7).
     std::vector<std::pair<int, int>> frontier;
@@ -284,6 +292,7 @@ struct Engine::Impl {
         bool sampled = false;
         Rng rng;
         std::vector<uint32_t> best, window, xa;
+        std::vector<double> n_by_delta;  ///< report(): window loci by score difference (positional MAPQ cap)
         std::vector<uint8_t> mate_fwd, mate_rc, ref_window;  ///< pair pass scratch
         DnaAln realn;
         std::vector<uint64_t> rows;  ///< the candidate rows of a row-mode hit
@@ -297,12 +306,15 @@ struct Engine::Impl {
     template <class Fn>
     void parallel_chunks(size_t n_items, Fn&& fn);
     void align_read(Worker& w, const Read& read, AlnResult& out, MateState* mate = nullptr);
-    DamageRule damage_rule(const Worker& w, int len, DamageEnds ends) const;
+    DamageRule damage_rule(const Worker& w, int len, int full_len, DamageEnds ends) const;
     void on_hit(Worker& w, const RyHit& h, int len, int max_diff, int ry_max_diff, const DamageRule& damage,
                 SearchControl& ctl);
     void add_alignment(Worker& w, int len, double weight, const VerifySource& src, SearchControl& ctl);
     bool outcome_settled(Worker& w, int ry_score, int max_diff, SearchControl& ctl);
-    void report(Worker& w, int len, int full_len, int max_diff, const DamageRule& damage, const SearchControl& ctl,
+    int window_score(Worker& w, Locus& l, int len, int max_diff, int ry_max_diff, const DamageRule& damage,
+                     int max_score, int max_n_diff);
+    void report(Worker& w, int len, int full_len, int max_diff, int ry_max_diff, const DamageRule& damage,
+                const SearchControl& ctl,
                 AlnResult& out, MateState* mate);
     void infer_insert_size_of_batch(size_t n_pairs);
     void pair_unit(Worker& w, const ReadUnit& u, MateState* m, UnitResult& res);
@@ -400,7 +412,7 @@ Engine::Impl::Impl(const std::string& prefix, const AlnOptions& o)
       scoring(ScoringParams::from_options(o)),
       search(search_params(o, scoring, index.sa_interval())),
       verifier(ref, verify_params(o, scoring)),
-      budget(o.damage, o.dmg_fnr > 0.0 ? o.dmg_fnr : o.fnr, 512),
+      budget(o.damage, rule_b_fnr(o), 512),
       damage_model(DamageModel::from_options(o, scoring)),
       // Not in non-GAPE mode (-e), where the DP turns a gapped path into alignments the search
       // cannot reach, which pruning the path by its counted transitions would lose (HIPLANE.md §3).
@@ -529,7 +541,7 @@ void Engine::Impl::align_read(Worker& w, const Read& read, AlnResult& out, MateS
     DamageEnds ends = DamageEnds::Both;
     if (read.kind == ReadKind::Mate1 || (read.kind == ReadKind::Single && read.lone_mate == 1)) ends = DamageEnds::Mate1;
     if (read.kind == ReadKind::Mate2 || (read.kind == ReadKind::Single && read.lone_mate == 2)) ends = DamageEnds::Mate2;
-    const DamageRule damage = damage_rule(w, len, ends);
+    const DamageRule damage = damage_rule(w, len, full_len, ends);
     if (mate) mate->damage = damage;
 
     SearchControl ctl;
@@ -568,18 +580,18 @@ void Engine::Impl::align_read(Worker& w, const Read& read, AlnResult& out, MateS
     w.stats.too_many_n += ss.end == SearchEnd::TooManyN;
     w.stats.sampled += w.sampled;
     w.stats.early_stops += w.stopped_early;
-    if (w.n_loci > 0) report(w, len, full_len, max_diff, damage, ctl, out, mate);
+    if (w.n_loci > 0) report(w, len, full_len, max_diff, ry_max_diff, damage, ctl, out, mate);
 }
 
 // The read's rule (b) test (DamageRule, docs/CALIBRATION.md §2): d <= d_max(m) and the --dmg-*
 // knobs. N, the number of loci RY-identical to the read, is the size of the read's exact RY
 // interval: one backward pass of len rank queries, only with --dmg-alpha or --dmg-mapq.
-DamageRule Engine::Impl::damage_rule(const Worker& w, int len, DamageEnds ends) const {
+DamageRule Engine::Impl::damage_rule(const Worker& w, int len, int full_len, DamageEnds ends) const {
     DamageRule r(budget);
     if (damage_model.positional())
-        r.set_positional(damage_model.profile(ends, len),
-                         opt.dmg_fnr > 0.0 ? opt.dmg_fnr : opt.fnr > 0.0 ? opt.fnr : DamageBudget::kDefaultFnr,
-                         w.read.data(), len);
+        // The curves measure distances on the read as sequenced (full_len): -q trims bases, not
+        // the molecule, so a 3' curve still starts at the read's real 3' end.
+        r.set_positional(damage_model.profile(ends, full_len), rule_b_fnr(opt), w.read.data(), len);
     if (scoring.bwa_compat || len < opt.dmg_min_len) {
         r.disable();
         return r;
@@ -724,6 +736,8 @@ void Engine::Impl::add_alignment(Worker& w, int len, double weight, const Verify
         locus->aln = std::move(a);
         locus->src = src;
         locus->weight = weight;
+        locus->has_wide = false;
+        locus->wq_score = -1;
     } else {
         locus = &w.loci[it->second];
         old_score = locus->aln.score;
@@ -734,6 +748,10 @@ void Engine::Impl::add_alignment(Worker& w, int len, double weight, const Verify
         }
     }
     locus->add_to_frontier(score, n_diff);
+    if (src.gapped || src.n_ins != src.n_del) {
+        if (!locus->has_wide || src.n_del - src.n_ins > locus->wide.n_del - locus->wide.n_ins) locus->wide = src;
+        locus->has_wide = true;
+    }
 
     if (score < ctl.best_score) {
         ctl.best_score = score;
@@ -746,9 +764,61 @@ void Engine::Impl::add_alignment(Worker& w, int len, double weight, const Verify
     ctl.best_count = static_cast<int64_t>(std::llround(w.best_weight));
 }
 
+// The lowest score of an accepted alignment of the locus in the reporting window (ORACLE.md §2.7:
+// a locus is in the window if any of its accepted alignments is), INT_MAX if none. A gapped
+// window yields its lowest-score accepted alignment, which may have more window differences than
+// a costlier one (a transition-rich ungapped alignment against an indel), so the verified
+// alignments alone can miss the window. With a gapped source the locus's widest window, which
+// holds every alignment of the locus whose RY path the search reports, is asked for the
+// lowest-score accepted alignment with at most max_n_diff differences (cached in wq_score); the
+// answer joins the frontier (and becomes the representative if better, which the representative
+// order allows only at an equal score). Without one the frontier is exact: the locus's only
+// in-window alignments are ungapped (a gapped one has an RY path within the window's budget).
+int Engine::Impl::window_score(Worker& w, Locus& l, int len, int max_diff, int ry_max_diff, const DamageRule& damage,
+                               int max_score, int max_n_diff) {
+    if (l.aln.score > max_score) return INT_MAX;
+    if (!l.has_wide) {
+        int best = INT_MAX;
+        for (const auto& [sc, d] : l.frontier)
+            if (sc <= max_score && d <= max_n_diff) best = std::min(best, sc);
+        return best;
+    }
+    if (l.wq_score >= 0) return l.wq_score;
+    ++w.stats.window_queries;
+    l.wq_score = INT_MAX;
+    DnaAln& a = w.cand;
+    if (!verifier.verify_in_window(w.read.data(), len, l.wide.sa, l.wide.n_ins, l.wide.n_del, max_diff, ry_max_diff,
+                                   damage, max_n_diff, a) ||
+        a.score > max_score)
+        return INT_MAX;
+    if (a.aln_pos != l.aln.aln_pos || a.reverse != l.aln.reverse)
+        throw std::logic_error("window query moved the locus");
+    l.wq_score = a.score;
+    l.add_to_frontier(a.score, a.n_diff);
+    if (better_representative(a, l.aln, len)) {
+        l.aln = std::move(a);
+        l.src = l.wide;
+    }
+    return l.wq_score;
+}
+
+// The positional model's MAPQ cap (DESIGN §5.6): its per-position costs separate loci that the
+// constant model ties, by as little as one unit, which bwa's count-based MAPQ (c1 = 1, c2 > 0:
+// 23) would read as a clear unique hit. The cap is the phred-scaled posterior error of the best
+// locus against the other window loci, each weighted by its likelihood ratio 10^(-(S - s*)/10)
+// (S its lowest in-window score): q = round(10 log10(1 + 1/R)), R = sum of the ratios, summed by
+// score difference in increasing order (the oracle sums the same terms in the same order).
+static int positional_mapq_cap(const std::vector<double>& n_by_delta) {
+    double r = 0.0;
+    for (size_t k = 0; k < n_by_delta.size(); ++k)
+        if (n_by_delta[k] > 0.0) r += n_by_delta[k] * std::pow(10.0, -static_cast<double>(k) / 10.0);
+    if (!(r > 0.0)) return INT_MAX;
+    return static_cast<int>(10.0 * std::log10(1.0 + 1.0 / r) + 0.5);
+}
+
 // The reporting window, counts, primary choice and SAM fields (DESIGN §6, spec §4.2-§4.8,
 // ORACLE.md §2.7-§2.8).
-void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, const DamageRule& damage,
+void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, int ry_max_diff, const DamageRule& damage,
                           const SearchControl& ctl, AlnResult& out, MateState* mate) {
     const int s_best = ctl.best_score;
     const int max_score = s_best > INT_MAX - scoring.s_mm ? INT_MAX : s_best + scoring.s_mm;
@@ -757,11 +827,12 @@ void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, const 
     w.best.clear();
     w.window.clear();
     for (uint32_t i = 0; i < w.n_loci; ++i) {
-        const Locus& l = w.loci[i];
+        Locus& l = w.loci[i];
         if (l.aln.score == s_best) {
             c1w += l.weight;
             w.best.push_back(i);
-        } else if (opt.non_stop || l.in_window(max_score, max_n_diff)) {
+        } else if (opt.non_stop || l.in_window(max_score, max_n_diff) ||
+                   window_score(w, l, len, max_diff, ry_max_diff, damage, max_score, max_n_diff) != INT_MAX) {
             c2w += l.weight;
             w.window.push_back(i);
         }
@@ -788,6 +859,21 @@ void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, const 
     // the mismatches that count against D are the non-damage ones (ORACLE.md §2.8).
     const auto counted_mm = [&](const DnaAln& x) { return opt.bwa_compat ? x.diffs.mismatches() : x.diffs.n_mm_other; };
     out.mapq = static_cast<uint8_t>(approx_mapq(c1, c2, counted_mm(a), max_diff));
+    if (damage_model.positional() && c1 == 1 && c2 > 0 && out.mapq > 0) {
+        std::vector<double>& n_by_delta = w.n_by_delta;
+        n_by_delta.assign(static_cast<size_t>(scoring.s_mm) + 1, 0.0);
+        for (const uint32_t i : w.window) {
+            Locus& l = w.loci[i];
+            const int sc = opt.non_stop ? l.aln.score
+                                        : window_score(w, l, len, max_diff, ry_max_diff, damage, max_score, max_n_diff);
+            if (sc == INT_MAX) throw std::logic_error("window locus without a window score");
+            const auto delta = static_cast<size_t>(static_cast<int64_t>(sc) - s_best);
+            if (delta >= n_by_delta.size()) n_by_delta.resize(delta + 1, 0.0);
+            n_by_delta[delta] += l.weight;
+        }
+        const int cap = positional_mapq_cap(n_by_delta);
+        if (cap < out.mapq) out.mapq = static_cast<uint8_t>(std::max(cap, 0));
+    }
 
     ++w.stats.mapped;
     const int all_diffs = a.diffs.mismatches() + a.diffs.n_gapo + (scoring.gape_mode ? a.diffs.n_gape : 0);
@@ -1118,6 +1204,7 @@ void Engine::log_summary() const {
              ull(s.beyond_bwa_budget));
     log_info("search: %llu entries expanded (%llu single rows continued on the text), %llu candidate positions verified",
              ull(s.popped), ull(s.located), ull(s.verified));
+    if (s.window_queries) log_debug("%llu window queries (loci outside the window by their differences alone)", ull(s.window_queries));
     if (s.scheme)
         log_info("seed search (--search): %llu reads (%llu with backtracking)", ull(s.scheme), ull(s.reads - s.scheme));
     log_info("thread time: search %.2f s, locate + verify %.2f s", 1e-9 * static_cast<double>(s.search_ns),
@@ -1138,7 +1225,7 @@ void Engine::log_summary() const {
     if (s.too_many_n) log_info("%llu reads had more Ns than their difference budget", ull(s.too_many_n));
     if (!o.bwa_compat && (o.dmg_fnr > 0.0 || o.dmg_min_len > 0 || o.dmg_min_info > 0 || o.dmg_alpha > 0.0 || o.dmg_mapq))
         log_info("damage rule (b): --dmg-fnr %g --dmg-min-len %d --dmg-min-info %d --dmg-alpha %g%s; %llu MAPQs lowered",
-                 o.dmg_fnr > 0.0 ? o.dmg_fnr : o.fnr > 0.0 ? o.fnr : DamageBudget::kDefaultFnr, o.dmg_min_len,
+                 rule_b_fnr(o), o.dmg_min_len,
                  o.dmg_min_info, o.dmg_alpha, o.dmg_mapq ? " --dmg-mapq" : "", ull(s.dmg_mapq_capped));
     if (impl_->damage_model.positional())
         log_info("positional damage model: rate floor + (%g - floor) * (1 - %g)^dist, floor %g, %s library",

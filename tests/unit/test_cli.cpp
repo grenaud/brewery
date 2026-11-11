@@ -266,6 +266,20 @@ TEST_CASE("cli.positional_damage") {
     CHECK_THROWS_AS(parse({"--damage-floor", "x", "ref", "in"}), UsageError);
     for (const char* o : {"--damage-decay", "--damage-floor", "--ss-library"})
         CHECK(aln_usage().find(o) != std::string::npos);
+    // Options the chosen model ignores are reported (logged by the driver), the others are not.
+    CHECK(parse({"ref", "in"}).warnings.empty());
+    CHECK(parse({"--damage-decay", "0.3", "--damage-floor", "0.02", "--ss-library", "ref", "in"}).warnings.empty());
+    c = parse({"--ss-library", "ref", "in"});
+    REQUIRE(c.warnings.size() == 1);
+    CHECK(c.warnings[0].find("--ss-library") != std::string::npos);
+    c = parse({"--damage-floor", "0.2", "--damage-decay", "0", "ref", "in"});
+    REQUIRE(c.warnings.size() == 1);
+    CHECK(c.warnings[0].find("--damage-floor") != std::string::npos);
+    c = parse({"--bwa-compat", "--damage-decay", "0.3", "--ss-library", "ref", "in"});
+    REQUIRE(c.warnings.size() == 1);
+    CHECK(c.warnings[0].find("--damage-decay, --ss-library") != std::string::npos);
+    CHECK(c.warnings[0].find("--bwa-compat") != std::string::npos);
+    CHECK(parse({"--bwa-compat", "ref", "in"}).warnings.empty());
 }
 
 TEST_CASE("cli.usage_errors") {

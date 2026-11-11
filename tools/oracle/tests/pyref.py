@@ -284,12 +284,29 @@ def report(name, read, P, names, texts, lengths, ns):
         best = min(g, key=lambda x: (x["S"], x["db"], x["dt"], x["go"], x["ge"], -x["m"], ops_key(x["rops"], x["rev"])))
         reps.append((key, best))
 
+    def lr_cap(groups, n1, n2):
+        # positional model: q <= round(10 log10(1 + 1/R)), R over the other window groups
+        if not P["positional"] or n1 != 1 or n2 <= 0:
+            return 1 << 30
+        nd = {}
+        for g in groups.values():
+            if min(x["S"] for x in g) == sstar:
+                continue
+            ws = [x["S"] for x in g if in_window(x, wd_max)]
+            if ws:
+                nd[min(ws) - sstar] = nd.get(min(ws) - sstar, 0) + 1
+        r = 0.0
+        for k in sorted(nd):
+            r += nd[k] * math.pow(10.0, -float(k) / 10.0)
+        return int(10.0 * math.log10(1.0 + 1.0 / r) + 0.5) if r > 0 else 1 << 30
+
     def mapq_of(n1, n2, groups):
-        q = approx_mapq(n1, n2, reps[0][1]["mm"], Dm)
+        cap = lr_cap(groups, n1, n2)
+        q = min(approx_mapq(n1, n2, reps[0][1]["mm"], Dm), cap)
         alts = set()
         if n1 == 1:
             g = [g for g in groups.values() if min(x["S"] for x in g) == sstar][0]
-            alts = {approx_mapq(n1, n2, x["mm"], Dm) for x in g if x["S"] == sstar} - {q}
+            alts = {min(approx_mapq(n1, n2, x["mm"], Dm), cap) for x in g if x["S"] == sstar} - {q}
         return q, alts
 
     mapq, alt_q = mapq_of(c1, c2, loci)

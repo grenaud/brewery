@@ -229,18 +229,21 @@ constexpr int dp_class(uint8_t ref, uint8_t read) {
 
 struct GappedAligner::Impl {
     struct Layer {
-        int go, ge, c, r;
+        int go, ge, c, r, o;
     };
     enum State { kM = 0, kI = 1, kD = 2 };
 
     // setup()
     std::vector<Layer> layers;
     std::vector<int> open_src, ext_src;  // layer the op creating this layer comes from, or -1
-    /// sub_src[4 * l + dc + 2 * dr]: the layer a substitution into layer l comes from when it
-    /// adds dc counted and dr RY mismatches (-1: none).
+    /// sub_src[8 * l + dc + 2 * dr + 4 * dw]: the layer a substitution into layer l comes from
+    /// when it adds dc counted, dr RY and dw window mismatches (-1: none).
     std::vector<int> sub_src;
     bool counting = false;     ///< layers count mismatches (c)
     bool ry_counting = false;  ///< layers count RY mismatches (r) under an RY budget
+    /// Layers count the window differences (o: non-damage mismatches, plus the gap differences
+    /// through the layer's gap counts) under a window cap (align_accepted's win_diff).
+    bool win_counting = false;
     int max_gapo = 0, max_gape = 0;
 
     // fill()
@@ -288,9 +291,10 @@ struct GappedAligner::Impl {
     // min_differences(): match masks per target base (words per base), vertical deltas.
     std::vector<uint64_t> peq, pv, mv;
 
-    /// Layers for at most max_diff counted mismatches plus gap differences (`count`) and at most
-    /// ry_cap RY mismatches plus gap differences (ry_cap >= 0).
-    void setup(const GapRules& rules, bool count, int max_diff, bool gape_mode, int ry_cap = -1);
+    /// Layers for at most max_diff counted mismatches plus gap differences (`count`), at most
+    /// ry_cap RY mismatches plus gap differences (ry_cap >= 0) and at most win_cap non-damage
+    /// mismatches plus gap differences (win_cap >= 0).
+    void setup(const GapRules& rules, bool count, int max_diff, bool gape_mode, int ry_cap = -1, int win_cap = -1);
     bool prepare(const GappedProblem& p, const GapRules& rules);
     /// Substitution costs per class: damage, other transition, transversion or N.
     /// positional: damage events cost GappedProblem::damage's positional costs instead of c_dmg.
@@ -301,7 +305,8 @@ struct GappedAligner::Impl {
     int src_of(int l, int cls, bool count_damage) const {
         const int dc = counting && (cls >= 2 || (cls == 1 && count_damage)) ? 1 : 0;
         const int dr = ry_counting && cls == 3 ? 1 : 0;
-        return dc + dr == 0 ? l : sub_src[4 * static_cast<size_t>(l) + static_cast<size_t>(dc + 2 * dr)];
+        const int dw = win_counting && cls >= 2 ? 1 : 0;
+        return dc + dr + dw == 0 ? l : sub_src[8 * static_cast<size_t>(l) + static_cast<size_t>(dc + 2 * dr + 4 * dw)];
     }
     size_t slot(int i, int l, int k, int state) const { return at(i, l, k) * 3 + static_cast<size_t>(state); }
     bool has_label(size_t s, Label x) const;
@@ -342,53 +347,64 @@ struct GappedAligner::Impl {
     }
 };
 
-void GappedAligner::Impl::setup(const GapRules& rules, bool count, int max_diff, bool gape_mode, int ry_cap) {
+void GappedAligner::Impl::setup(const GapRules& rules, bool count, int max_diff, bool gape_mode, int ry_cap,
+                                int win_cap) {
     counting = count;
     ry_counting = ry_cap >= 0;
+    win_counting = win_cap >= 0;
     max_gapo = std::max(rules.max_gapo, 0);
     max_gape = max_gapo > 0 ? std::max(rules.max_gape, 0) : 0;
     const int max_c = count ? std::max(max_diff, 0) : 0;
     const int max_r = ry_counting ? ry_cap : 0;
-    const auto key = [&](int go, int ge, int c, int r) {
-        return ((static_cast<size_t>(go) * static_cast<size_t>(max_gape + 1) + static_cast<size_t>(ge)) *
-                    static_cast<size_t>(max_c + 1) +
-                static_cast<size_t>(c)) *
-                   static_cast<size_t>(max_r + 1) +
-               static_cast<size_t>(r);
+    const int max_o = win_counting ? win_cap : 0;
+    const auto key = [&](int go, int ge, int c, int r, int o) {
+        return (((static_cast<size_t>(go) * static_cast<size_t>(max_gape + 1) + static_cast<size_t>(ge)) *
+                     static_cast<size_t>(max_c + 1) +
+                 static_cast<size_t>(c)) *
+                    static_cast<size_t>(max_r + 1) +
+                static_cast<size_t>(r)) *
+                   static_cast<size_t>(max_o + 1) +
+               static_cast<size_t>(o);
     };
-    std::vector<int> index(key(max_gapo, max_gape, max_c, max_r) + 1, -1);
+    std::vector<int> index(key(max_gapo, max_gape, max_c, max_r, max_o) + 1, -1);
     layers.clear();
     for (int go = 0; go <= max_gapo; ++go) {
         for (int ge = 0; ge <= (go > 0 ? max_gape : 0); ++ge) {
             const int gap_diffs = go + (gape_mode ? ge : 0);
             if (count && gap_diffs > max_diff) continue;
             if (ry_counting && gap_diffs > ry_cap) continue;
+            if (win_counting && gap_diffs > win_cap) continue;
             for (int c = 0; c <= (count ? max_diff - gap_diffs : 0); ++c) {
                 // An RY mismatch is also a counted one: r <= c when both are counted.
                 const int r_end = ry_counting ? std::min(ry_cap - gap_diffs, count ? c : ry_cap) : 0;
                 for (int r = 0; r <= r_end; ++r) {
-                    index[key(go, ge, c, r)] = static_cast<int>(layers.size());
-                    layers.push_back({go, ge, c, r});
+                    // A window mismatch is a counted one, and an RY mismatch is a window one.
+                    const int o_end = win_counting ? std::min(win_cap - gap_diffs, count ? c : win_cap) : 0;
+                    for (int o = win_counting ? r : 0; o <= o_end; ++o) {
+                        index[key(go, ge, c, r, o)] = static_cast<int>(layers.size());
+                        layers.push_back({go, ge, c, r, o});
+                    }
                 }
             }
         }
     }
-    const auto find = [&](int go, int ge, int c, int r) {
-        if (go < 0 || ge < 0 || c < 0 || r < 0 || go > max_gapo || ge > max_gape || c > max_c || r > max_r) return -1;
-        return index[key(go, ge, c, r)];
+    const auto find = [&](int go, int ge, int c, int r, int o) {
+        if (go < 0 || ge < 0 || c < 0 || r < 0 || o < 0 || go > max_gapo || ge > max_gape || c > max_c || r > max_r ||
+            o > max_o)
+            return -1;
+        return index[key(go, ge, c, r, o)];
     };
     open_src.assign(layers.size(), -1);
     ext_src.assign(layers.size(), -1);
-    sub_src.assign(4 * layers.size(), -1);
+    sub_src.assign(8 * layers.size(), -1);
     for (size_t l = 0; l < layers.size(); ++l) {
         const Layer& y = layers[l];
         // Opening a gap needs an M state, so the opened layer starts with go >= 1 and the
         // extension layers of a gap need go >= 1 too.
-        if (y.go > 0) open_src[l] = find(y.go - 1, y.ge, y.c, y.r);
-        if (y.ge > 0) ext_src[l] = find(y.go, y.ge - 1, y.c, y.r);
-        sub_src[4 * l + 1] = find(y.go, y.ge, y.c - 1, y.r);
-        sub_src[4 * l + 2] = find(y.go, y.ge, y.c, y.r - 1);
-        sub_src[4 * l + 3] = find(y.go, y.ge, y.c - 1, y.r - 1);
+        if (y.go > 0) open_src[l] = find(y.go - 1, y.ge, y.c, y.r, y.o);
+        if (y.ge > 0) ext_src[l] = find(y.go, y.ge - 1, y.c, y.r, y.o);
+        for (int x = 1; x < 8; ++x)
+            sub_src[8 * l + static_cast<size_t>(x)] = find(y.go, y.ge, y.c - (x & 1), y.r - (x >> 1 & 1), y.o - (x >> 2 & 1));
     }
 }
 
@@ -1204,22 +1220,53 @@ bool GappedAligner::align(const GappedProblem& pb, const GapRules& rules, const 
 }
 
 bool GappedAligner::align_accepted(const GappedProblem& pb, const GapRules& rules, const ScoringParams& sp,
-                                   int max_diff, int ry_max_diff, const DamageRule& rule, GappedAln& out) {
+                                   int max_diff, int ry_max_diff, const DamageRule& rule, GappedAln& out,
+                                   int win_diff) {
+    // Window differences (dna_diffs) never exceed what acceptance allows them: rule (a) caps all
+    // differences, rule (b) the non-damage ones, at max_diff.
+    if (win_diff >= max_diff) win_diff = INT_MAX;
+    const bool windowed = win_diff != INT_MAX;
+    if (windowed && win_diff < 0) return false;
     // Both rules need at most max_diff non-damage differences (damage included in bwa_compat,
     // where only rule (a) applies), so the bit-parallel bound rejects most spurious candidates
     // before any DP. Without GAPE mode gap extensions are free and the bound does not hold.
-    if (sp.gape_mode && max_diff >= 0 && min_differences(pb, !sp.bwa_compat) > max_diff) return false;
+    if (sp.gape_mode && max_diff >= 0 && min_differences(pb, !sp.bwa_compat) > std::min(max_diff, win_diff))
+        return false;
+    // In bwa_compat mode the window differences are all differences, rule (a)'s own count.
+    if (windowed && sp.bwa_compat) return align_accepted(pb, rules, sp, win_diff, ry_max_diff, rule, out);
     Impl& m = *impl_;
     const bool positional = !sp.bwa_compat && pb.damage && pb.damage->model && pb.damage->model->positional();
     if (!sp.bwa_compat && rule.enabled() && rule.positional() != positional)
         throw std::logic_error("GappedAligner: positional profile and damage rule disagree");
+    int k = 0, l = 0;
+    // Positional model: when rule (a) is out of reach (more than max_diff differences even with
+    // free gap rules), only rule (b) can accept, and it needs d <= k_cap damage events. The fewest
+    // damage events of any admissible alignment (gap rules kept, no difference caps: a lower bound
+    // on every pass below) above k_cap rejects the candidate before the score DP; on damaged reads
+    // that the model rejects this spares the exact passes most of their work.
+    if (positional && sp.gape_mode && max_diff >= 0) {
+        const int min_all = min_differences(pb, false);
+        if (min_all > max_diff) {
+            if (!rule.enabled()) return false;
+            // Rule (b) needs other <= max_diff and d <= k_cap, so d + other <= max_diff + k_cap
+            // (the unit-cost bound), and (max_diff + 1) d + other <= (max_diff + 1) k_cap + max_diff
+            // with the gap rules (one DP without counting layers: an alignment with d > k_cap
+            // already exceeds it by its damage alone).
+            const int k_cap = rule.k_cap();
+            if (min_all > max_diff + k_cap) return false;
+            const int32_t w = max_diff + 1;
+            m.setup(rules, false, 0, sp.gape_mode);
+            if (!m.fill(pb, rules, w, 1, 1, 1, 1) || !m.best_end(-1, k, l) ||
+                m.h[Impl::kM][m.at(m.len, l, k)] > w * k_cap + max_diff)
+                return false;
+        }
+    }
     m.setup(rules, false, 0, sp.gape_mode);
     if (!m.fill(pb, rules, sp.s_dmg, sp.s_mm, sp.s_mm, sp.s_gapo, sp.s_gape, positional)) return false;
-    int k = 0, l = 0;
     if (!m.best_end(-1, k, l)) return false;
     GappedAln cand;
     m.traceback(k, l, sp, cand);
-    if (accept(cand.diffs, max_diff, rule, sp, ry_max_diff)) {
+    if (accept(cand.diffs, max_diff, rule, sp, ry_max_diff) && dna_diffs(cand.diffs, sp) <= win_diff) {
         out = std::move(cand);
         return true;
     }
@@ -1249,10 +1296,13 @@ bool GappedAligner::align_accepted(const GappedProblem& pb, const GapRules& rule
         m.setup(rules, false, 0, sp.gape_mode);
         if (m.fill(pb, rules, 1, 1, 1, 1, unit_gape) && m.best_end(-1, k, l) &&
             m.h[Impl::kM][m.at(m.len, l, k)] <= max_diff) {
-            m.setup(rules, true, max_diff, sp.gape_mode, ry_cap);
+            // In the window the RY budget is implied when it is at least win_diff (RY
+            // differences are window differences).
+            const int a_ry_cap = windowed && ry_cap >= win_diff ? -1 : ry_cap;
+            m.setup(rules, true, max_diff, sp.gape_mode, a_ry_cap, windowed ? win_diff : -1);
             if (m.fill(pb, rules, sp.s_dmg, sp.s_mm, sp.s_mm, sp.s_gapo, sp.s_gape, positional) && m.best_end(-1, k, l)) {
                 m.traceback(k, l, sp, cand);
-                if (!accept(cand.diffs, max_diff, rule, sp, ry_max_diff))
+                if (!accept(cand.diffs, max_diff, rule, sp, ry_max_diff) || dna_diffs(cand.diffs, sp) > win_diff)
                     throw std::logic_error("GappedAligner: rule (a) alignment not accepted");
                 consider(cand);
             }
@@ -1261,13 +1311,17 @@ bool GappedAligner::align_accepted(const GappedProblem& pb, const GapRules& rule
     // Rule (b) exactly (the Pareto pass above); its labels hold at most 65535 bases. A unit-cost
     // pass with free damage first gives the fewest non-damage differences: above max_diff rule
     // (b) accepts nothing, which spares most spurious candidates the Pareto DP.
+    // In the window (win_diff < max_diff) rule (b) runs with max_diff = win_diff: its layers cap
+    // exactly the non-damage differences, which are the window differences.
+    const int b_max_diff = std::min(max_diff, win_diff);
+    const int b_ry_cap = ry_max_diff >= 0 && ry_max_diff < b_max_diff ? ry_max_diff : -1;
     if (!sp.bwa_compat && rule.enabled() && max_diff >= 0 && pb.len < 65535) {
         // (The positional pre-check below finds no path in the counting layers in that case.)
         m.setup(rules, false, 0, sp.gape_mode);
         if (!positional && (!m.fill(pb, rules, 0, 1, 1, 1, unit_gape) || !m.best_end(-1, k, l) ||
-                            m.h[Impl::kM][m.at(m.len, l, k)] > max_diff))
+                            m.h[Impl::kM][m.at(m.len, l, k)] > b_max_diff))
             return found;
-        m.setup(rules, true, max_diff, sp.gape_mode, ry_cap);
+        m.setup(rules, true, b_max_diff, sp.gape_mode, b_ry_cap);
         // Positional pre-check: the fewest damage events of any alignment within the budget. Above
         // k_cap even every read position as a site gives a tail below fnr, so nothing passes.
         if (positional) {
@@ -1279,7 +1333,7 @@ bool GappedAligner::align_accepted(const GappedProblem& pb, const GapRules& rule
         const bool ok = positional ? m.prepare(pb, rules) && m.fill_rule_b_pos(rule) && m.best_rule_b_pos(sp, rule, cand)
                                    : m.prepare(pb, rules) && m.fill_rule_b(rule) && m.best_rule_b(sp, rule, cand);
         if (ok) {
-            if (!accept(cand.diffs, max_diff, rule, sp, ry_max_diff))
+            if (!accept(cand.diffs, b_max_diff, rule, sp, ry_max_diff))
                 throw std::logic_error("GappedAligner: rule (b) alignment not accepted");
             consider(cand);
         }

@@ -5,6 +5,7 @@
 
 #include "align/scoring.hpp"
 
+#include <climits>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -181,8 +182,14 @@ public:
     /// max_diff. Ties between them follow the end and gap-count order of align(). With the
     /// positional model the rule-(b) labels are (damage events, damageable sites, damage score,
     /// tail vector P(X >= t), t <= k_cap) under componentwise dominance (banded.cpp).
+    ///
+    /// With win_diff < max_diff only alignments with dna_diffs <= win_diff count (the reporting
+    /// window's difference cap, ORACLE.md §2.7): the lowest-score accepted alignment in the window,
+    /// which the engine needs for a locus whose lowest-score alignment has more window
+    /// differences than another accepted alignment of it. Rule (a) then gets a third layer counter
+    /// (non-damage mismatches) and rule (b) runs with max_diff = win_diff.
     bool align_accepted(const GappedProblem& pb, const GapRules& rules, const ScoringParams& sp, int max_diff,
-                        int ry_max_diff, const DamageRule& rule, GappedAln& out);
+                        int ry_max_diff, const DamageRule& rule, GappedAln& out, int win_diff = INT_MAX);
 
     /// Fewest unit-cost differences (substitutions plus inserted and deleted bases) of the
     /// whole read against any substring of the target, by Myers' bit-vector algorithm in

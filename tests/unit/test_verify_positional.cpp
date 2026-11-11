@@ -10,6 +10,7 @@
 #include "verify_test_util.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 #include <random>
 #include <string>
@@ -430,7 +431,7 @@ TEST_CASE("align.verify.positional_banded_vs_exhaustive") {
     // positional rule (b): the lowest-score accepted alignment, against every admissible alignment.
     std::mt19937 rng(20261111);
     GappedAligner aligner;
-    int n_cases = 0, n_found = 0, n_rule_b_only = 0, n_gapped = 0, n_rejected_first = 0, failures = 0;
+    int n_cases = 0, n_found = 0, n_rule_b_only = 0, n_gapped = 0, n_rejected_first = 0, failures = 0, n_window_worse = 0;
     for (int iter = 0; iter < 6000 && failures < 5; ++iter) {
         // Every other case: a longer read against a low-complexity target (tandem repeats of a
         // C/G-rich unit), where many gap placements reach the same cell with different site
@@ -531,7 +532,34 @@ TEST_CASE("align.verify.positional_banded_vs_exhaustive") {
         }
         const Cand* best_a = choose(rule_a, pb);
         n_rule_b_only += !best_a || best_a->score > acc.score;
+
+        // The window query (win_diff < max_diff): the lowest-score accepted alignment with at most
+        // win_diff window differences (dna_diffs), which may score worse than `acc`.
+        if (max_diff > 0) {
+            const int win = static_cast<int>(rng() % static_cast<unsigned>(max_diff));
+            std::vector<const Cand*> in_win;
+            for (const Cand* c : accepted)
+                if (dna_diffs(c->diffs, sp) <= win) in_win.push_back(c);
+            const Cand* best_w = choose(in_win, pb);
+            GappedAln wa;
+            const bool w_found = aligner.align_accepted(pb, rules, sp, max_diff, ry_max_diff, rule, wa, win);
+            if (w_found != (best_w != nullptr) ||
+                (w_found && (wa.score != best_w->score || dna_diffs(wa.diffs, sp) > win ||
+                             !accept(wa.diffs, max_diff, rule, sp, ry_max_diff)))) {
+                ++failures;
+                brewery_test::record_failure(
+                    __FILE__, __LINE__,
+                    "align_accepted (positional, win_diff " + std::to_string(win) + ") differs from the exhaustive: read " +
+                        letters(read) + " target " + letters(target) + " max_diff " + std::to_string(max_diff) +
+                        " expected " + (best_w ? best_w->ops + " score " + std::to_string(best_w->score) : "none") +
+                        " got " + (w_found ? std::string(wa.ops.begin(), wa.ops.end()) + " score " + std::to_string(wa.score) : "none"));
+                continue;
+            }
+            n_window_worse += w_found && wa.score > acc.score;
+        }
     }
+    std::fprintf(stderr, "    %d window queries scored above the accepted optimum\n", n_window_worse);
+    CHECK(n_window_worse > 2);
     CHECK(n_cases >= 6000 || failures > 0);
     CHECK(n_rejected_first > 300);
     CHECK(n_rule_b_only > 100);

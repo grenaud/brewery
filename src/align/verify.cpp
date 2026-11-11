@@ -7,6 +7,7 @@
 #include <htslib/sam.h>
 
 #include <algorithm>
+#include <climits>
 #include <utility>
 
 namespace brewery {
@@ -38,6 +39,7 @@ struct AcceptRule {
     int max_diff;
     int ry_max_diff;
     const DamageRule& damage;
+    int win_diff = INT_MAX;  ///< only alignments with dna_diffs <= win_diff (Verifier::verify_in_window)
 };
 
 /// The positional dmg_score (and, with_tail, dmg_tail) of an ungapped packed comparison (DESIGN
@@ -167,7 +169,7 @@ bool verify_candidate(const Reference& ref, const VerifyParams& p, int pad, cons
         rules.log_gap = p.log_gap;
 
         GappedAln g;
-        const bool ok = rule ? s.aligner.align_accepted(pb, rules, sp, rule->max_diff, rule->ry_max_diff, rule->damage, g)
+        const bool ok = rule ? s.aligner.align_accepted(pb, rules, sp, rule->max_diff, rule->ry_max_diff, rule->damage, g, rule->win_diff)
                              : s.aligner.align(pb, rules, sp, g);
         if (!ok) {
             if (rule && rejects) rejects->add(reverse, win_beg, win_end);
@@ -266,6 +268,12 @@ bool Verifier::verify(const uint8_t* read, const PackedRead& packed, int len, ui
     const AcceptRule rule{max_diff, ry_max_diff, damage};
     return verify_candidate(ref_, p_, window_pad(), read, &packed, len, sa_pos, n_ins, n_del, gapped, &rule, out,
                             rejects);
+}
+
+bool Verifier::verify_in_window(const uint8_t* read, int len, uint64_t sa_pos, int n_ins, int n_del, int max_diff,
+                                int ry_max_diff, const DamageRule& damage, int win_diff, DnaAln& out) const {
+    const AcceptRule rule{max_diff, ry_max_diff, damage, win_diff};
+    return verify_candidate(ref_, p_, window_pad(), read, nullptr, len, sa_pos, n_ins, n_del, true, &rule, out);
 }
 
 void Verifier::fill_md(const uint8_t* read, int len, DnaAln& a) const {

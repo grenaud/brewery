@@ -483,6 +483,24 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
     if (std::find(given.begin(), given.end(), 't') == given.end())
         a.n_threads = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 1024u));
 
+    // Damage-model options that the chosen model ignores (DESIGN §5.6).
+    const auto was_given = [&](int o) { return std::find(given.begin(), given.end(), o) != given.end(); };
+    std::string ignored;
+    if (a.bwa_compat) {
+        for (const auto& [o, name] : {std::pair<int, const char*>{kOptDamageDecay, "--damage-decay"},
+                                      {kOptDamageFloor, "--damage-floor"}, {kOptSsLibrary, "--ss-library"}})
+            if (was_given(o)) ignored += std::string(ignored.empty() ? "" : ", ") + name;
+        if (!ignored.empty())
+            cl.warnings.push_back(ignored + " ignored: --bwa-compat scores damage as a mismatch (no damage model)");
+    } else if (a.damage_decay <= 0.0) {
+        for (const auto& [o, name] : {std::pair<int, const char*>{kOptDamageFloor, "--damage-floor"},
+                                      {kOptSsLibrary, "--ss-library"}})
+            if (was_given(o)) ignored += std::string(ignored.empty() ? "" : ", ") + name;
+        if (!ignored.empty())
+            cl.warnings.push_back(ignored + " ignored: the constant damage model (--damage-decay 0) has no positional "
+                                            "profile; give --damage-decay > 0 for the positional model");
+    }
+
     const int npos = argc - optind;
     if (npos < 2) throw UsageError("missing arguments: expected <idxbase> <in1> [in2]");
     if (npos > 3) throw UsageError(strprintf("too many arguments: '%s'", argv[optind + 3]));

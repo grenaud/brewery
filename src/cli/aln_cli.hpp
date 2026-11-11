@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace brewery {
 
@@ -23,6 +24,9 @@ struct AlnCommandLine {
     Preset preset = Preset::None;    ///< --adna / --fast / --sensitive, applied to the options not given
     LogLevel verbosity = LogLevel::Info;
     bool help = false;               ///< -h/--help: print usage and exit 0
+    /// Options given but without effect (e.g. --ss-library under the constant damage model); the
+    /// driver logs them once the log level is set.
+    std::vector<std::string> warnings;
 };
 
 /// Parses `aln [options] <idxbase> <in1> [in2]`; argv[0] is "aln". Throws UsageError.

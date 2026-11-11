@@ -143,6 +143,11 @@ int max_diff_for_length(int len, const AlnOptions& opt) {
     return opt.max_diff;
 }
 
+double rule_b_fnr(const AlnOptions& opt) {
+    if (opt.dmg_fnr > 0.0) return opt.dmg_fnr;
+    return opt.fnr > 0.0 ? static_cast<double>(static_cast<float>(opt.fnr)) : DamageBudget::kDefaultFnr;
+}
+
 int ry_max_diff_for_length(int len, const AlnOptions& opt, int max_diff) {
     if (opt.ry_max_diff >= 0) return std::min(opt.ry_max_diff, max_diff);
     if (opt.ry_err < 0.0 && opt.bwa_compat) return max_diff;

@@ -170,6 +170,11 @@ free in the enumeration: only `n_other` is budgeted. An admissible alignment is 
   the tail is `T[d]` of the recurrence `T[t] ← T[t]·(1−r) + T[t−1]·r` (t = d..1, `T[0] = 1`, all
   other `T[t] = 0` at the start) applied to the sites in increasing read position.
 
+`dmg_fnr` is `--dmg-fnr` as given, else the `-n` probability as the C `float` bwa holds
+(`(double)(float)fnr`, e.g. 0.0010000000475 for `-n 0.001`), else 0.04. BreWeRY uses the same
+value (`rule_b_fnr`; before 2026-11-11 it used the double, which differed at exact ties such as
+`P(Bin(3, 0.1) > 2) = 1.0000000000000002e-3` at `-n 0.001`).
+
 `d_max` is non-decreasing in `m`, since `Binomial(m+1, δ)` stochastically dominates
 `Binomial(m, δ)`. Acceptance is therefore monotone: fewer differences or more damageable sites
 never turn an accepted alignment into a rejected one.
@@ -198,7 +203,12 @@ Over all accepted alignments of the read:
 * `wd = min(D, d* + 1)`. An accepted alignment is **in the window** iff `S <= s* + S_mm` and
   `diffs <= wd` (with `-N`: every accepted alignment).
 * A locus (span) is **best** if its minimum `S` is `s*`. It is **in the window** if at least one of its
-  accepted alignments is. Every best locus is in the window.
+  accepted alignments is. Every best locus is in the window. (BreWeRY: the lowest-score accepted
+  alignment of a gapped window can have more differences than a costlier one of the same locus,
+  e.g. a transition-rich ungapped alignment against an indel; a locus outside the window by its
+  verified alignments is therefore asked for its lowest-score accepted alignment with at most `wd`
+  differences, `GappedAligner::align_accepted`'s `win_diff`. Before 2026-11-11 such loci were
+  missed with an RY budget >= 2 and D >= 4: fuzz round 50078, MAPQ 37 instead of 23.)
 * `c1` = number of best loci. `c2` = number of window loci minus `c1`, **or 0 if `c1 > R`** (top2b:
   bwa stops at the first suboptimal hit when more than `-R` best occurrences exist,
   `bwtgap.c:175`; flag `top2b`). The **span-level** `c1s`/`c2s` are the same counts over spans,
@@ -206,7 +216,7 @@ Over all accepted alignments of the read:
 
 ### 2.8 MAPQ
 
-`mapq = bwa_approx_mapQ(c1, c2, n_mm, D)` (bwase.c:101-110): 0 if `c1 > 1`; 25 if `n_mm == D`;
+`mapq = bwa_approx_mapQ(c1, c2, n_mm, D)`, capped with the positional model (below) (bwase.c:101-110): 0 if `c1 > 1`; 25 if `n_mm == D`;
 37 if `c2 == 0`; otherwise `23 − (int)(4.343·ln(min(c2,255)) + 0.5)`, floored at 0. `mapq_s` uses
 `c1s, c2s`. **`n_mm` is the representative's `o`**: the mismatches that count against the
 budget, with gaps excluded, as in bwa (`XM`). In compat mode this is every mismatch, damage
@@ -214,6 +224,12 @@ included, which is exactly bwa's `n_mm`. In default mode it is the non-damage mi
 (`XM − YD` in BreWeRY's tags). If the unique best locus (span) has several best-score alignments
 with different `o`, bwa may report any of them. The other MAPQ values they give are listed in
 `mapq_alt=` (`mapq_s_alt=`).
+
+**Positional model cap** (`--damage-decay > 0`, DESIGN §5.6): when `c1 == 1` and `c2 > 0`,
+`mapq = min(mapq, round(10·log10(1 + 1/R)))` (rounded as `(int)(x + 0.5)`), `R = Σ n_k·10^(−k/10)`
+with `n_k` the number of other window loci (spans for `mapq_s`) whose window witness (§2.7) is
+`s* + k`, summed in increasing `k`. The `mapq_alt=` values are capped alike. The window witness is
+the lowest score among the group's in-window alignments (with `-N`, among all of them).
 
 ### 2.9 Flags
 

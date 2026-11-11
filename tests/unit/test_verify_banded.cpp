@@ -532,7 +532,7 @@ TEST_CASE("align.verify.banded_ry_budget_vs_exhaustive") {
     std::mt19937 rng(515151);
     GappedAligner aligner;
     const DamageBudget budget(0.3, 0.01, 64);
-    int n_cases = 0, n_lowest_over_ry = 0, n_found_over_ry = 0, n_none_ry = 0, failures = 0;
+    int n_cases = 0, n_lowest_over_ry = 0, n_found_over_ry = 0, n_none_ry = 0, n_window_worse = 0, failures = 0;
     for (int iter = 0; iter < 6000 && failures < 5; ++iter) {
         const int len = 10 + static_cast<int>(rng() % 7);
         const int tlen = len - 1 + static_cast<int>(rng() % 6);
@@ -597,9 +597,40 @@ TEST_CASE("align.verify.banded_ry_budget_vs_exhaustive") {
             n_none_ry += !found;
         }
         if (found) CHECK(std::find_if(all.begin(), all.end(), [&](const Cand& c) { return same(acc, c); }) != all.end());
+
+        // The window query (win_diff < max_diff, with and without the RY budget): the lowest-score
+        // accepted alignment with at most win_diff window differences (dna_diffs).
+        const int win = static_cast<int>(rng() % static_cast<unsigned>(max_diff));
+        for (const int ry : {ry_max_diff, INT_MAX}) {
+            std::vector<const Cand*> in_win;
+            for (const Cand& c : all)
+                if (accept(c.diffs, max_diff, budget, sp, ry) && dna_diffs(c.diffs, sp) <= win) in_win.push_back(&c);
+            const Cand* best_w = choose(in_win, pb);
+            GappedAln wa;
+            const bool w_found = aligner.align_accepted(pb, rules, sp, max_diff, ry, budget, wa, win);
+            if (w_found != (best_w != nullptr) ||
+                (w_found && (wa.score != best_w->score || dna_diffs(wa.diffs, sp) > win ||
+                             !accept(wa.diffs, max_diff, budget, sp, ry)))) {
+                ++failures;
+                brewery_test::record_failure(
+                    __FILE__, __LINE__,
+                    "align_accepted with win_diff " + std::to_string(win) + " differs from the exhaustive optimum: " +
+                        describe(pb, rules, sp) + " max_diff=" + std::to_string(max_diff) +
+                        " ry_max_diff=" + std::to_string(ry) + "\n      expected " +
+                        (best_w ? best_w->ops + " score " + std::to_string(best_w->score) : std::string("none")) +
+                        "\n      got " +
+                        (w_found ? std::string(wa.ops.begin(), wa.ops.end()) + " score " + std::to_string(wa.score)
+                                 : std::string("none")));
+                break;
+            }
+            const Cand* best_all = choose(accepted_any_ry, pb);
+            n_window_worse += w_found && ry == INT_MAX && best_all && wa.score > best_all->score;
+        }
     }
-    std::fprintf(stderr, "    %d cases, lowest accepted beyond the RY budget %d: %d found within it, %d none\n", n_cases,
-                 n_lowest_over_ry, n_found_over_ry, n_none_ry);
+    std::fprintf(stderr, "    %d cases, lowest accepted beyond the RY budget %d: %d found within it, %d none; %d window "
+                 "queries scored above the accepted optimum\n", n_cases, n_lowest_over_ry, n_found_over_ry, n_none_ry,
+                 n_window_worse);
+    CHECK(n_window_worse > 8);
     // The cases must exercise both outcomes of a lowest accepted alignment beyond the RY budget.
     CHECK(n_cases >= 6000 || failures > 0);
     CHECK(n_found_over_ry > 30);

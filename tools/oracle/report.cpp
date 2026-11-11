@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <map>
 #include <set>
 #include <tuple>
+#include <vector>
 
 namespace oracle {
 namespace {
@@ -197,12 +199,32 @@ std::string report_read(const std::string& name, const ReadCtx& rc, const Params
 
     // 5. MAPQ (bwa_approx_mapQ). With c1 == 1 the "n_mm == D" test depends on which best-score
     // alignment bwa reports; the representative's is used and the alternatives are flagged.
-    auto mapq_of = [&](int n1, int n2, const Group* best, int rep_mm, std::set<int>* alts) {
-        const int q = bwa_approx_mapq(n1, n2, rep_mm, rc.D);
+    // The positional model caps it (ORACLE.md §2.8): q <= round(10 log10(1 + 1/R)), R = sum over
+    // the other window groups of 10^(-(w - s*)/10), w = the group's window witness, summed by
+    // w - s* in increasing order.
+    auto lr_cap = [&](const auto& groups, int n1, int n2) {
+        if (!p.positional() || n1 != 1 || n2 <= 0) return INT_MAX;
+        std::vector<double> nd;
+        for (const auto& kv : groups) {
+            if (kv.second.best_S == sstar) continue;
+            const int w = witness(kv.second, wd_max, nullptr);
+            if (w == INT_MAX) continue;
+            const size_t delta = static_cast<size_t>(w - sstar);
+            if (delta >= nd.size()) nd.resize(delta + 1, 0.0);
+            nd[delta] += 1.0;
+        }
+        double r = 0.0;
+        for (size_t k = 0; k < nd.size(); ++k)
+            if (nd[k] > 0.0) r += nd[k] * std::pow(10.0, -static_cast<double>(k) / 10.0);
+        if (!(r > 0.0)) return INT_MAX;
+        return static_cast<int>(10.0 * std::log10(1.0 + 1.0 / r) + 0.5);
+    };
+    auto mapq_of = [&](int n1, int n2, const Group* best, int rep_mm, std::set<int>* alts, int cap) {
+        const int q = std::min(bwa_approx_mapq(n1, n2, rep_mm, rc.D), cap);
         if (n1 == 1 && best)
             for (size_t x : best->entries)
                 if (ents[x].S == sstar) {
-                    const int qa = bwa_approx_mapq(n1, n2, ents[x].mm, rc.D);
+                    const int qa = std::min(bwa_approx_mapq(n1, n2, ents[x].mm, rc.D), cap);
                     if (qa != q) alts->insert(qa);
                 }
         return q;
@@ -215,8 +237,8 @@ std::string report_read(const std::string& name, const ReadCtx& rc, const Params
     for (const auto& kv : spgroups)
         if (kv.second.best_S == sstar) best_span = &kv.second;
     std::set<int> alt_q, alt_qs;
-    const int mapq = mapq_of(c1, c2, best_locus, rep_mm, &alt_q);
-    const int mapq_s = mapq_of(c1s, c2s, best_span, rep_mm, &alt_qs);
+    const int mapq = mapq_of(c1, c2, best_locus, rep_mm, &alt_q, lr_cap(loci, c1, c2));
+    const int mapq_s = mapq_of(c1s, c2s, best_span, rep_mm, &alt_qs, lr_cap(spgroups, c1s, c2s));
 
     // 6. Format.
     std::string bl;

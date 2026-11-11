@@ -139,6 +139,11 @@ inline void pb_add_site(double* tail, int K, double p) {
 /// the fixed max_diff when fnr <= 0.
 int max_diff_for_length(int len, const AlnOptions& opt);
 
+/// Rule (b)'s threshold: --dmg-fnr as given, else the -n probability as bwa holds it (a C float,
+/// like max_diff_for_length; the oracle's dmg_fnr is the same value, ORACLE.md §2.5), else
+/// DamageBudget::kDefaultFnr (integer -n).
+double rule_b_fnr(const AlnOptions& opt);
+
 /// The search's RY difference budget k_RY (DESIGN §4): the most RY differences (transversions,
 /// read Ns and gaps, see ry_diffs) an alignment of a read of this length may have, given its
 /// DNA budget max_diff = max_diff_for_length(len, opt). --ry-maxdiff K gives K; otherwise

@@ -49,6 +49,7 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
         return 0;
     }
     set_log_level(cl.verbosity);
+    for (const std::string& w : cl.warnings) log_warning("%s", w.c_str());
     WallTimer timer;
     {
         const AlnOptions& a = cl.aln;

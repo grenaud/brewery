@@ -468,3 +468,19 @@ TEST_CASE("align.scoring.accept_with_damage_rule") {
     CHECK(!accept(d, 3, rule, p, 0));
     CHECK(accept_rule_a(d, 3, p, 1));
 }
+
+TEST_CASE("align.verify.rule_b_threshold_is_bwas_float") {
+    // Rule (b)'s threshold from -n is the C float bwa (and the oracle, ORACLE.md §2.5) holds: at
+    // -n 0.001 and delta 0.1, P(Bin(3, 0.1) > 2) = 1.0000000000000002e-3 is not below the double
+    // 0.001 but is below (float)0.001 = 0.0010000000475, so d_max(3) is 2, not 3 (fuzz round 50080).
+    AlnOptions o;
+    o.fnr = 0.001;
+    CHECK_EQ(rule_b_fnr(o), static_cast<double>(static_cast<float>(0.001)));
+    CHECK_EQ(DamageBudget(0.1, rule_b_fnr(o), 8).d_max(3), 2);
+    CHECK_EQ(DamageBudget(0.1, 0.001, 8).d_max(3), 3);
+    o.dmg_fnr = 0.001;  // --dmg-fnr is used as given
+    CHECK_EQ(rule_b_fnr(o), 0.001);
+    o.dmg_fnr = -1.0;
+    o.fnr = -1.0;  // integer -n
+    CHECK_EQ(rule_b_fnr(o), DamageBudget::kDefaultFnr);
+}

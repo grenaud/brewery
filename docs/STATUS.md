@@ -690,6 +690,13 @@ the index; bwa = `aln -n 0.01 -o 2 -l 16500` + `samse`/`sampe`. One run per conf
   MAPQ ≥ 25 have ≤ 3 events in 85-100% of cases. A damage-event cap that depends on read length (or a
   terminal damage model) is the obvious lever; it belongs to the rule-(b) calibration below and needs a
   decision, so it is not applied.
+* **Positional damage model (`--damage-decay`, opt-in, DESIGN §5.6): speed before calibration.** On
+  rCRS ch_extreme merged (123,973 reads, `-n 0.01 -o 2 -l 16500 -t 8`): constant model 2.7 s CPU / 0.8 s
+  wall / 95,082 mapped; `--damage-decay 0.3` 68.9 s CPU / 9.3 s wall / 74,062 mapped (bb8b40a: 94.2 s /
+  12.6 s, same output; the oracle takes 12.2 s wall). Peak RSS 524 MB vs 148 MB. The cost is in the reads
+  the model rejects: about half is the exhaustive RY search they now run to the end, half the gapped
+  rule-(b) DP over their candidates (callgrind on 2k reads). It is about 25x the constant model in CPU and
+  must be reported next to accuracy in the chr1/hg38 calibration; per-locus rejection caching is the next lever.
 * **Damage model calibration (decision for the user; measured 2026-11-09, docs/CALIBRATION.md).**
   Before Step 1, rule (b) at δ = 0.3 accepted 0.7-1.9% of the bacterial reads against rCRS and 8.5% of
   the chr21 contaminants. On the Step-1 build (RY budget) that is already down to 506 of 375,695 bacterial

@@ -170,6 +170,13 @@ public:
                 bool gapped, int max_diff, int ry_max_diff, const DamageRule& rule, DnaAln& out,
                 GappedRejects* rejects = nullptr) const;
 
+    /// The lowest-score accepted alignment of a gapped candidate's window whose window
+    /// differences (dna_diffs) are at most win_diff (GappedAligner::align_accepted's win_diff);
+    /// false if there is none. The engine asks it for a locus whose verified alignments all lie
+    /// outside the reporting window by their differences alone (ORACLE.md §2.7).
+    bool verify_in_window(const uint8_t* read, int len, uint64_t sa_pos, int n_ins, int n_del, int max_diff,
+                          int ry_max_diff, const DamageRule& damage, int win_diff, DnaAln& out) const;
+
     /// Fills a.md, a.nm and a.n_ambiguous of an alignment verify() returned for `read` (original orientation,
     /// as passed to verify()), whatever VerifyParams::with_md says.
     void fill_md(const uint8_t* read, int len, DnaAln& a) const;

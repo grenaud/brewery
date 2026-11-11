@@ -1021,3 +1021,151 @@ TEST_CASE("align.engine.seed_search_queue_limit") {
     CHECK(capped.stats().aborted > 0);
     CHECK_EQ(plain.stats().aborted, uint64_t{0});
 }
+
+namespace {
+
+/// An index `name` of one contig "c0" (random A/C/G/T background with `segments` planted at the
+/// given offsets), built in `dir`; returns its prefix.
+std::string planted_index(const TempDir& dir, const std::string& name, uint32_t seed, size_t n,
+                          const std::vector<std::pair<size_t, std::string>>& segments) {
+    std::mt19937 rng(seed);
+    std::string seq = random_dna(rng, n);
+    for (const auto& [at, s] : segments) seq.replace(at, s.size(), s);
+    const std::string fasta = dir.file(name + ".fa");
+    brewery_test::write_file(fasta, ">c0\n" + seq + "\n");
+    const std::string prefix = dir.file(name);
+    const LogLevel saved = log_level();
+    set_log_level(LogLevel::Warning);
+    build_index(fasta, prefix, IndexBuildOptions{});
+    set_log_level(saved);
+    return prefix;
+}
+
+}  // namespace
+
+TEST_CASE("align.engine.window_locus_with_costlier_alignment") {
+    // A locus can be in the window only through an alignment that its gapped window does not
+    // return first (ORACLE.md §2.7). Read: locus A with one inserted base (21M1I9M, S = 110).
+    // Locus B = A with its last base changed by a transition: 21M1I9M with one more mismatch
+    // (S = 140, 2 differences, in the window), but also 31M with 6 mismatches (S = 130, 4
+    // differences, beyond the window d* + 1 = 2). With -n 4 and an RY budget >= 2 the RY search
+    // reaches B through both paths and the gapped window yields the 31M first; B must still count
+    // (X1 = 1, MAPQ 23), as with an RY budget of 1 (which excludes the 31M) and in bwa
+    // (fuzz round 50078). Constant and positional models alike.
+    TempDir dir;
+    const std::string a = "GTAAACGATATATTTCGTACCTAGTTCATAATTTAGTATTTAATAGATAGATTCTAGTTCTAAATTTATAAAAAGTTAACATTAGAGATTC";
+    const std::string b = "GTAAACGATATATTTCGTACCTAGTTCATAATTTAGTATTTAATAGATAGATTCTAGTTTTAAATTTATAAAAAGTTAACATTAGAGATTC";
+    const std::string prefix = planted_index(dir, "w", 50078, 3000, {{500, a}, {2000, b}});
+    const Read r = make_read("l2_143", "ATTTAGTATTTAATAGATAGATTTCTAGTTC", ReadKind::Mate2);
+    for (const double decay : {0.0, 1.0}) {
+        for (const int ry : {1, 2, 3}) {
+            AlnOptions opt = adna_options();
+            opt.fnr = -1.0;
+            opt.max_diff = 4;
+            opt.ry_max_diff = ry;
+            opt.early_stop = false;
+            opt.damage_decay = decay;
+            opt.damage_floor = 0.3;
+            Engine e(prefix, opt);
+            const AlnResult res = e.align_read(r);
+            REQUIRE(res.mapped);
+            CHECK_EQ(res.pos, int64_t{530});
+            CHECK_EQ(cigar_string(res.cigar), std::string("21M1I9M"));
+            CHECK_EQ(res.x0, 1);
+            CHECK_EQ(res.x1, 1);
+            CHECK_EQ(static_cast<int>(res.mapq), 23);
+        }
+    }
+}
+
+TEST_CASE("align.engine.positional_mapq_near_ties") {
+    // The positional model separates loci that differ only in where a damage event sits; the MAPQ
+    // cap (DESIGN §5.6) keeps such near-ties near 0 instead of bwa's 23 for c1 = 1, c2 = 1. Read:
+    // T at positions 3 and 4; locus A has C at 3, locus B C at 4 (one C->T each). With decay 0.3
+    // the costs are 10 and 11: R = 10^-0.1, cap round(10 log10(1 + 1/R)) = 4. Constant model: a
+    // tie (X0 = 2, MAPQ 0). A locus that is one transversion worse leaves bwa's MAPQ (23).
+    TempDir dir;
+    std::mt19937 rng(7);
+    std::string core = random_dna(rng, 40);
+    core[3] = 'T';
+    core[4] = 'T';
+    const std::string read_seq = core;
+    std::string la = core, lb = core;
+    la[3] = 'C';
+    lb[4] = 'C';
+    std::string lc = la;  // A with a transversion in the middle
+    lc[20] = lc[20] == 'A' || lc[20] == 'G' ? 'C' : 'A';
+    for (const bool reverse : {false, true}) {
+        const auto planted = [&](const std::string& s) { return reverse ? dna::reverse_complement_copy(s) : s; };
+        const std::string near_tie = planted_index(dir, reverse ? "tie_r" : "tie_f", 11, 1600, {{500, planted(la)}, {1040, planted(lb)}});
+        const std::string mismatch = planted_index(dir, reverse ? "mm_r" : "mm_f", 11, 1600, {{500, planted(la)}, {1040, planted(lc)}});
+        for (const double decay : {0.0, 0.3}) {
+            AlnOptions opt = adna_options();
+            opt.damage_decay = decay;
+            {
+                Engine e(near_tie, opt);
+                const AlnResult res = e.align_read(make_read("r", read_seq));
+                REQUIRE(res.mapped);
+                if (decay == 0.0) {
+                    CHECK_EQ(res.x0, 2);
+                    CHECK_EQ(static_cast<int>(res.mapq), 0);
+                } else {
+                    CHECK_EQ(res.x0, 1);
+                    CHECK_EQ(res.x1, 1);
+                    CHECK_EQ(static_cast<int>(res.mapq), 4);
+                }
+            }
+            {
+                Engine e(mismatch, opt);
+                const AlnResult res = e.align_read(make_read("r", read_seq));
+                REQUIRE(res.mapped);
+                CHECK_EQ(res.x0, 1);
+                CHECK_EQ(res.x1, 1);
+                CHECK_EQ(static_cast<int>(res.mapq), 23);
+            }
+        }
+    }
+}
+
+TEST_CASE("align.engine.positional_profile_ignores_quality_trimming") {
+    // -q trims bases, not the molecule: the 3' damage curve starts at the read's last base as
+    // sequenced. A 50 bp merged read whose last 10 bases are trimmed (Q2) carries five G->A 10-14
+    // bases from its 3' end, beyond what the floor-rate tail allows: it must be rejected like the
+    // same read at full quality, while its 40 bp prefix (where the events are terminal) maps.
+    TempDir dir;
+    std::mt19937 rng(3);
+    std::string loc;
+    for (int i = 0; i < 25; ++i) loc += "AT"[rng() & 1];
+    loc += std::string(15, 'G');
+    for (int i = 0; i < 10; ++i) loc += "AT"[rng() & 1];
+    std::string bg;
+    for (int i = 0; i < 400; ++i) bg += "AT"[rng() & 1];
+    std::string read_seq = loc;
+    for (int i = 35; i < 40; ++i) read_seq[static_cast<size_t>(i)] = 'A';
+    const std::string fasta = dir.file("t.fa");
+    brewery_test::write_file(fasta, ">chrT\n" + bg + loc + bg + "\n");
+    const std::string prefix = dir.file("t");
+    {
+        const LogLevel saved = log_level();
+        set_log_level(LogLevel::Warning);
+        build_index(fasta, prefix, IndexBuildOptions{});
+        set_log_level(saved);
+    }
+    AlnOptions opt = adna_options();
+    opt.damage = 0.5;
+    opt.damage_decay = 0.2;
+    opt.trim_qual = 20;
+    Engine e(prefix, opt);
+    Read trimmed = make_read("trimq", read_seq);
+    trimmed.qual.assign(50, 40);
+    std::fill(trimmed.qual.begin() + 40, trimmed.qual.end(), uint8_t{2});
+    Read full = make_read("full", read_seq);
+    full.qual.assign(50, 40);
+    Read prefix40 = make_read("prefix40", read_seq.substr(0, 40));
+    prefix40.qual.assign(40, 40);
+    CHECK(!e.align_read(trimmed).mapped);
+    CHECK(!e.align_read(full).mapped);
+    const AlnResult p = e.align_read(prefix40);
+    CHECK(p.mapped);
+    CHECK_EQ(p.pos, int64_t{400});
+}
