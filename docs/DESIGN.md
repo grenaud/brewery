@@ -18,8 +18,9 @@ Research behind the decisions below is in `docs/research/`.
    matches.
 2. **Faster than that bwa command** (the long-term goal). SIMD and multithreading come after correctness.
 3. **Everything goes through the RY index.** There is no DNA or 3-letter fallback index.
-4. **Damage model:** a single constant probability δ for C→T and G→A. It does not depend on position and
-   uses no profiles for now. Ref T→read C and ref A→read G are never damage.
+4. **Damage model:** a single constant probability δ for C→T and G→A (the default), or the positional
+   model of §5.6 (`--damage-decay`, 2026-11-11: δ by read position, read type and library type,
+   decaying from the molecule ends towards a floor). Ref T→read C and ref A→read G are never damage.
 5. **Input:** BAM/SAM/FASTQ(.gz) read from a path, `-` or `/dev/fd/N` in a single pass. A single BAM can
    mix merged reads and paired-end reads. **Output:** SAM/BAM with bwa-style fields and tags, with the
    input's aux tags passed through.
@@ -222,8 +223,7 @@ For each RY hit (SA interval and path counters):
    * `s_dmg = round(−10·log10(δ))` in internal ×10 units, i.e. phred-scaled. δ=0.3 gives s_dmg=5;
      s_mm=30 corresponds to bwa's 3.
    * Because {C→T, G→A} in reference orientation is closed under reverse complement, the constant-δ model
-     needs no strand bookkeeping. A position-dependent model would need read orientation (see
-     damage_models research, later).
+     needs no strand bookkeeping. The positional model (§5.6) classifies in read orientation.
 4. **Accept** if either rule holds. Both are O(1) table lookups precomputed per read length:
    * (a) `n_other + d ≤ k` (bwa's own rule, with n_other = n_other_mm + n_gapo + n_gape in GAPE mode).
      This guarantees the superset property (with `k_RY = D`; a smaller RY budget trades it, §4).
@@ -242,6 +242,72 @@ For each RY hit (SA interval and path counters):
    rule-(b)-only primaries at `phred(1 − exp(−N p))`. All are monotone in `(d, m)`, so the verifier's
    Pareto DP stays exact.
 5. Duplicates (the same strand and position reached by several RY paths) are merged, keeping the best S.
+
+### 5.6 Positional damage model (`--damage-decay`, 2026-11-11)
+
+Off by default (`--damage-decay 0`: the constant model above, the same code path and output as
+before). With `--damage-decay λ > 0`:
+
+* **Rate by distance.** A damage-compatible substitution at distance x from the molecule end where
+  its type is raised has rate `f(x) = floor + (δ_end − floor)·(1 − λ)^x`, with `δ_end = --damage`
+  and `floor = --damage-floor` (default 0.01); elsewhere the rate is `floor`. `λ = 1` raises only
+  the terminal base. Computed as written (`std::pow`, `-ffp-contract=off`), so the oracle's
+  independent code gives the same doubles.
+* **Read orientation.** Every site is classified in read orientation (5'→3' as sequenced): the
+  verifier maps a forward-strand offset k of a reverse-strand hit to read position L−1−k and
+  complements the base; the banded DP and the oracle already work in read orientation. A
+  damageable site whose read base is C/T is a **C→T site** (target C), one whose read base is A/G
+  a **G→A site** (target G). Position i of a read of length L (after `-q` trimming):
+
+  | read type (from `ReadKind`) | library | C→T rate | G→A rate |
+  |---|---|---|---|
+  | merged, adapter-trimmed and plain single-end reads (both molecule ends) | ds | f(i) | f(L−1−i) |
+  | same | ss (`--ss-library`) | f(min(i, L−1−i)) | floor |
+  | mate 1 or mate 2 of a pair, and lone mates (only their own 5' end is a molecule end) | ds | f(i) | floor |
+  | mate 1 | ss | f(i) | floor |
+  | mate 2 (the copy strand, read from the molecule's 3' end) | ss | floor | f(i) |
+
+* **Score.** A damage event at read position i costs `min(s_mm, round(−10·log10 δ(i)))` (internal
+  units; δ = 0.3 → 5, 0.01 → 20, below 0.001 → 30 = s_mm). Non-damage differences are scored as
+  before, so S = s_mm·n_other_mm + Σ cost(i) + gaps (`DiffCounts::dmg_score`). The RY search is
+  unchanged (its RY score is still a lower bound: damage costs ≥ 0).
+* **Rule (b).** `d ≤ d_max(m)` becomes the Poisson-binomial tail over the alignment's own
+  damageable sites: accepted iff `n_other ≤ D` and `P(X ≥ d) ≥ fnr`, `X = Σ Bernoulli(δ(i))` over
+  the sites, the same threshold as before (`--dmg-fnr`, else `-n`). The tail is the exact DP
+  `T'[t] = T[t](1−δ) + T[t−1]δ` over the sites in increasing read position
+  (`poisson_binomial_tail`, `pb_add_site`), truncated at d (the truncation does not change
+  `T[t]` for t ≤ d). It is computed only when rule (a) fails and everything else of rule (b) holds
+  (`rule_b_needs_tail`); a per-read cap `k_cap` (the largest d whose tail over *every* non-N read
+  position is ≥ fnr) rejects larger d without it. With a flat rate (`floor = δ_end`) the tail is
+  the binomial tail, i.e. the constant rule (unit test). The `--dmg-*` knobs keep their (d, m)
+  tests; rule (a), the RY budget, MAPQ and the window are unchanged.
+* **Gapped DP.** Substitution costs are per read row. The exact rule-(b) pass keeps, per cell, the
+  Pareto set of labels (d, m, damage score, tail vector `P(X ≥ t)`, t ≤ k_cap) under componentwise
+  dominance, which is exact because the tail recurrence is monotone in the tail vector (also in
+  floating point: rounding is monotone). Labels record their predecessor, so the traceback follows
+  the exact path; identical labels keep the first predecessor in the canonical traceback order, and
+  ties at the end are resolved by comparing gap placements. A pre-check (fewest damage events of an
+  alignment within the budget, a counting DP) rejects windows where that minimum exceeds k_cap and
+  marks the cells the Pareto pass can skip. Insertions are not shifted left afterwards (that would
+  move an aligned base to another read position and change its cost); deletions are.
+* **Pairs.** The Smith-Waterman mate rescue keeps its single damage score (round(3·s_dmg/s_mm)
+  from `--damage`); the rescued mate's YD counts are reported as before.
+* **Oracle.** `tools/oracle` implements the same definition independently (ORACLE.md §2.4: labels
+  carry the damage score and the set of damageable read positions; `--read-type`), and the
+  validation `tools/validate/run_positional_validation.sh` compares BreWeRY with it on the rCRS
+  sets (merged reads and lone mates).
+* **What the tail does not see.** `P(X ≥ d)` counts events over *all* damageable sites, not which
+  sites carry them: five floor-rate G→A at the 3' end of an ss merged read can still pass when the
+  read's C sites near both ends carry high rates. Where the events sit enters the score (and so
+  the choice between loci), not the acceptance (test `align.engine.positional_damage_read_types`
+  derives its verdicts from the profile for that reason).
+* **Status (2026-11-11).** Oracle equality (`compare.py --strict`) on all 24 runs of the
+  validation (8 merged rCRS sets + 4 lone-mate sets × `--damage-decay 0.3` and `--damage 0.5
+  --damage-decay 0.1 --damage-floor 0.03`). Cost: reads rule (b) now rejects send their gapped
+  candidates through the counting pre-check and the Pareto pass; on rCRS vi_extreme merged reads
+  (126k, `-t 8`) CPU 2.2 s (constant) → 29.8 s (`--damage-decay 0.3`), 13.9 s (`--damage 0.5
+  --damage-decay 0.1 --damage-floor 0.03`); mapped 97,065 → 78,153 / 96,232 (mapped, not correct:
+  the choice of λ, δ_end and floor is for calibration on chr1/hg38 with truth).
 
 ## 6. Hit selection, MAPQ and tags
 
@@ -297,7 +363,8 @@ and no locks on the index. Output is written in input order.
 3. Search schemes over a bidirectional RY index (FMD-style, since complement = bit flip), so that each
    of the k mismatches is not explored from every position (see `fast_search.md`).
 4. Thread scaling, NUMA-friendly index loading (mmap), human-genome index construction.
-5. Revisit the damage model: position-dependent δ and library type.
+5. Revisit the damage model: position-dependent δ and library type (implemented as §5.6, opt-in;
+   the default awaits calibration).
 
 ## 11. Open items
 

@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 
 namespace brewery {
 
@@ -39,6 +40,71 @@ const std::array<int, 256>& g_log_n() {
 }
 
 }  // namespace
+
+namespace {
+constexpr int kRateTable = 1024;
+}  // namespace
+
+DamageModel::DamageModel(double delta_end, double decay, double floor, bool ss_library, int s_mm, bool bwa_compat)
+    : positional_(decay > 0.0 && !bwa_compat), ss_(ss_library), end_(delta_end), decay_(decay), floor_(floor),
+      s_mm_(s_mm) {
+    floor_cost_ = cost_of_rate(floor_);
+    if (!positional_) return;
+    rates_.resize(kRateTable);
+    costs_.resize(kRateTable);
+    for (int k = 0; k < kRateTable; ++k) {
+        rates_[static_cast<size_t>(k)] = rate(k);
+        costs_[static_cast<size_t>(k)] = cost_of_rate(rates_[static_cast<size_t>(k)]);
+    }
+}
+
+DamageModel DamageModel::from_options(const AlnOptions& opt, const ScoringParams& sp) {
+    return DamageModel(opt.damage, opt.damage_decay, opt.damage_floor, opt.ss_library, sp.s_mm, opt.bwa_compat);
+}
+
+double DamageModel::rate(int dist) const {
+    return floor_ + (end_ - floor_) * std::pow(1.0 - decay_, static_cast<double>(dist));
+}
+
+int DamageModel::cost_of_rate(double r) const {
+    if (!(r > 0.0)) return s_mm_;
+    const double phred = std::round(-10.0 * std::log10(r));
+    return static_cast<int>(std::clamp(phred, 0.0, static_cast<double>(s_mm_)));
+}
+
+DamageProfile DamageModel::profile(DamageEnds ends, int len) const {
+    DamageProfile p;
+    p.model = this;
+    p.len = len;
+    if (ends == DamageEnds::Both) {
+        p.ct = ss_ ? DamageCurve::Ends : DamageCurve::Five;
+        p.ga = ss_ ? DamageCurve::Flat : DamageCurve::Three;
+    } else if (ss_ && ends == DamageEnds::Mate2) {
+        p.ct = DamageCurve::Flat;
+        p.ga = DamageCurve::Five;
+    } else {
+        p.ct = DamageCurve::Five;
+        p.ga = DamageCurve::Flat;
+    }
+    return p;
+}
+
+double poisson_binomial_tail(const double* p, int n, int d) {
+    if (d <= 0) return 1.0;
+    if (d > n) return 0.0;
+    constexpr int kStack = 64;
+    double stack_buf[kStack];
+    std::vector<double> heap;
+    double* t = stack_buf;
+    if (d > kStack) {
+        heap.assign(static_cast<size_t>(d), 0.0);
+        t = heap.data();
+    } else {
+        std::fill(stack_buf, stack_buf + d, 0.0);
+    }
+    for (int k = 0; k < n; ++k) pb_add_site(t, d, p[k]);
+    return t[d - 1];
+}
 
 ScoringParams ScoringParams::from_options(const AlnOptions& opt) {
     ScoringParams p;
@@ -156,8 +222,26 @@ double DamageRule::log10_chance(int d, int m) const {
     return log10_n_ + log10_half_binomial_tail(n_cg_, m - d) + log10_half_binomial_tail(n_at_, n_at_ - d);
 }
 
+void DamageRule::set_positional(const DamageProfile& prof, double fnr, const uint8_t* read, int len) {
+    positional_ = true;
+    profile_ = prof;
+    fnr_ = fnr > 0.0 ? fnr : DamageBudget::kDefaultFnr;
+    // k_cap: the tail over every non-N position bounds the tail of any alignment's sites (adding a
+    // site never lowers a tail); grow K until the tail at K + 1 falls below fnr.
+    std::vector<double> p;
+    p.reserve(static_cast<size_t>(std::max(len, 0)));
+    for (int i = 0; i < len; ++i)
+        if (read[i] <= 3) p.push_back(prof.delta(i, read[i]));
+    const int n = static_cast<int>(p.size());
+    std::vector<double> t(static_cast<size_t>(n) + 1, 0.0);
+    for (int k = 0; k < n; ++k) pb_add_site(t.data(), n, p[static_cast<size_t>(k)]);
+    k_cap_ = 0;
+    while (k_cap_ < n && t[static_cast<size_t>(k_cap_)] >= fnr_) ++k_cap_;
+}
+
 bool DamageRule::ok(int d, int m) const {
-    if (!enabled_ || d > budget_->d_max(m) || m - d < min_informative_) return false;
+    if (!enabled_ || m - d < min_informative_) return false;
+    if (positional_ ? d > k_cap_ : d > budget_->d_max(m)) return false;
     // A small tolerance keeps the test exact against round-off in the table sums.
     return !chance_test_ || log10_chance(d, m) <= log10_alpha_ + 1e-9;
 }
@@ -173,7 +257,8 @@ int chance_mapq(double log10_chance) {
 }
 
 int dna_score(const DiffCounts& d, const ScoringParams& p) {
-    return p.s_mm * d.n_mm_other + p.s_dmg * d.n_damage + p.s_gapo * d.n_gapo + p.s_gape * d.n_gape;
+    const int dmg = d.dmg_score >= 0 && !p.bwa_compat ? d.dmg_score : p.s_dmg * d.n_damage;
+    return p.s_mm * d.n_mm_other + dmg + p.s_gapo * d.n_gapo + p.s_gape * d.n_gape;
 }
 
 int dna_diffs(const DiffCounts& d, const ScoringParams& p) {
@@ -189,7 +274,17 @@ bool accept(const DiffCounts& d, int max_diff, const DamageRule& rule, const Sco
     if (ry_diffs(d, p) > ry_max_diff) return false;
     const int other = d.n_mm_other + d.n_gapo + (p.gape_mode ? d.n_gape : 0);
     if (other + d.n_damage <= max_diff) return true;
-    return !p.bwa_compat && other <= max_diff && rule.ok(d.n_damage, d.n_damageable);
+    if (p.bwa_compat || other > max_diff || !rule.ok(d.n_damage, d.n_damageable)) return false;
+    if (!rule.positional() || d.n_damage == 0) return true;
+    if (d.dmg_tail < 0.0) throw std::logic_error("accept: positional damage tail not computed");
+    return rule.tail_ok(d.n_damage, d.dmg_tail);
+}
+
+bool rule_b_needs_tail(const DiffCounts& d, int max_diff, const DamageRule& rule, const ScoringParams& p,
+                       int ry_max_diff) {
+    if (!rule.positional() || p.bwa_compat || d.n_damage == 0 || ry_diffs(d, p) > ry_max_diff) return false;
+    const int other = d.n_mm_other + d.n_gapo + (p.gape_mode ? d.n_gape : 0);
+    return other + d.n_damage > max_diff && other <= max_diff && rule.ok(d.n_damage, d.n_damageable);
 }
 
 bool accept_rule_a(const DiffCounts& d, int max_diff, const ScoringParams& p, int ry_max_diff) {

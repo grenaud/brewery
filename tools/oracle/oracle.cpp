@@ -73,7 +73,8 @@ public:
         const int L = static_cast<int>(r.seq.size());
         if (L == 0) return report_unaligned(r.name, 0, 0, "empty", opt_.ro);
         const int D = p_.max_diff_for(L);
-        if (L > kMaxReadLen) return report_unaligned(r.name, L, D, "too_long", opt_.ro);
+        if (L > kMaxReadLen || (p_.positional() && L > kMaxPositionalLen))
+            return report_unaligned(r.name, L, D, "too_long", opt_.ro);
         ReadCtx rc;
         rc.seq = r.seq.data();
         rc.L = L;
@@ -207,6 +208,11 @@ private:
         "  --damage F       constant C->T / G->A probability [0.3]\n"
         "  --bwa-compat     damage scored and budgeted as a mismatch, rule (b) off\n"
         "  --dmg-fnr F      threshold of rule (b) [the -n fraction, or 0.04]\n"
+        "  --damage-decay F positional model: rate floor + (damage - floor) * (1 - F)^dist from the\n"
+        "                   molecule ends (reads up to %d bp); 0 = constant [0]\n"
+        "  --damage-floor F rate the positional model decays towards [0.01]\n"
+        "  --ss-library     single-stranded library (C->T at both ends, no G->A excess)\n"
+        "  --read-type T    both|mate1|mate2: molecule ends the reads cover [both]\n"
         "  --max-gape INT   maximum gap extensions (GAPE mode) [6]\n"
         "  --ry-err F       RY budget K = bwa_cal_maxdiff(L, F, -n threshold), at most D [%g;\n"
         "                   --bwa-compat: none]\n"
@@ -221,7 +227,7 @@ private:
         "  --junctions      also align across contig boundaries and the F|rc(F) junction of bwa's\n"
         "                   concatenated text, and flag them (junction=SIDES:S); diagnostic only\n"
         "  --stats          print work counters to stderr\n",
-        kMaxReadLen, Params::kDefaultRyErr);
+        kMaxReadLen, kMaxPositionalLen, Params::kDefaultRyErr);
     std::exit(status);
 }
 
@@ -241,7 +247,7 @@ double parse_double(const char* s, const char* what) {
 
 Options parse_args(int argc, char** argv) {
     Options o;
-    enum { kDamage = 1000, kCompat, kDmgFnr, kMaxGape, kWindow, kMaxPrint, kEngine, kNoFilter, kFasta, kStats, kMinPiece, kJunctions, kRyErr, kRyMaxDiff };
+    enum { kDamage = 1000, kCompat, kDmgFnr, kMaxGape, kWindow, kMaxPrint, kEngine, kNoFilter, kFasta, kStats, kMinPiece, kJunctions, kRyErr, kRyMaxDiff, kDecay, kFloor, kSs, kReadType };
     static const option longopts[] = {
         {"damage", required_argument, nullptr, kDamage},  {"bwa-compat", no_argument, nullptr, kCompat},
         {"dmg-fnr", required_argument, nullptr, kDmgFnr}, {"max-gape", required_argument, nullptr, kMaxGape},
@@ -250,6 +256,8 @@ Options parse_args(int argc, char** argv) {
         {"fasta", no_argument, nullptr, kFasta},          {"stats", no_argument, nullptr, kStats},
         {"min-piece", required_argument, nullptr, kMinPiece}, {"junctions", no_argument, nullptr, kJunctions},
         {"ry-err", required_argument, nullptr, kRyErr},   {"ry-maxdiff", required_argument, nullptr, kRyMaxDiff},
+        {"damage-decay", required_argument, nullptr, kDecay}, {"damage-floor", required_argument, nullptr, kFloor},
+        {"ss-library", no_argument, nullptr, kSs},        {"read-type", required_argument, nullptr, kReadType},
         {"help", no_argument, nullptr, 'h'},
         {nullptr, 0, nullptr, 0}};
     int c;
@@ -280,6 +288,15 @@ Options parse_args(int argc, char** argv) {
         case 't': o.threads = std::max(1, parse_int(optarg, "-t")); break;
         case kDamage: o.p.damage = parse_double(optarg, "--damage"); break;
         case kCompat: o.p.bwa_compat = true; break;
+        case kDecay: o.p.damage_decay = parse_double(optarg, "--damage-decay"); break;
+        case kFloor: o.p.damage_floor = parse_double(optarg, "--damage-floor"); break;
+        case kSs: o.p.ss_library = true; break;
+        case kReadType:
+            if (!std::strcmp(optarg, "both")) o.p.read_type = 0;
+            else if (!std::strcmp(optarg, "mate1")) o.p.read_type = 1;
+            else if (!std::strcmp(optarg, "mate2")) o.p.read_type = 2;
+            else fail("--read-type: expected both, mate1 or mate2");
+            break;
         case kDmgFnr: o.p.dmg_fnr = parse_double(optarg, "--dmg-fnr"); break;
         case kMaxGape: o.p.max_gape = parse_int(optarg, "--max-gape"); break;
         case kRyErr:

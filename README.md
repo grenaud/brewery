@@ -97,6 +97,11 @@ bwa aln's generic settings (`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
   `--xa-hits` (`-n`), `--xa-hits-disc` (`-N`), `--no-mate-sw` (`-s`), `--force-isize` (`-A`).
 - **Read group:** `-r '@RG\tID:..'`.
 - **Damage:** `--damage P` sets the constant C→T / G→A probability. The default of 0.3 is provisional.
+  `--damage-decay F` (off by default) switches to the positional model (docs/DESIGN.md §5.6): the
+  rate decays from P at the molecule ends towards `--damage-floor` (0.01), C→T from the 5' end and
+  G→A from the 3' end of merged/single reads, C→T from the 5' end only for mates, `--ss-library` for
+  single-stranded libraries; damage events are scored by position and rule (b) uses the
+  Poisson-binomial tail of the aligned C/G sites.
   `--bwa-compat` scores damage like any mismatch, to reproduce bwa's hits. The `YD:i` tag counts the
   substitutions explained by damage. `--dmg-fnr`, `--dmg-min-len`, `--dmg-min-info`, `--dmg-alpha` and
   `--dmg-mapq` calibrate the damage acceptance rule; they are off by default, and docs/CALIBRATION.md

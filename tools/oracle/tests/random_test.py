@@ -59,6 +59,13 @@ PARAM_SETS = [
     ["-n", "0.01", "-o", "2", "--ry-err", "0.005", "--damage", "0.1"],
     ["-n", "4", "-o", "2", "--ry-maxdiff", "1", "--bwa-compat", "-O", "6", "-E", "3"],
     ["-n", "0.04", "-o", "2", "--ry-err", "0.01", "-N", "--junctions"],
+    # Positional damage model (ORACLE.md 2.4): read types, ss libraries, slow/fast decay, RY budget.
+    ["-n", "0.01", "-o", "2", "--damage-decay", "0.3"],
+    ["-n", "3", "-o", "2", "--damage-decay", "0.5", "--damage-floor", "0.05", "--read-type", "mate1"],
+    ["-n", "3", "-o", "2", "--damage-decay", "0.2", "--ss-library", "-O", "6", "-E", "3"],
+    ["-n", "4", "-o", "2", "--damage-decay", "0.4", "--ss-library", "--read-type", "mate2", "--ry-maxdiff", "1"],
+    ["-n", "3", "-o", "2", "--damage", "0.5", "--damage-decay", "1.0", "--damage-floor", "0.001", "--dmg-fnr", "0.2", "-N"],
+    ["-n", "0.01", "-o", "2", "--damage-decay", "0.1", "--damage", "0.6", "--read-type", "mate2", "--junctions"],
 ]
 
 

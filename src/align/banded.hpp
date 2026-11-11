@@ -31,13 +31,46 @@ constexpr bool is_damageable(uint8_t ref, uint8_t read) {
     return (ref == 1 || ref == 2) && read <= 3 && ((ref ^ read) & 1) == 0;
 }
 
+/// The damageable sites of one alignment under the positional model (DESIGN §5.6): fills
+/// DiffCounts::dmg_score (summed DamageProfile::cost of the damage events) and dmg_tail
+/// (poisson_binomial_tail over the sites in increasing read position). Sites are added in
+/// increasing or, with `descending`, decreasing read position.
+class DamageSites {
+public:
+    void reset(const DamageProfile& prof, bool descending) {
+        prof_ = &prof;
+        descending_ = descending;
+        p_.clear();
+        score_ = 0;
+    }
+    /// A damageable site at read position i (read orientation) whose read base is b (0..3).
+    void add(int i, uint8_t b, bool damaged) {
+        p_.push_back(prof_->delta(i, b));
+        if (damaged) score_ += prof_->cost(i, b);
+    }
+    /// Sets d.dmg_score, and d.dmg_tail = P(X >= d.n_damage) when with_tail (else -1).
+    void finish(DiffCounts& d, bool with_tail);
+
+private:
+    const DamageProfile* prof_ = nullptr;
+    bool descending_ = false;
+    std::vector<double> p_;
+    int score_ = 0;
+};
+
 /// Counts of the ungapped alignment of read[0, len) against ref[0, len) (same strand).
-DiffCounts count_ungapped(const uint8_t* read, int len, const uint8_t* ref);
+/// With a positional profile (`prof` non-null and positional) also dmg_score and dmg_tail: `read`
+/// is then oriented to `ref`'s strand, and `reverse` says that this is the reverse complement of
+/// the read (read position len-1-k, read base 3 - read[k]).
+DiffCounts count_ungapped(const uint8_t* read, int len, const uint8_t* ref, const DamageProfile* prof = nullptr,
+                          bool reverse = false);
 
 /// Counts of an alignment: `cigar` is BAM-encoded M/I/D (empty = `len`M), `read` and `ref`
 /// are on the same strand and `ref` points at the alignment's first reference base. Each
-/// I or D run is one gap open plus (length - 1) extensions, as bwa counts them.
-DiffCounts count_aligned(const std::vector<uint32_t>& cigar, const uint8_t* read, int len, const uint8_t* ref);
+/// I or D run is one gap open plus (length - 1) extensions, as bwa counts them. `prof` and
+/// `reverse` as for count_ungapped.
+DiffCounts count_aligned(const std::vector<uint32_t>& cigar, const uint8_t* read, int len, const uint8_t* ref,
+                         const DamageProfile* prof = nullptr, bool reverse = false);
 
 /// SAM MD (without "MD:Z:") and NM of an alignment, exactly as bwa_cal_md1 writes them
 /// (spec §4.6); arguments as for count_aligned, with the read oriented to the forward strand.
@@ -57,7 +90,10 @@ std::vector<uint32_t> cigar_from_ops(const std::vector<char>& ops, bool reverse)
 /// not change; one aligned base always stays before each gap. bwa_refine_gapped's ksw_global
 /// places gaps this way (spec §4.5) without the end-skip rule, which constrains only bwa's
 /// search: a gap the search put just inside the margin is shifted further left in bwa's CIGAR.
-void left_align_gaps(std::vector<uint32_t>& cigar, const uint8_t* read, const uint8_t* ref);
+/// With `insertions` false only deletions move: shifting an insertion moves the aligned base to
+/// another read position, which changes its cost under the positional damage model (a deletion
+/// shift keeps the reference base of every read position).
+void left_align_gaps(std::vector<uint32_t>& cigar, const uint8_t* read, const uint8_t* ref, bool insertions = true);
 
 /// bwa aln's constraints on gaps (spec §3.5, §3.10 A2/A3/A6).
 struct GapRules {
@@ -85,6 +121,11 @@ struct GappedProblem {
     /// which keeps the locus of the RY hit.
     bool pin_beg = false;
     bool pin_end = false;
+    /// Positional damage model (DESIGN §5.6; null or constant: s_dmg per damage event): a damage
+    /// event at read index a costs damage->cost(a, read[a]), the alignments' DiffCounts carry
+    /// dmg_score and dmg_tail, and align_accepted's rule (b) uses the Poisson-binomial tail (the
+    /// DamageRule must then be positional with this profile).
+    const DamageProfile* damage = nullptr;
 };
 
 struct GappedAln {
@@ -109,7 +150,8 @@ struct GappedAln {
 ///    gap included) and t' = t, or int_log2(t)/2+1 with -L. The search consumes the read from
 ///    its 5' end on both strands, hence the read-order DP;
 ///  * no gap at either end of the read.
-/// Substitutions cost s_mm (s_dmg for damage); read N is a non-damage mismatch.
+/// Substitutions cost s_mm (s_dmg for damage, or the positional cost of GappedProblem::damage);
+/// read N is a non-damage mismatch.
 ///
 /// Ties are broken in this order: lowest score; 3' end closest to anchor_end, then the end
 /// that is leftmost on the forward strand; fewest gap opens, extensions, counted mismatches;
@@ -136,7 +178,9 @@ public:
     /// acceptance rules: when the lowest-score alignment is rejected, a counting DP finds the
     /// best rule-(a) alignment and a Pareto DP over (damage events, damageable sites) the best
     /// rule-(b) one, both with a layer dimension for the RY mismatches when ry_max_diff <
-    /// max_diff. Ties between them follow the end and gap-count order of align().
+    /// max_diff. Ties between them follow the end and gap-count order of align(). With the
+    /// positional model the rule-(b) labels are (damage events, damageable sites, damage score,
+    /// tail vector P(X >= t), t <= k_cap) under componentwise dominance (banded.cpp).
     bool align_accepted(const GappedProblem& pb, const GapRules& rules, const ScoringParams& sp, int max_diff,
                         int ry_max_diff, const DamageRule& rule, GappedAln& out);
 
@@ -147,8 +191,12 @@ public:
     /// n_mm_other + n_gapo + n_gape (plus n_damage unless damage_free) of every admissible
     /// alignment, which align_accepted uses to reject candidates before any DP in GAPE mode.
     int min_differences(const GappedProblem& pb, bool damage_free);
+    /// The same with only RY mismatches (transversions, read N) and gap bases counted: a lower
+    /// bound on the RY differences (ry_diffs) of every admissible alignment in GAPE mode.
+    int min_ry_differences(const GappedProblem& pb);
 
 private:
+    int min_unit_differences(const GappedProblem& pb, int mode);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

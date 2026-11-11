@@ -44,6 +44,10 @@ private:
             y.o = static_cast<uint8_t>(y.o + cc.o);
             y.d = static_cast<uint16_t>(y.d + cc.d);
             y.m = static_cast<uint16_t>(y.m + cc.m);
+            if (p_.positional()) {
+                if (cc.m) y.set_site(q);
+                if (cc.d) y.ds += p_.site_cost(q, rc_.seq[q], L);
+            }
             if (rc_.ry) y.v = static_cast<uint8_t>(y.v + cc.v);
             if (budget_ok(y)) {
                 ops_.push_back(kOpM);

@@ -121,6 +121,43 @@ def ops_key(rops, rev):
     return [rank[x] for x in rops]
 
 
+def site_rate(i, b, L, P):
+    """Positional model: rate of a damageable site at read position i with read base b (ORACLE.md 2.4)."""
+    ct = b in (1, 3)  # read C/T: a C->T site; read A/G: a G->A site
+    rt, ss = P["read_type"], P["ss"]
+    if rt == 0:
+        x = (min(i, L - 1 - i) if ct else -1) if ss else (i if ct else L - 1 - i)
+    elif ss and rt == 2:
+        x = -1 if ct else i
+    else:
+        x = i if ct else -1
+    if x < 0:
+        return P["floor"]
+    return P["floor"] + (P["damage"] - P["floor"]) * math.pow(1.0 - P["decay"], x)
+
+
+def site_cost(i, b, L, P):
+    r = site_rate(i, b, L, P)
+    if not r > 0:
+        return P["s_mm"]
+    return int(min(max(0.0, math.floor(-10.0 * math.log10(r) + 0.5)), P["s_mm"]))
+
+
+def pb_tail(sites, read, P, d):
+    """P(X >= d), X the number of damage events at the sites (bitmask of read positions)."""
+    if d <= 0:
+        return 1.0
+    L = len(read)
+    T = [1.0] + [0.0] * d
+    for i in range(L):
+        if sites >> i & 1:
+            p = site_rate(i, read[i], L, P)
+            q = 1.0 - p
+            for t in range(d, 0, -1):
+                T[t] = T[t] * q + T[t - 1] * p
+    return T[d]
+
+
 def is_ry_mismatch(b, c):
     """A transversion or a read N: a difference of the RY projection."""
     return b == 4 or (b ^ c) & 1 == 1
@@ -135,36 +172,40 @@ def enumerate_alignments(read, text, P, Dmax, Kmax):
     def ok(r, t):
         return isk - 1 + t <= r <= L - 1 - isk - t
 
-    def dfs(q, j, st, o, d, m, go, ge, ops, v=0):
+    pos = P["positional"]
+
+    def dfs(q, j, st, o, d, m, go, ge, ops, v=0, sites=0, ds=0):
         if o + go + ge > Dmax or v + go + ge > Kmax:
             return
         if q == L:
             if st == M:
-                out.append((s0, j, (o, d, m, go, ge), ops[::-1]))
+                out.append((s0, j, (o, d, m, go, ge), ops[::-1], sites, ds))
             return
         if j < n:
             co, cd, cm = classify(read[q], text[j], P["compat"])
             ops.append(M)
-            dfs(q + 1, j + 1, M, o + co, d + cd, m + cm, go, ge, ops, v + is_ry_mismatch(read[q], text[j]))
+            ns = sites | (1 << q) if pos and cm else sites
+            nds = ds + (site_cost(q, read[q], L, P) if pos and cd else 0)
+            dfs(q + 1, j + 1, M, o + co, d + cd, m + cm, go, ge, ops, v + is_ry_mismatch(read[q], text[j]), ns, nds)
             ops.pop()
         t = go + ge
         if q > 0 and st in (M, I) and ok(q, t):  # inserted read base q
             if st == M and go < P["max_gapo"]:
                 ops.append(I)
-                dfs(q + 1, j, I, o, d, m, go + 1, ge, ops, v)
+                dfs(q + 1, j, I, o, d, m, go + 1, ge, ops, v, sites, ds)
                 ops.pop()
             elif st == I and ge < P["max_gape"]:
                 ops.append(I)
-                dfs(q + 1, j, I, o, d, m, go, ge + 1, ops, v)
+                dfs(q + 1, j, I, o, d, m, go, ge + 1, ops, v, sites, ds)
                 ops.pop()
         if q > 0 and j < n and st in (M, D) and ok(q, t):  # deleted text base j before read base q
             if st == M and go < P["max_gapo"]:
                 ops.append(D)
-                dfs(q, j + 1, D, o, d, m, go + 1, ge, ops, v)
+                dfs(q, j + 1, D, o, d, m, go + 1, ge, ops, v, sites, ds)
                 ops.pop()
             elif st == D and ge < P["max_gape"]:
                 ops.append(D)
-                dfs(q, j + 1, D, o, d, m, go, ge + 1, ops, v)
+                dfs(q, j + 1, D, o, d, m, go, ge + 1, ops, v, sites, ds)
                 ops.pop()
 
     for s0 in range(n):
@@ -197,11 +238,14 @@ def report(name, read, P, names, texts, lengths, ns):
         return "%s\t%d\t%d\t0\t-1\t0\t0\t-1\t0\t0\t0\t0\t*\tmany_n\t*" % (name, L, Dm)
     ents = []  # (S, db, dt, mm, via_a, go, ge, m, key_locus, key_span, rops, rev, tidx, s0, e)
     for tidx, (contig, rev, text) in enumerate(texts):
-        for s0, e, (o, d, m, go, ge), rops in enumerate_alignments(read, text, P, Dm, Km):
-            S = P["s_mm"] * o + P["s_dmg"] * d + P["s_gapo"] * go + P["s_gape"] * ge
+        for s0, e, (o, d, m, go, ge), rops, sites, ds in enumerate_alignments(read, text, P, Dm, Km):
+            S = P["s_mm"] * o + (ds if P["positional"] else P["s_dmg"] * d) + P["s_gapo"] * go + P["s_gape"] * ge
             db, dt = o + go + ge, o + d + go + ge
             via_a = dt <= Dm
-            via_b = not P["compat"] and db <= Dm and d <= dmax(m, P["damage"], P["dmg_fnr"])
+            if P["positional"]:
+                via_b = db <= Dm and pb_tail(sites, read, P, d) >= P["dmg_fnr"]
+            else:
+                via_b = not P["compat"] and db <= Dm and d <= dmax(m, P["damage"], P["dmg_fnr"])
             if not (via_a or via_b):
                 continue
             pos = lengths[contig] - e if rev else s0
@@ -317,6 +361,10 @@ def main():
     P["dmg_fnr"] = float(raw["dmg_fnr"])
     P["ry_err"] = float(raw["ry_err"])
     P["ry_max_diff"] = int(raw["ry_max_diff"])
+    P["positional"] = "damage_decay" in raw and not P["compat"]
+    if P["positional"]:
+        P.update(decay=float(raw["damage_decay"]), floor=float(raw["damage_floor"]), ss=raw["ss_library"] == "1",
+                 read_type=int(raw["read_type"]))
     if P["fnr"] <= 0:
         P["fnr"] = -1
     names, seqs, ns = read_fasta(ref)

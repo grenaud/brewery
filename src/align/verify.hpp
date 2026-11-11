@@ -34,6 +34,7 @@
 #include "align/scoring.hpp"
 #include "index/reference.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -113,6 +114,34 @@ int compare_gap_placement(const DnaAln& a, const DnaAln& b, int len);
 /// depend on the order its candidates are verified in (which row mode and text mode change).
 bool better_representative(const DnaAln& a, const DnaAln& b, int len);
 
+/// The gapped windows of one read in which the verifier found no accepted alignment, as
+/// (strand, leftmost position, window end). Every gapped window of a strand and leftmost position
+/// starts there (the DP pins that end) and differs only in how far it reaches, so a window that
+/// ends no further than a rejected one holds a subset of its alignments and is rejected without a
+/// DP. The engine keeps one per worker and clears it for every read; a damaged read that the
+/// positional model rejects reaches the same locus through many gapped RY paths.
+struct GappedRejects {
+    struct Window {
+        int64_t pos, end;
+        bool reverse;
+    };
+    std::vector<Window> windows;
+    void clear() { windows.clear(); }
+    bool covers(bool reverse, int64_t pos, int64_t end) const {
+        for (const Window& w : windows)
+            if (w.reverse == reverse && w.pos == pos && end <= w.end) return true;
+        return false;
+    }
+    void add(bool reverse, int64_t pos, int64_t end) {
+        for (Window& w : windows)
+            if (w.reverse == reverse && w.pos == pos) {
+                w.end = std::max(w.end, end);
+                return;
+            }
+        windows.push_back({pos, end, reverse});
+    }
+};
+
 class Verifier {
 public:
     Verifier(const Reference& ref, const VerifyParams& p);
@@ -135,9 +164,11 @@ public:
                 int ry_max_diff, const DamageRule& rule, DnaAln& out) const;
 
     /// As above with `packed` = PackedRead of `read`: an ungapped candidate is then compared a
-    /// word at a time (without with_md; the result is the same).
+    /// word at a time (without with_md; the result is the same). `rejects` (optional, per read and
+    /// rule): gapped windows already known to hold no accepted alignment (GappedRejects).
     bool verify(const uint8_t* read, const PackedRead& packed, int len, uint64_t sa_pos, int n_ins, int n_del,
-                bool gapped, int max_diff, int ry_max_diff, const DamageRule& rule, DnaAln& out) const;
+                bool gapped, int max_diff, int ry_max_diff, const DamageRule& rule, DnaAln& out,
+                GappedRejects* rejects = nullptr) const;
 
     /// Fills a.md, a.nm and a.n_ambiguous of an alignment verify() returned for `read` (original orientation,
     /// as passed to verify()), whatever VerifyParams::with_md says.

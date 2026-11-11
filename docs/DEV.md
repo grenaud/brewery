@@ -362,7 +362,10 @@ w.close();               // throws Error on write/flush failure; the destructor 
   - `-0/-1/-2` are rejected: one pass handles single, merged and paired reads.
   - `-p` means interleaved FASTQ.
   - `-r` sets the read group.
-  - The remaining options have long names only: `--damage`, `--bwa-compat`, the rule-(b) calibration
+  - The remaining options have long names only: `--damage`, the positional damage model
+    `--damage-decay/--damage-floor/--ss-library` (`DamageModel`/`DamageProfile`, scoring.hpp; DESIGN
+    §5.6; the read type comes from `ReadKind` and `Read::lone_mate` in `Engine::Impl::align_read`),
+    `--bwa-compat`, the rule-(b) calibration
     options `--dmg-fnr/--dmg-min-len/--dmg-min-info/--dmg-alpha/--dmg-mapq` (`DamageRule`, scoring.hpp;
     docs/CALIBRATION.md), `--xa-hits`, `--max-insert`,
     `--max-pair-occ`, `--io-threads` (auto: `min(-t, 4)` when `-t > 1`), `--cram-ref`, `--batch-size`

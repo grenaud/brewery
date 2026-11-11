@@ -53,6 +53,9 @@ enum LongOnly : int {
     kOptFast,
     kOptSensitive,
     kOptBwaDefaults,
+    kOptDamageDecay,
+    kOptDamageFloor,
+    kOptSsLibrary,
 };
 
 constexpr const char kShortOpts[] = ":n:o:e:i:d:l:k:LR:m:t:NM:O:E:q:f:b012IYB:pr:v:h";
@@ -64,6 +67,9 @@ const option kLongOpts[] = {
     {"ubam", no_argument, nullptr, kOptUbam},
     {"damage", required_argument, nullptr, kOptDamage},
     {"bwa-compat", no_argument, nullptr, kOptBwaCompat},
+    {"damage-decay", required_argument, nullptr, kOptDamageDecay},
+    {"damage-floor", required_argument, nullptr, kOptDamageFloor},
+    {"ss-library", no_argument, nullptr, kOptSsLibrary},
     {"interleaved", no_argument, nullptr, 'p'},
     {"read-group", required_argument, nullptr, 'r'},
     {"xa-hits", required_argument, nullptr, kOptXaHits},
@@ -233,7 +239,19 @@ std::string aln_usage() {
         "  --force-isize         ignore the insert-size estimate (sampe -A)\n"
         "\n"
         "BreWeRY options:\n"
-        "  --damage FLOAT        probability that a C reads as T (G as A); provisional [%.2f]\n"
+        "  --damage FLOAT        probability that a C reads as T (G as A); provisional [%.2f];\n"
+        "                        with --damage-decay: the rate at a molecule end\n"
+        "  --damage-decay FLOAT  positional damage: the C->T/G->A rate at distance x from a\n"
+        "                        molecule end is floor + (damage - floor) * (1 - FLOAT)^x;\n"
+        "                        merged/single reads: C->T from the 5' end, G->A from the\n"
+        "                        3' end; mates: C->T from their 5' end only. A damage event\n"
+        "                        costs -10 log10(rate) (at most -M) and the damage rule uses\n"
+        "                        the Poisson-binomial tail of the aligned C/G sites; 0 = one\n"
+        "                        constant rate --damage everywhere [%g]\n"
+        "  --damage-floor FLOAT  rate --damage-decay decays towards [%g]\n"
+        "  --ss-library          single-stranded library (with --damage-decay): C->T at both\n"
+        "                        ends of merged/single reads, no G->A excess; mate 2 shows the\n"
+        "                        molecule's 3' C->T as G->A at its 5' end\n"
         "  --bwa-compat          score damage like any mismatch (reproduces bwa aln's hits)\n"
         "  --ry-err FLOAT        RY difference rate (transversions, Ns, gaps) of the search's\n"
         "                        budget k = bwa_cal_maxdiff(len, FLOAT, -n), at most bwa's;\n"
@@ -288,7 +306,7 @@ std::string aln_usage() {
         adna.fnr, adna.max_gapo, adna.seed_len, fast.fnr, sens.ry_err,
         d.fnr, d.max_gapo, d.indel_end_skip, d.max_del_occ, d.seed_len, d.max_seed_diff, d.max_entries,
         d.s_mm, d.s_gapo, d.s_gape, d.max_top2, d.trim_qual, d.max_xa_hits, d.max_xa_hits_disc,
-        d.max_insert, d.max_pair_occ, d.ap_prior, d.damage, AlnOptions::kDefaultRyErr, d.max_verify, d.hi_rows, c.batch_size);
+        d.max_insert, d.max_pair_occ, d.ap_prior, d.damage, d.damage_decay, d.damage_floor, AlnOptions::kDefaultRyErr, d.max_verify, d.hi_rows, c.batch_size);
 }
 
 AlnCommandLine parse_aln_command_line(int argc, char** argv) {
@@ -380,6 +398,17 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
                     throw UsageError(strprintf("--damage %s: must be in [0, 1)", optarg));
                 break;
             case kOptBwaCompat: a.bwa_compat = true; break;
+            case kOptDamageDecay:
+                a.damage_decay = parse_double(optarg, c);
+                if (a.damage_decay < 0.0 || a.damage_decay > 1.0)
+                    throw UsageError(strprintf("--damage-decay %s: must be in [0, 1]", optarg));
+                break;
+            case kOptDamageFloor:
+                a.damage_floor = parse_double(optarg, c);
+                if (a.damage_floor < 0.0 || a.damage_floor >= 1.0)
+                    throw UsageError(strprintf("--damage-floor %s: must be in [0, 1)", optarg));
+                break;
+            case kOptSsLibrary: a.ss_library = true; break;
             case kOptMaxVerify: a.max_verify = parse_int(optarg, c, 0); break;
             case kOptFullCounts: a.early_stop = false; break;
             case kOptTextMode:

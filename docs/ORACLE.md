@@ -38,6 +38,10 @@ Reads are FASTQ or FASTA, plain or gzip, `-` for stdin. The name is the first wo
 | `--damage F` | δ, the constant C→T / G→A probability | 0.3 |
 | `--bwa-compat` | damage is scored and budgeted as an ordinary mismatch; rule (b) is off | off |
 | `--dmg-fnr F` | threshold of rule (b) | `fnr`, or 0.04 with an integer `-n` |
+| `--damage-decay F` | positional damage model (section 2.4); 0 = constant δ | 0 |
+| `--damage-floor F` | rate the positional model decays towards | 0.01 |
+| `--ss-library` | single-stranded library (positional model) | off |
+| `--read-type T` | `both`, `mate1` or `mate2`: the molecule ends every read covers (positional model) | `both` |
 | `--max-gape INT` | maximum gap extensions | 6 |
 | `--ry-err F` | RY budget `K = bwa_cal_maxdiff(L, F, threshold)` (section 2.3, P5) | BreWeRY's default rate; none (`K = D`) with `--bwa-compat` |
 | `--ry-maxdiff INT` | fixed RY budget `K` (overrides `--ry-err`) | unset |
@@ -135,6 +139,24 @@ This gives the DiffCounts of the task: `n_mm_other = o`, `n_damage = d`, `m = n_
   `[0, S_mm]` (δ = 0.3 gives 5; δ = 0 gives `S_mm`). In compat mode `d = 0`, and damage is in `o`
   at `S_mm`.
 
+**Positional model** (`--damage-decay λ > 0`, default mode only; DESIGN §5.6). The text orientation
+is the read orientation. A damageable column at read position i (0-based, 5'→3') whose read base
+is C/T is a C→T site, one whose read base is A/G a G→A site. Its rate is
+`f(x) = floor + (δ − floor)·(1 − λ)^x` (computed exactly so, with `pow`) where x is:
+
+| `--read-type` | library | C→T site | G→A site |
+|---|---|---|---|
+| `both` | ds | i | L−1−i |
+| `both` | `--ss-library` | min(i, L−1−i) | none (rate `floor`) |
+| `mate1`, `mate2` | ds | i | none |
+| `mate1` | ss | i | none |
+| `mate2` | ss | none | i |
+
+A damage event at a site of rate r scores `min(S_mm, max(0, round(−10·log10 r)))` (`S_mm` for
+r = 0), and `S = S_mm·o + Σ_damage events cost + S_gapo·go + S_gape·ge`. Reads longer than 256 bases
+are not aligned in this mode (`too_long`: the label carries the set of damageable positions as a
+256-bit set). The `#params` line then ends with `damage_decay= damage_floor= ss_library= read_type=`.
+
 ### 2.5 Admissible set and acceptance
 
 The **admissible set** `A(read)` is every alignment satisfying (P1)-(P5) on any text. Damage is
@@ -143,7 +165,10 @@ free in the enumeration: only `n_other` is budgeted. An admissible alignment is 
 * (a) `all_diffs <= D` (bwa's own rule: everything bwa can report passes it), or
 * (b) (default mode only) `n_other <= D` and `d <= d_max(m)`, where `d_max(m)` is the smallest `x`
   with `P(Binomial(m, δ) > x) < dmg_fnr`. It is computed in double precision as an upper-tail sum
-  of the pmf in log space.
+  of the pmf in log space. With the positional model: `n_other <= D` and `P(X >= d) >= dmg_fnr`,
+  `X` the number of damage events among the alignment's damageable sites, each with its own rate;
+  the tail is `T[d]` of the recurrence `T[t] ← T[t]·(1−r) + T[t−1]·r` (t = d..1, `T[0] = 1`, all
+  other `T[t] = 0` at the start) applied to the sites in increasing read position.
 
 `d_max` is non-decreasing in `m`, since `Binomial(m+1, δ)` stochastically dominates
 `Binomial(m, δ)`. Acceptance is therefore monotone: fewer differences or more damageable sites
@@ -262,7 +287,11 @@ cell keeps only labels that no other label covers (equal labels are merged).
 * *Lemma 2 (the report depends only on the frontier).* `S`, `diffs` and `all_diffs` are
   non-decreasing and acceptance is monotone under covering (section 2.5). So `s*`, the window and best
   status of each span/locus, c1/c2, `rescued`/`beyond_bwa_budget` and the representative (a
-  covering label has a strictly smaller key) are the same for the full set and for its frontier. If
+  covering label has a strictly smaller key) are the same for the full set and for its frontier.
+  With the positional model a label also carries its damage score `ds` and its set of damageable
+  read positions; `x` covers `y` only if moreover `ds_x <= ds_y` and `x`'s set contains `y`'s (the
+  tail of a Poisson-binomial count can only grow when sites are added), and the traceback removes
+  the column's site and cost. If
   `x` covers `y` and both have `S = s*`, then `o`, `go` and `ge` are equal because their weights are
   positive. So `d*`, `dstar_min` and `mapq_alt` are unchanged too. `pyref.py` checks this
   empirically, because it enumerates the full set without any pruning.

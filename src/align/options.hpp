@@ -90,6 +90,16 @@ struct AlnOptions {
     /// --damage: constant probability that a reference C reads as T (or a G as A,
     /// i.e. C->T on the other strand). Provisional default, to be calibrated.
     double damage = 0.3;
+    /// --damage-decay: the positional model (DESIGN §5.6): the rate of a C->T / G->A at distance
+    /// dist from a molecule end is floor + (damage - floor) * (1 - decay)^dist, with the curves of
+    /// the read type (merged/single reads: C->T from the 5' end, G->A from the 3' end; mates: C->T
+    /// from their 5' end only; --ss-library: C->T at both ends). 0: the constant model, `damage`
+    /// at every position (rule (b) binomial in d and m).
+    double damage_decay = 0.0;
+    /// --damage-floor: the rate the positional model decays towards.
+    double damage_floor = 0.01;
+    /// --ss-library: single-stranded library (C->T at both molecule ends, no G->A excess).
+    bool ss_library = false;
     /// --bwa-compat: score damage like any mismatch and disable the damage
     /// acceptance rule, to reproduce bwa aln's hit set.
     bool bwa_compat = false;

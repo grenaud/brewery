@@ -52,12 +52,16 @@ void BandDP::run(const ReadCtx& rc, const uint8_t* x, int32_t n, int32_t dlo, in
                 } else if (s == kOpM) {
                     if (j >= 1) {
                         const ColClass& cc = cols_(rc.seq[q - 1], x[j - 1]);
+                        const bool pos = p_.positional();
+                        const int cost = pos && cc.d ? p_.site_cost(q - 1, rc.seq[q - 1], L) : 0;
                         for (int ps = 0; ps < 3; ++ps)
                             for (const Label* it = cell_begin(q - 1, k, ps); it != cell_end(q - 1, k, ps); ++it) {
                                 Label y = *it;
                                 y.o = static_cast<uint8_t>(y.o + cc.o);
                                 y.d = static_cast<uint16_t>(y.d + cc.d);
                                 y.m = static_cast<uint16_t>(y.m + cc.m);
+                                if (pos && cc.m) y.set_site(q - 1);
+                                y.ds += cost;
                                 if (rc.ry) y.v = static_cast<uint8_t>(y.v + cc.v);
                                 if (budget_ok(y)) frontier_add(tmp_, y);
                             }
@@ -145,12 +149,16 @@ std::vector<uint8_t> BandDP::traceback(int32_t e, const Label& lab, bool reverse
         if (s == kOpM) {
             const ColClass& cc = cols_(rc_.seq[q - 1], x_[j - 1]);
             const uint8_t cv = rc_.ry ? cc.v : 0;
-            if (cur.o >= cc.o && cur.d >= cc.d && cur.m >= cc.m && cur.v >= cv) {
+            const bool pos = p_.positional();
+            const int cost = pos && cc.d ? p_.site_cost(q - 1, rc_.seq[q - 1], L) : 0;
+            if (cur.o >= cc.o && cur.d >= cc.d && cur.m >= cc.m && cur.v >= cv && cur.ds >= cost) {
                 Label y = cur;
                 y.o = static_cast<uint8_t>(y.o - cc.o);
                 y.d = static_cast<uint16_t>(y.d - cc.d);
                 y.m = static_cast<uint16_t>(y.m - cc.m);
                 y.v = static_cast<uint8_t>(y.v - cv);
+                y.ds -= cost;
+                if (pos && cc.m) y.clear_site(q - 1);
                 for (int ps : order)
                     if (cell_has(q - 1, k, ps, y)) {
                         --q;
@@ -188,7 +196,7 @@ std::vector<uint8_t> BandDP::traceback(int32_t e, const Label& lab, bool reverse
         }
         if (!found) throw std::logic_error("oracle traceback: no predecessor");
     }
-    if (s != kOpM || cur.n_other() != 0 || cur.d != 0 || cur.m != 0 || cur.v != 0 || cur.s0 != dlo_ + k)
+    if (s != kOpM || cur.n_other() != 0 || cur.d != 0 || cur.m != 0 || cur.v != 0 || cur.ds != 0 || cur.s0 != dlo_ + k)
         throw std::logic_error("oracle traceback: did not reach the start");
     return ops;
 }

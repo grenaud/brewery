@@ -40,8 +40,47 @@ struct AcceptRule {
     const DamageRule& damage;
 };
 
+/// The positional dmg_score (and, with_tail, dmg_tail) of an ungapped packed comparison (DESIGN
+/// §5.6): the damage and site lanes are recomputed word by word; `read` is the read in read
+/// orientation (the base that decides a site's substitution type).
+void packed_positional(const Reference& ref, int64_t pos, const PackedRead& r, bool reverse, const DamageProfile& prof,
+                       const uint8_t* read, bool with_tail, DiffCounts& d) {
+    thread_local std::vector<double> p;
+    p.clear();
+    int score = 0;
+    const int len = r.len;
+    const std::vector<uint64_t>& bases = r.bases[reverse];
+    const std::vector<uint64_t>& n_lanes = r.n_lanes[reverse];
+    for (size_t w = 0; w < bases.size(); ++w) {
+        const int left = len - static_cast<int>(32 * w);
+        const uint64_t lanes = left >= 32 ? kLoLanes : kLoLanes & ~(~uint64_t{0} >> (2 * left));
+        const uint64_t t = ref.word32(pos + static_cast<int64_t>(32 * w));
+        const uint64_t x = t ^ bases[w];
+        const uint64_t ok = lanes & ~(n_lanes[w] & lanes);
+        const uint64_t cg = (t ^ t >> 1) & kLoLanes;
+        const uint64_t dmg = ~x & (x >> 1) & ok & cg;
+        const uint64_t sites = with_tail ? cg & ~x & ok : dmg;
+        // Lane bit 62 - 2j is base j of the word, forward offset 32 w + j: walk high bits first.
+        for (uint64_t bits = sites; bits; ) {
+            const int bp = 63 - __builtin_clzll(bits);
+            bits &= ~(uint64_t{1} << bp);
+            const int kf = static_cast<int>(32 * w) + (62 - bp) / 2;
+            const int i = reverse ? len - 1 - kf : kf;
+            const uint8_t b = read[i];
+            if ((dmg >> bp) & 1) score += prof.cost(i, b);
+            if (with_tail) p.push_back(prof.delta(i, b));
+        }
+    }
+    d.dmg_score = score;
+    if (with_tail) {
+        if (reverse) std::reverse(p.begin(), p.end());
+        d.dmg_tail = poisson_binomial_tail(p.data(), static_cast<int>(p.size()), d.n_damage);
+    }
+}
+
 bool verify_candidate(const Reference& ref, const VerifyParams& p, int pad, const uint8_t* read, const PackedRead* packed,
-                      int len, uint64_t sa_pos, int n_ins, int n_del, bool gapped, const AcceptRule* rule, DnaAln& out) {
+                      int len, uint64_t sa_pos, int n_ins, int n_del, bool gapped, const AcceptRule* rule, DnaAln& out,
+                      GappedRejects* rejects = nullptr) {
     const ScoringParams& sp = p.scoring;
     if (len <= 0) return false;
     const int64_t ry_len = static_cast<int64_t>(len) + n_del - n_ins;
@@ -57,8 +96,18 @@ bool verify_candidate(const Reference& ref, const VerifyParams& p, int pad, cons
     DnaAln a;
     a.tid = tid;
     a.reverse = reverse;
+    // The positional model applies with an accepting rule that carries the read's profile.
+    const DamageProfile* prof =
+        rule && !sp.bwa_compat && rule->damage.positional() ? &rule->damage.profile() : nullptr;
     if (packed && !p.with_md && !gapped && ry_len == len) {
         a.diffs = count_ungapped_packed(ref, ry_pos, *packed, reverse);
+        if (prof) {
+            const bool with_tail = rule_b_needs_tail(a.diffs, rule->max_diff, rule->damage, sp, rule->ry_max_diff);
+            if (a.diffs.n_damage > 0 || with_tail)
+                packed_positional(ref, ry_pos, *packed, reverse, *prof, read, with_tail, a.diffs);
+            else
+                a.diffs.dmg_score = 0;
+        }
         if (rule && !accept(a.diffs, rule->max_diff, rule->damage, sp, rule->ry_max_diff)) return false;
         a.fwd_pos = a.aln_pos = ry_pos;
         a.ref_len = a.aln_len = len;
@@ -81,7 +130,7 @@ bool verify_candidate(const Reference& ref, const VerifyParams& p, int pad, cons
         ref.fetch(ry_pos, ry_pos + len, s.window.data());
         a.fwd_pos = a.aln_pos = ry_pos;
         a.ref_len = a.aln_len = len;
-        a.diffs = count_ungapped(fwd_read, len, s.window.data());
+        a.diffs = count_ungapped(fwd_read, len, s.window.data(), prof, reverse);
         if (rule && !accept(a.diffs, rule->max_diff, rule->damage, sp, rule->ry_max_diff)) return false;
         if (p.with_md) compute_md_nm(a.cigar, fwd_read, len, s.window.data(), a.md, a.nm);
     } else {
@@ -89,6 +138,7 @@ bool verify_candidate(const Reference& ref, const VerifyParams& p, int pad, cons
         // the read's 5' end on the forward strand and its 3' end on the reverse strand.
         const int64_t win_beg = ry_pos;
         const int64_t win_end = std::min(contig_end, ry_pos + ry_len + pad);
+        if (rule && rejects && rejects->covers(reverse, win_beg, win_end)) return false;
         const auto win_len = static_cast<size_t>(win_end - win_beg);
         s.window.resize(win_len);
         ref.fetch(win_beg, win_end, s.window.data());
@@ -101,6 +151,7 @@ bool verify_candidate(const Reference& ref, const VerifyParams& p, int pad, cons
         pb.reverse = reverse;
         pb.pin_beg = !reverse;
         pb.pin_end = reverse;
+        pb.damage = prof;
         if (reverse) {
             reverse_complement(s.window.data(), win_len, s.target);
             pb.target = s.target.data();
@@ -118,7 +169,10 @@ bool verify_candidate(const Reference& ref, const VerifyParams& p, int pad, cons
         GappedAln g;
         const bool ok = rule ? s.aligner.align_accepted(pb, rules, sp, rule->max_diff, rule->ry_max_diff, rule->damage, g)
                              : s.aligner.align(pb, rules, sp, g);
-        if (!ok) return false;
+        if (!ok) {
+            if (rule && rejects) rejects->add(reverse, win_beg, win_end);
+            return false;
+        }
         a.fwd_pos = a.aln_pos = reverse ? win_end - g.tend : win_beg + g.tbeg;
         a.ref_len = a.aln_len = g.tend - g.tbeg;
         a.diffs = g.diffs;
@@ -131,7 +185,7 @@ bool verify_candidate(const Reference& ref, const VerifyParams& p, int pad, cons
                 a.ref_len = bam_cigar2rlen(static_cast<int>(a.cigar.size()), a.cigar.data());
             } else {
                 a.cigar = cigar_from_ops(g.ops, reverse);
-                left_align_gaps(a.cigar, fwd_read, span);
+                left_align_gaps(a.cigar, fwd_read, span, prof == nullptr);
             }
         }
         if (p.with_md) compute_md_nm(a.cigar, fwd_read, len, s.window.data() + (a.fwd_pos - win_beg), a.md, a.nm);
@@ -207,9 +261,11 @@ bool Verifier::verify(const uint8_t* read, int len, uint64_t sa_pos, int n_ins, 
 }
 
 bool Verifier::verify(const uint8_t* read, const PackedRead& packed, int len, uint64_t sa_pos, int n_ins, int n_del,
-                      bool gapped, int max_diff, int ry_max_diff, const DamageRule& damage, DnaAln& out) const {
+                      bool gapped, int max_diff, int ry_max_diff, const DamageRule& damage, DnaAln& out,
+                      GappedRejects* rejects) const {
     const AcceptRule rule{max_diff, ry_max_diff, damage};
-    return verify_candidate(ref_, p_, window_pad(), read, &packed, len, sa_pos, n_ins, n_del, gapped, &rule, out);
+    return verify_candidate(ref_, p_, window_pad(), read, &packed, len, sa_pos, n_ins, n_del, gapped, &rule, out,
+                            rejects);
 }
 
 void Verifier::fill_md(const uint8_t* read, int len, DnaAln& a) const {

@@ -43,6 +43,7 @@ import argparse
 import collections
 import gzip
 import math
+import re
 import subprocess
 import sys
 
@@ -186,6 +187,62 @@ def approx_mapq(c1, c2, n_mm, max_diff):
     return 0 if log_n > 23 else 23 - log_n
 
 
+COMP = {"A": "T", "C": "G", "G": "C", "T": "A"}
+
+
+def site_cost(i, b, L, P):
+    """Score of a damage event at read position i (read orientation) with read base b (T: C->T,
+    A: G->A) under the positional model, as ORACLE.md §2.4 defines it."""
+    ct = b in "CT"
+    rt, ss = P["read_type"], P["ss"]
+    if rt == 0:
+        x = (min(i, L - 1 - i) if ct else -1) if ss else (i if ct else L - 1 - i)
+    elif ss and rt == 2:
+        x = -1 if ct else i
+    else:
+        x = i if ct else -1
+    r = P["floor"] if x < 0 else P["floor"] + (P["end"] - P["floor"]) * math.pow(1.0 - P["decay"], x)
+    if not r > 0:
+        return P["s_mm"]
+    return int(min(max(0.0, math.floor(-10.0 * math.log10(r) + 0.5)), P["s_mm"]))
+
+
+def positional_damage_cost(flag, cigar, seq, md, P):
+    """Summed positional cost of the C->T / G->A events of a SAM record (reference from MD)."""
+    if md is None or cigar == "*":
+        return 0
+    ref_mm = {}  # query offset -> reference base at a mismatch
+    ops = re.findall(r"(\d+)([MIDNSHP=X])", cigar)
+    toks = re.findall(r"(\d+)|(\^[A-Z]+)|([A-Z])", md)
+    # walk the aligned (M) query offsets in order, pairing them with MD
+    qoffs = []
+    q = 0
+    for n, op in ops:
+        n = int(n)
+        if op in "M=X":
+            qoffs.extend(range(q, q + n))
+            q += n
+        elif op in "IS":
+            q += n
+    k = 0
+    for num, dele, base in toks:
+        if num:
+            k += int(num)
+        elif base:
+            ref_mm[qoffs[k]] = base
+            k += 1
+    L = len(seq)
+    rev = bool(flag & 16)
+    cost = 0
+    for qo, rb in ref_mm.items():
+        b = seq[qo]
+        if (rb, b) not in (("C", "T"), ("G", "A")):
+            continue
+        i = L - 1 - qo if rev else qo
+        cost += site_cost(i, COMP[b] if rev else b, L, P)
+    return cost
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("oracle_tsv")
@@ -208,6 +265,13 @@ def main():
     S_mm, S_gapo, S_gape, S_dmg = (int(params[k]) for k in ("s_mm", "s_gapo", "s_gape", "s_dmg"))
     R = int(params["max_top2"])
     tsv_compat = params["mode"] == "compat"
+    # Positional damage model (ORACLE.md §2.4): YD events are scored by position, recomputed from
+    # CIGAR + MD + SEQ (positional_damage_cost).
+    positional = None
+    if "damage_decay" in params and not tsv_compat:
+        positional = dict(end=float(params["damage"]), decay=float(params["damage_decay"]),
+                          floor=float(params["damage_floor"]), ss=params["ss_library"] == "1",
+                          read_type=int(params["read_type"]), s_mm=S_mm)
 
     seen = collections.Counter()
     cats = collections.OrderedDict((k, []) for k in PLACEMENT + CHECKS)
@@ -283,7 +347,8 @@ def main():
             if yd is None:
                 note("no_yd_tag", name)
                 yd = 0
-            S = S_mm * (xm - yd) + S_dmg * yd + S_gapo * xo + S_gape * (xg - xo)
+            dmg = S_dmg * yd if positional is None else positional_damage_cost(flag, f[5], f[9], tags.get("MD"), positional)
+            S = S_mm * (xm - yd) + dmg + S_gapo * xo + S_gape * (xg - xo)
             n_mm = xm - yd
         else:
             S = S_mm * xm + S_gapo * xo + S_gape * (xg - xo)

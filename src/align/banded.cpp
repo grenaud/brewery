@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
 #include <stdexcept>
 #include <tuple>
 
@@ -47,21 +48,52 @@ uint32_t bam_op_of(char op) {
 
 }  // namespace
 
-DiffCounts count_ungapped(const uint8_t* read, int len, const uint8_t* ref) {
+void DamageSites::finish(DiffCounts& d, bool with_tail) {
+    d.dmg_score = score_;
+    if (!with_tail) {
+        d.dmg_tail = -1.0;
+        return;
+    }
+    if (descending_) std::reverse(p_.begin(), p_.end());
+    d.dmg_tail = poisson_binomial_tail(p_.data(), static_cast<int>(p_.size()), d.n_damage);
+}
+
+namespace {
+
+thread_local DamageSites t_sites;
+
+/// add_base, plus the site at forward offset k for the positional model.
+inline void add_base_pos(DiffCounts& d, uint8_t ref, uint8_t read, int k, int len, bool reverse, DamageSites* sites) {
+    add_base(d, ref, read);
+    if (sites && is_damageable(ref, read)) {
+        const bool dmg = classify_base(ref, read) == BaseClass::Damage;
+        sites->add(reverse ? len - 1 - k : k, reverse ? static_cast<uint8_t>(3 - read) : read, dmg);
+    }
+}
+
+}  // namespace
+
+DiffCounts count_ungapped(const uint8_t* read, int len, const uint8_t* ref, const DamageProfile* prof, bool reverse) {
     DiffCounts d;
-    for (int k = 0; k < len; ++k) add_base(d, ref[k], read[k]);
+    DamageSites* sites = prof && prof->model && prof->model->positional() ? &t_sites : nullptr;
+    if (sites) sites->reset(*prof, reverse);
+    for (int k = 0; k < len; ++k) add_base_pos(d, ref[k], read[k], k, len, reverse, sites);
+    if (sites) sites->finish(d, true);
     return d;
 }
 
-DiffCounts count_aligned(const std::vector<uint32_t>& cigar, const uint8_t* read, int len, const uint8_t* ref) {
-    if (cigar.empty()) return count_ungapped(read, len, ref);
+DiffCounts count_aligned(const std::vector<uint32_t>& cigar, const uint8_t* read, int len, const uint8_t* ref,
+                         const DamageProfile* prof, bool reverse) {
+    if (cigar.empty()) return count_ungapped(read, len, ref, prof, reverse);
     DiffCounts d;
+    DamageSites* sites = prof && prof->model && prof->model->positional() ? &t_sites : nullptr;
+    if (sites) sites->reset(*prof, reverse);
     int qlen = 0;
     for (const uint32_t c : cigar) {
         const int n = static_cast<int>(bam_cigar_oplen(c));
         switch (bam_cigar_op(c)) {
         case BAM_CMATCH:
-            for (int k = 0; k < n; ++k) add_base(d, ref[k], read[k]);
+            for (int k = 0; k < n; ++k) add_base_pos(d, ref[k], read[k], qlen + k, len, reverse, sites);
             read += n;
             ref += n;
             qlen += n;
@@ -81,6 +113,7 @@ DiffCounts count_aligned(const std::vector<uint32_t>& cigar, const uint8_t* read
         }
     }
     if (qlen != len) throw std::logic_error("count_aligned: CIGAR query length differs from the read length");
+    if (sites) sites->finish(d, true);
     return d;
 }
 
@@ -147,13 +180,13 @@ std::vector<uint32_t> cigar_from_ops(const std::vector<char>& ops, bool reverse)
     return cigar;
 }
 
-void left_align_gaps(std::vector<uint32_t>& cigar, const uint8_t* read, const uint8_t* ref) {
+void left_align_gaps(std::vector<uint32_t>& cigar, const uint8_t* read, const uint8_t* ref, bool insertions) {
     int64_t q = 0, r = 0;  // read and reference offsets of the current operation
     for (size_t k = 0; k < cigar.size(); ++k) {
         const uint32_t op = bam_cigar_op(cigar[k]);
         const auto n = static_cast<int64_t>(bam_cigar_oplen(cigar[k]));
         const bool gap = op == BAM_CINS || op == BAM_CDEL;
-        if (gap && k > 0 && k + 1 < cigar.size() && bam_cigar_op(cigar[k - 1]) == BAM_CMATCH &&
+        if (gap && (insertions || op == BAM_CDEL) && k > 0 && k + 1 < cigar.size() && bam_cigar_op(cigar[k - 1]) == BAM_CMATCH &&
             bam_cigar_op(cigar[k + 1]) == BAM_CMATCH) {
             const auto before = static_cast<int64_t>(bam_cigar_oplen(cigar[k - 1]));
             int64_t s = 0;
@@ -215,6 +248,14 @@ struct GappedAligner::Impl {
     int len = 0, tlen = 0, d_lo = 0, nd = 0, nl = 0;
     int32_t cost[4] = {};  // per dp_class
     int32_t s_gapo = 0, s_gape = 0;
+    /// Positional damage costs in this fill (GappedProblem::damage): row_dmg[a] is the cost of a
+    /// damage event at read index a, used instead of cost[1].
+    bool pos_dmg = false;
+    std::vector<int32_t> row_dmg;
+    /// Whether the counting layers of fill() count damage events (rule (a)) or not (the
+    /// positional rule-(b) pre-check, which minimises damage events under the other-differences cap).
+    bool fill_counts_damage = true;
+    int32_t cell_cost(int cls, int i) const { return cls == 1 && pos_dmg ? row_dmg[static_cast<size_t>(i - 1)] : cost[cls]; }
     std::vector<int> gap_lo, gap_hi;  // indexed by t (gap ops before): allowed read index range
     std::vector<int32_t> h[3];        // h[state][(i * nl + layer) * nd + k]
     std::vector<uint8_t> row_cls;     // dp_class of each diagonal in the current row
@@ -252,8 +293,9 @@ struct GappedAligner::Impl {
     void setup(const GapRules& rules, bool count, int max_diff, bool gape_mode, int ry_cap = -1);
     bool prepare(const GappedProblem& p, const GapRules& rules);
     /// Substitution costs per class: damage, other transition, transversion or N.
+    /// positional: damage events cost GappedProblem::damage's positional costs instead of c_dmg.
     bool fill(const GappedProblem& p, const GapRules& rules, int32_t c_dmg, int32_t c_ts, int32_t c_tv,
-              int32_t c_gapo, int32_t c_gape);
+              int32_t c_gapo, int32_t c_gape, bool positional = false);
     /// The layer a column of class cls enters layer l from; count_damage: whether damage counts
     /// as a mismatch (the plain counting DP) or not (rule (b), whose labels track it).
     int src_of(int l, int cls, bool count_damage) const {
@@ -267,6 +309,29 @@ struct GappedAligner::Impl {
     void close_slot(size_t s, int rem);
     void feasible_labels(const DamageRule& rule);
     bool fill_rule_b(const DamageRule& rule);
+
+    // Positional rule-(b) pass (DESIGN §5.6): labels (d, m, damage score ds, tails T[1..K] =
+    // P(X >= t) over the sites so far, K = k_cap) with a parent pointer; see fill_rule_b_pos().
+    struct PLabel {
+        uint16_t d, m;
+        int32_t ds;
+        uint32_t parent;  ///< index in plabels of the predecessor label (UINT32_MAX at the start)
+        uint8_t via;      ///< predecessor state (M slot) / kM = gap open, own state = extension
+    };
+    std::vector<PLabel> plabels, ppend;
+    std::vector<double> ptails, ppend_tails;  ///< K doubles per label
+    std::vector<uint32_t> pkeep;
+    std::vector<double> suf_tails;            ///< (len + 1) x (K + 1): P(Y_i >= t) of positions i..len-1
+    int pK = 0;
+    double pfnr = 0.0;
+    const DamageProfile* pprof = nullptr;
+    void add_plabels(size_t from, int st, int dd, int dm, int dc, double p_site);
+    void close_pslot(size_t s, int i);
+    bool fill_rule_b_pos(const DamageRule& rule);
+    bool best_rule_b_pos(const ScoringParams& sp, const DamageRule& rule, GappedAln& out) const;
+    void traceback_pos(int k_end, int l_end, uint32_t q, const ScoringParams& sp, GappedAln& out) const;
+    /// Positional dmg_score / dmg_tail of a traced-back alignment (ops in read order from tbeg).
+    void finish_positional(GappedAln& a) const;
     bool best_rule_b(const ScoringParams& sp, const DamageRule& rule, GappedAln& out) const;
     void traceback_rule_b(int k_end, int l_end, Label x, const ScoringParams& sp, GappedAln& out) const;
     bool best_end(int only_layer, int& k_out, int& l_out) const;
@@ -332,7 +397,10 @@ bool GappedAligner::Impl::prepare(const GappedProblem& p, const GapRules& rules)
     len = p.len;
     tlen = p.tlen;
     if (len <= 0 || tlen <= 0 || layers.empty()) return false;
-    const int max_gap_len = max_gapo > 0 ? max_gapo + max_gape : 0;
+    // The longest total gap any layer allows (with counting layers in GAPE mode, at most the
+    // difference budget): no path leaves the diagonals within it.
+    int max_gap_len = 0;
+    for (const Layer& y : layers) max_gap_len = std::max(max_gap_len, y.go + y.ge);
     d_lo = -max_gap_len;
     const int d_hi = tlen - len + max_gap_len;
     if (d_hi < 0) return false;  // even the most inserted read does not fit
@@ -352,8 +420,13 @@ bool GappedAligner::Impl::prepare(const GappedProblem& p, const GapRules& rules)
 }
 
 bool GappedAligner::Impl::fill(const GappedProblem& p, const GapRules& rules, int32_t c_dmg, int32_t c_ts,
-                               int32_t c_tv, int32_t c_gapo, int32_t c_gape) {
+                               int32_t c_tv, int32_t c_gapo, int32_t c_gape, bool positional) {
     if (!prepare(p, rules)) return false;
+    pos_dmg = positional && p.damage && p.damage->model && p.damage->model->positional();
+    if (pos_dmg) {
+        row_dmg.resize(static_cast<size_t>(len));
+        for (int a = 0; a < len; ++a) row_dmg[static_cast<size_t>(a)] = p.read[a] <= 3 ? p.damage->cost(a, p.read[a]) : 0;
+    }
     cost[0] = 0;
     cost[1] = c_dmg;
     cost[2] = c_ts;
@@ -381,12 +454,13 @@ bool GappedAligner::Impl::fill(const GappedProblem& p, const GapRules& rules, in
         const int k_end = std::min(nd, tlen - i - d_lo + 1);
         for (int k = k_beg; k < k_end; ++k)
             row_cls[static_cast<size_t>(k)] = static_cast<uint8_t>(dp_class(target[i + d_lo + k - 1], rb));
+        const int32_t rcost[4] = {cost[0], pos_dmg ? row_dmg[static_cast<size_t>(i - 1)] : cost[1], cost[2], cost[3]};
         for (int l = 0; l < nl; ++l) {
             const size_t row = at(i, l, 0);
             // The source row of each class (SIZE_MAX: no source layer).
             size_t prev_of[4];
             for (int c = 0; c < 4; ++c) {
-                const int sl = src_of(l, c, true);
+                const int sl = src_of(l, c, fill_counts_damage);
                 prev_of[c] = sl >= 0 ? at(i - 1, sl, 0) : SIZE_MAX;
             }
             for (int k = k_beg; k < k_end; ++k) {
@@ -395,7 +469,7 @@ bool GappedAligner::Impl::fill(const GappedProblem& p, const GapRules& rules, in
                 if (src == SIZE_MAX) continue;
                 const int32_t best = std::min({hm[src + static_cast<size_t>(k)], hi[src + static_cast<size_t>(k)],
                                                hd[src + static_cast<size_t>(k)]});
-                if (best < kInf) hm[row + static_cast<size_t>(k)] = best + cost[cls];
+                if (best < kInf) hm[row + static_cast<size_t>(k)] = best + rcost[cls];
             }
             // Insertion of read base a = i-1 (from row i-1, one diagonal up).
             if (i < len && t_of(l) > 0 && gap_allowed(i - 1, l)) {
@@ -472,7 +546,7 @@ void GappedAligner::Impl::traceback(int k_end, int l_end, const ScoringParams& s
             add_base(out.diffs, tb, rb);
             const int cls = dp_class(tb, rb);
             const int src = src_of(l, cls, true);
-            const int32_t want = v - cost[cls];
+            const int32_t want = v - cell_cost(cls, i);
             if (i == 1) {
                 if (src != 0 || want != 0) throw std::logic_error("GappedAligner: broken traceback (start)");
                 out.tbeg = j - 1;
@@ -514,8 +588,27 @@ void GappedAligner::Impl::traceback(int k_end, int l_end, const ScoringParams& s
         }
     }
     std::reverse(out.ops.begin(), out.ops.end());
+    if (pos_dmg) finish_positional(out);
     out.score = dna_score(out.diffs, sp);
     if (out.score != h[kM][at(len, l_end, k_end)]) throw std::logic_error("GappedAligner: traceback score mismatch");
+}
+
+void GappedAligner::Impl::finish_positional(GappedAln& a) const {
+    t_sites.reset(*pb->damage, false);
+    int i = 0, j = a.tbeg;
+    for (const char op : a.ops) {
+        if (op == 'M') {
+            const uint8_t rb = pb->read[i], tb = pb->target[j];
+            if (is_damageable(tb, rb)) t_sites.add(i, rb, classify_base(tb, rb) == BaseClass::Damage);
+            ++i;
+            ++j;
+        } else if (op == 'I') {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+    t_sites.finish(a.diffs, true);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -728,6 +821,312 @@ void GappedAligner::Impl::traceback_rule_b(int k_end, int l_end, Label x, const 
         throw std::logic_error("GappedAligner: rule (b) traceback counts mismatch");
 }
 
+// ---------------------------------------------------------------------------------------
+// Exact rule (b) under the positional model (DESIGN §5.6). Layers as above. A label is
+// (d, m, ds, T) with ds the summed damage cost and T[t] = P(X >= t), t = 1..K (K = k_cap), the
+// Poisson-binomial tails of the damageable sites so far, added in read order by pb_add_site().
+// Every completion adds the same sites, costs and events to two labels of one slot, and
+// pb_add_site is monotone in T (also in floating point: rounding is monotone), so a label x
+// with x.d <= y.d, x.m >= y.m, x.ds <= y.ds and x.T >= y.T componentwise ends at least as cheap
+// and at least as acceptable as y whatever follows (the --dmg-* knobs are monotone in (d, m)).
+// y is dropped when x is strictly better in (d, m, ds) or identical: then the end key (score,
+// ..., c + d, -m) of every completion of x is at most y's, and strictly smaller unless the two
+// are the same label, so the lowest-key accepted alignment survives. Labels equal in (d, m, ds)
+// with different tails are both kept, and ties at the end are resolved by tracing each back and
+// comparing their gap placement. Identical labels keep the first predecessor in the traceback
+// preference order of traceback() (each label records its parent), so the op string is the
+// canonical one, as in the constant model.
+// ---------------------------------------------------------------------------------------
+
+void GappedAligner::Impl::add_plabels(size_t from, int st, int dd, int dm, int dc, double p_site) {
+    const size_t K = static_cast<size_t>(pK);
+    const uint32_t q_end = range[2 * from + 1];
+    for (uint32_t q = range[2 * from]; q < q_end; ++q) {
+        const PLabel& x = plabels[q];
+        if (x.d + dd > pK) continue;
+        ppend.push_back({static_cast<uint16_t>(x.d + dd), static_cast<uint16_t>(x.m + dm), x.ds + dc, q,
+                         static_cast<uint8_t>(st)});
+        const size_t at_new = ppend_tails.size();
+        ppend_tails.insert(ppend_tails.end(), ptails.begin() + static_cast<std::ptrdiff_t>(q * K),
+                           ptails.begin() + static_cast<std::ptrdiff_t>((q + 1) * K));
+        if (p_site >= 0.0) pb_add_site(ppend_tails.data() + at_new, pK, p_site);
+    }
+}
+
+void GappedAligner::Impl::close_pslot(size_t s, int i) {
+    if (ppend.empty()) return;  // range stays [0, 0)
+    const size_t K = static_cast<size_t>(pK);
+    const int rem = len - i;
+    const double* suf = suf_tails.data() + static_cast<size_t>(i) * (K + 1);
+    const auto tail_of = [&](size_t x) { return ppend_tails.data() + x * K; };
+    // a dominates b (see above).
+    const auto dominates = [&](size_t a, size_t b) {
+        const PLabel& x = ppend[a];
+        const PLabel& y = ppend[b];
+        if (x.d > y.d || x.m < y.m || x.ds > y.ds) return false;
+        const double* tx = tail_of(a);
+        const double* ty = tail_of(b);
+        bool equal = true;
+        for (size_t t = 0; t < K; ++t) {
+            if (tx[t] < ty[t]) return false;
+            equal = equal && tx[t] == ty[t];
+        }
+        return x.d < y.d || x.m > y.m || x.ds < y.ds || equal;
+    };
+    pkeep.clear();
+    for (size_t x = 0; x < ppend.size(); ++x) {
+        const PLabel& c = ppend[x];
+        // Cannot pass whatever follows: the knobs, or the tail even if every remaining read
+        // position became a site with no further damage, sum_j P(X = j) P(Y >= d - j).
+        if (c.d >= m_need.size() || c.m + rem < m_need[c.d]) continue;
+        if (c.d > 0) {
+            const double* tx = tail_of(x);
+            const auto T = [&](int t) { return t == 0 ? 1.0 : tx[t - 1]; };
+            double bound = T(c.d);
+            for (int j = 0; j < c.d; ++j) bound += (T(j) - T(j + 1)) * suf[c.d - j];
+            if (bound < pfnr * (1.0 - 1e-9)) continue;
+        }
+        bool dominated = false;
+        for (const uint32_t y : pkeep)
+            if (dominates(y, x)) {
+                dominated = true;
+                break;
+            }
+        if (dominated) continue;
+        size_t n = 0;
+        for (const uint32_t y : pkeep)
+            if (!dominates(x, y)) pkeep[n++] = y;
+        pkeep.resize(n);
+        pkeep.push_back(static_cast<uint32_t>(x));
+    }
+    range[2 * s] = static_cast<uint32_t>(plabels.size());
+    for (const uint32_t x : pkeep) {
+        plabels.push_back(ppend[x]);
+        ptails.insert(ptails.end(), tail_of(x), tail_of(x) + K);
+    }
+    range[2 * s + 1] = static_cast<uint32_t>(plabels.size());
+    ppend.clear();
+    ppend_tails.clear();
+}
+
+// Needs h[] from the pre-check fill of align_accepted (same layers, damage events counted as
+// the score, other differences as the layer count): a cell whose fewest damage events exceed K
+// holds no label, which skips most of the band.
+bool GappedAligner::Impl::fill_rule_b_pos(const DamageRule& rule) {
+    feasible_labels(rule);
+    pprof = pb->damage;
+    pK = rule.k_cap();
+    pfnr = rule.tail_fnr();
+    const size_t K = static_cast<size_t>(pK);
+    // suf_tails row i: [P(Y_i >= 0) = 1, P(Y_i >= 1), ..., P(Y_i >= K)], Y_i over every non-N read
+    // position from i on.
+    suf_tails.assign(static_cast<size_t>(len + 1) * (K + 1), 0.0);
+    suf_tails[static_cast<size_t>(len) * (K + 1)] = 1.0;
+    for (int i = len - 1; i >= 0; --i) {
+        double* row = suf_tails.data() + static_cast<size_t>(i) * (K + 1);
+        std::copy(row + (K + 1), row + 2 * (K + 1), row);
+        if (pb->read[i] <= 3) pb_add_site(row + 1, pK, pprof->delta(i, pb->read[i]));
+    }
+    const size_t slots = static_cast<size_t>(len + 1) * static_cast<size_t>(nl) * static_cast<size_t>(nd) * 3;
+    range.assign(2 * slots, 0);
+    plabels.clear();
+    ptails.clear();
+    ppend.clear();
+    ppend_tails.clear();
+    for (int k = 0; k < nd; ++k) {
+        const int j = d_lo + k;
+        if (j >= 0 && j <= tlen && (!pb->pin_beg || j == 0)) {
+            ppend.push_back({0, 0, 0, UINT32_MAX, static_cast<uint8_t>(kM)});
+            ppend_tails.insert(ppend_tails.end(), K, 0.0);
+            close_pslot(slot(0, 0, k, kM), 0);
+        }
+    }
+    const bool fwd = !pb->reverse;
+    static constexpr int kFwdOrder[3] = {kM, kD, kI};
+    static constexpr int kRevOrder[3] = {kD, kI, kM};
+    const int* order = fwd ? kFwdOrder : kRevOrder;
+    const uint8_t* read = pb->read;
+    const uint8_t* target = pb->target;
+    for (int i = 1; i <= len; ++i) {
+        const uint8_t rb = read[i - 1];
+        const int k_beg = std::max(0, 1 - i - d_lo);
+        const int k_end = std::min(nd, tlen - i - d_lo + 1);
+        const int c_dmg = rb <= 3 ? pprof->cost(i - 1, rb) : 0;
+        const double p_row = rb <= 3 ? pprof->delta(i - 1, rb) : -1.0;
+        for (int l = 0; l < nl; ++l) {
+            const size_t row = at(i, l, 0);
+            for (int k = k_beg; k < k_end; ++k) {
+                // h holds the pre-check's fewest damage events of a path into this cell (the same
+                // layers and transitions): above pK no label of the cell can survive.
+                if (h[kM][row + static_cast<size_t>(k)] > pK) continue;
+                const uint8_t tb = target[i + d_lo + k - 1];
+                const int cls = dp_class(tb, rb);
+                const int src = src_of(l, cls, false);
+                if (src < 0) continue;
+                const int dd = cls == 1 ? 1 : 0;
+                const bool site = is_damageable(tb, rb);
+                for (int o = 0; o < 3; ++o)
+                    add_plabels(slot(i - 1, src, k, order[o]), order[o], dd, site ? 1 : 0, dd ? c_dmg : 0,
+                                site ? p_row : -1.0);
+                close_pslot(slot(i, l, k, kM), i);
+            }
+        }
+        if (i == len) break;
+        // Gaps: forward strand prefers the open (traceback closes gaps as early as possible),
+        // reverse strand the extension.
+        for (int l = 0; l < nl; ++l) {
+            if (t_of(l) == 0 || !gap_allowed(i - 1, l)) continue;
+            const int os = open_src[static_cast<size_t>(l)], es = ext_src[static_cast<size_t>(l)];
+            for (int k = k_beg; k < std::min(k_end, nd - 1); ++k) {
+                if (h[kI][at(i, l, k)] > pK) continue;
+                for (int o = 0; o < 2; ++o) {
+                    const bool open = (o == 0) == fwd;
+                    if (open && os >= 0) add_plabels(slot(i - 1, os, k + 1, kM), kM, 0, 0, 0, -1.0);
+                    if (!open && es >= 0) add_plabels(slot(i - 1, es, k + 1, kI), kI, 0, 0, 0, -1.0);
+                }
+                close_pslot(slot(i, l, k, kI), i);
+            }
+        }
+        for (int l = 0; l < nl; ++l) {
+            if (t_of(l) == 0 || !gap_allowed(i, l)) continue;
+            const int os = open_src[static_cast<size_t>(l)], es = ext_src[static_cast<size_t>(l)];
+            for (int k = std::max(k_beg, 1); k < k_end; ++k) {
+                if (h[kD][at(i, l, k)] > pK) continue;
+                for (int o = 0; o < 2; ++o) {
+                    const bool open = (o == 0) == fwd;
+                    if (open && os >= 0) add_plabels(slot(i, os, k - 1, kM), kM, 0, 0, 0, -1.0);
+                    if (!open && es >= 0) add_plabels(slot(i, es, k - 1, kD), kD, 0, 0, 0, -1.0);
+                }
+                close_pslot(slot(i, l, k, kD), i);
+            }
+        }
+    }
+    return true;
+}
+
+namespace {
+
+/// The canonical gap placement order (ORACLE.md §2.6) on op strings in read order: from the
+/// read's 3' end, M < D < I on the forward strand and D < I < M on the reverse strand; < 0: a first.
+int compare_ops_3p(const std::vector<char>& a, const std::vector<char>& b, bool reverse) {
+    const auto rank = [reverse](char op) {
+        if (op == 'M') return reverse ? 2 : 0;
+        if (op == 'D') return reverse ? 0 : 1;
+        return reverse ? 1 : 2;
+    };
+    size_t x = a.size(), y = b.size();
+    while (x > 0 && y > 0) {
+        --x;
+        --y;
+        if (a[x] != b[y]) return rank(a[x]) < rank(b[y]) ? -1 : 1;
+    }
+    return x == y ? 0 : x == 0 ? -1 : 1;
+}
+
+}  // namespace
+
+bool GappedAligner::Impl::best_rule_b_pos(const ScoringParams& sp, const DamageRule& rule, GappedAln& out) const {
+    bool found = false;
+    std::tuple<int, int, int, int, int, int, int> best{};
+    struct End {
+        int k, l;
+        uint32_t q;
+    };
+    std::vector<End> ties;
+    const size_t K = static_cast<size_t>(pK);
+    for (int l = 0; l < nl; ++l) {
+        const Layer& y = layers[static_cast<size_t>(l)];
+        for (int k = 0; k < nd; ++k) {
+            const int j = len + d_lo + k;
+            if (j < 1 || j > tlen || (pb->pin_end && j != tlen)) continue;
+            const size_t s = slot(len, l, k, kM);
+            for (uint32_t q = range[2 * s]; q < range[2 * s + 1]; ++q) {
+                const PLabel& x = plabels[q];
+                const double tail = x.d == 0 ? 1.0 : ptails[q * K + x.d - 1];
+                if (!rule.ok(x.d, x.m) || !rule.tail_ok(x.d, tail)) continue;
+                DiffCounts dc;
+                dc.n_mm_other = y.c;
+                dc.n_damage = x.d;
+                dc.n_damageable = x.m;
+                dc.n_gapo = y.go;
+                dc.n_gape = y.ge;
+                dc.dmg_score = x.ds;
+                const auto key = std::make_tuple(dna_score(dc, sp), std::abs(j - pb->anchor_end), pb->reverse ? -j : j,
+                                                 y.go, y.ge, y.c + x.d, -static_cast<int>(x.m));
+                if (!found || key < best) {
+                    found = true;
+                    best = key;
+                    ties.clear();
+                }
+                if (key == best) ties.push_back({k, l, q});
+            }
+        }
+    }
+    if (!found) return false;
+    traceback_pos(ties[0].k, ties[0].l, ties[0].q, sp, out);
+    for (size_t t = 1; t < ties.size(); ++t) {
+        GappedAln alt;
+        traceback_pos(ties[t].k, ties[t].l, ties[t].q, sp, alt);
+        if (compare_ops_3p(alt.ops, out.ops, pb->reverse) < 0) out = std::move(alt);
+    }
+    return true;
+}
+
+void GappedAligner::Impl::traceback_pos(int k_end, int l_end, uint32_t q, const ScoringParams& sp,
+                                        GappedAln& out) const {
+    out.ops.clear();
+    out.diffs = DiffCounts{};
+    out.tend = len + d_lo + k_end;
+    const uint32_t q0 = q;
+    const PLabel x = plabels[q];
+    int i = len, k = k_end, l = l_end, state = kM;
+    for (;;) {
+        const PLabel& cur = plabels[q];
+        const int j = i + d_lo + k;
+        if (state == kM) {
+            out.ops.push_back('M');
+            const uint8_t rb = pb->read[i - 1], tb = pb->target[j - 1];
+            add_base(out.diffs, tb, rb);
+            const int src = src_of(l, dp_class(tb, rb), false);
+            if (i == 1) {
+                if (src != 0 || cur.parent == UINT32_MAX || plabels[cur.parent].parent != UINT32_MAX)
+                    throw std::logic_error("GappedAligner: broken positional rule (b) traceback (start)");
+                out.tbeg = j - 1;
+                break;
+            }
+            state = cur.via;
+            q = cur.parent;
+            --i;
+            l = src;
+        } else {
+            out.ops.push_back(state == kI ? 'I' : 'D');
+            const int pi = state == kI ? i - 1 : i;
+            const int pk = state == kI ? k + 1 : k - 1;
+            if (cur.via == kM) {
+                ++out.diffs.n_gapo;
+                l = open_src[static_cast<size_t>(l)];
+                state = kM;
+            } else {
+                ++out.diffs.n_gape;
+                l = ext_src[static_cast<size_t>(l)];
+            }
+            if (l < 0) throw std::logic_error("GappedAligner: broken positional rule (b) traceback (gap)");
+            q = cur.parent;
+            i = pi;
+            k = pk;
+        }
+    }
+    std::reverse(out.ops.begin(), out.ops.end());
+    finish_positional(out);
+    out.score = dna_score(out.diffs, sp);
+    const Layer& y = layers[static_cast<size_t>(l_end)];
+    // The label's tail and the alignment's own (the same sites and operations in the same order).
+    const double tail = x.d == 0 ? 1.0 : ptails[static_cast<size_t>(q0) * static_cast<size_t>(pK) + x.d - 1];
+    if (tail != out.diffs.dmg_tail || out.diffs.n_damage != x.d || out.diffs.n_damageable != x.m || out.diffs.dmg_score != x.ds ||
+        out.diffs.n_mm_other != y.c || out.diffs.n_gapo != y.go || out.diffs.n_gape != y.ge)
+        throw std::logic_error("GappedAligner: positional rule (b) traceback counts mismatch");
+}
+
 GappedAligner::GappedAligner() : impl_(std::make_unique<Impl>()) {}
 GappedAligner::~GappedAligner() = default;
 
@@ -737,6 +1136,15 @@ GappedAligner::~GappedAligner() = default;
 // leaving the block that holds it. Bits above the last row only receive carries from below,
 // so their contents never matter.
 int GappedAligner::min_differences(const GappedProblem& pb, bool damage_free) {
+    return min_unit_differences(pb, damage_free ? 1 : 0);
+}
+
+int GappedAligner::min_ry_differences(const GappedProblem& pb) { return min_unit_differences(pb, 2); }
+
+// mode 0: every substitution costs 1; 1: damage is free; 2: only RY mismatches (transversions,
+// read N) cost (every transition is free).
+int GappedAligner::min_unit_differences(const GappedProblem& pb, int mode) {
+    const bool damage_free = mode == 1;
     Impl& m = *impl_;
     const int len = pb.len;
     if (len <= 0) return 0;
@@ -747,7 +1155,9 @@ int GappedAligner::min_differences(const GappedProblem& pb, bool damage_free) {
         const size_t w = static_cast<size_t>(a) >> 6;
         for (uint8_t t = 0; t < 4; ++t) {
             const BaseClass cls = classify_base(t, pb.read[a]);
-            if (cls == BaseClass::Match || (damage_free && cls == BaseClass::Damage)) m.peq[t * words + w] |= bit;
+            const bool match = mode == 2 ? pb.read[a] <= 3 && ((t ^ pb.read[a]) & 1) == 0
+                                         : cls == BaseClass::Match || (damage_free && cls == BaseClass::Damage);
+            if (match) m.peq[t * words + w] |= bit;
         }
     }
     m.pv.assign(words, ~uint64_t{0});
@@ -786,7 +1196,7 @@ int GappedAligner::min_differences(const GappedProblem& pb, bool damage_free) {
 bool GappedAligner::align(const GappedProblem& pb, const GapRules& rules, const ScoringParams& sp, GappedAln& out) {
     Impl& m = *impl_;
     m.setup(rules, false, 0, sp.gape_mode);
-    if (!m.fill(pb, rules, sp.s_dmg, sp.s_mm, sp.s_mm, sp.s_gapo, sp.s_gape)) return false;
+    if (!m.fill(pb, rules, sp.s_dmg, sp.s_mm, sp.s_mm, sp.s_gapo, sp.s_gape, !sp.bwa_compat)) return false;
     int k = 0, l = 0;
     if (!m.best_end(-1, k, l)) return false;
     m.traceback(k, l, sp, out);
@@ -800,8 +1210,11 @@ bool GappedAligner::align_accepted(const GappedProblem& pb, const GapRules& rule
     // before any DP. Without GAPE mode gap extensions are free and the bound does not hold.
     if (sp.gape_mode && max_diff >= 0 && min_differences(pb, !sp.bwa_compat) > max_diff) return false;
     Impl& m = *impl_;
+    const bool positional = !sp.bwa_compat && pb.damage && pb.damage->model && pb.damage->model->positional();
+    if (!sp.bwa_compat && rule.enabled() && rule.positional() != positional)
+        throw std::logic_error("GappedAligner: positional profile and damage rule disagree");
     m.setup(rules, false, 0, sp.gape_mode);
-    if (!m.fill(pb, rules, sp.s_dmg, sp.s_mm, sp.s_mm, sp.s_gapo, sp.s_gape)) return false;
+    if (!m.fill(pb, rules, sp.s_dmg, sp.s_mm, sp.s_mm, sp.s_gapo, sp.s_gape, positional)) return false;
     int k = 0, l = 0;
     if (!m.best_end(-1, k, l)) return false;
     GappedAln cand;
@@ -815,7 +1228,10 @@ bool GappedAligner::align_accepted(const GappedProblem& pb, const GapRules& rule
     // The RY budget, when it is below max_diff, adds an RY layer dimension to both exact passes
     // below. A unit-cost pass where only RY differences cost rejects the candidates beyond it.
     const int ry_cap = ry_max_diff >= 0 && ry_max_diff < max_diff ? ry_max_diff : -1;
-    if (ry_cap >= 0 &&
+    // In GAPE mode the bit-parallel bound (RY mismatches and gap bases; gap rules relaxed) does
+    // this; the counting layers below enforce the cap exactly.
+    if (ry_cap >= 0 && sp.gape_mode && min_ry_differences(pb) > ry_cap) return false;
+    if (ry_cap >= 0 && !sp.gape_mode &&
         (!m.fill(pb, rules, 0, 0, 1, 1, unit_gape) || !m.best_end(-1, k, l) || m.h[Impl::kM][m.at(m.len, l, k)] > ry_cap))
         return false;
 
@@ -829,12 +1245,12 @@ bool GappedAligner::align_accepted(const GappedProblem& pb, const GapRules& rule
     // Rule (a) exactly: lowest score with all differences (damage included) <= max_diff. A
     // unit-cost pass first gives the fewest differences in the target, which rejects most
     // hopeless candidates before the larger counting DP runs.
-    if (max_diff >= 0) {
+    if (max_diff >= 0 && !(sp.gape_mode && min_differences(pb, false) > max_diff)) {
         m.setup(rules, false, 0, sp.gape_mode);
         if (m.fill(pb, rules, 1, 1, 1, 1, unit_gape) && m.best_end(-1, k, l) &&
             m.h[Impl::kM][m.at(m.len, l, k)] <= max_diff) {
             m.setup(rules, true, max_diff, sp.gape_mode, ry_cap);
-            if (m.fill(pb, rules, sp.s_dmg, sp.s_mm, sp.s_mm, sp.s_gapo, sp.s_gape) && m.best_end(-1, k, l)) {
+            if (m.fill(pb, rules, sp.s_dmg, sp.s_mm, sp.s_mm, sp.s_gapo, sp.s_gape, positional) && m.best_end(-1, k, l)) {
                 m.traceback(k, l, sp, cand);
                 if (!accept(cand.diffs, max_diff, rule, sp, ry_max_diff))
                     throw std::logic_error("GappedAligner: rule (a) alignment not accepted");
@@ -846,12 +1262,23 @@ bool GappedAligner::align_accepted(const GappedProblem& pb, const GapRules& rule
     // pass with free damage first gives the fewest non-damage differences: above max_diff rule
     // (b) accepts nothing, which spares most spurious candidates the Pareto DP.
     if (!sp.bwa_compat && rule.enabled() && max_diff >= 0 && pb.len < 65535) {
+        // (The positional pre-check below finds no path in the counting layers in that case.)
         m.setup(rules, false, 0, sp.gape_mode);
-        if (!m.fill(pb, rules, 0, 1, 1, 1, unit_gape) || !m.best_end(-1, k, l) ||
-            m.h[Impl::kM][m.at(m.len, l, k)] > max_diff)
+        if (!positional && (!m.fill(pb, rules, 0, 1, 1, 1, unit_gape) || !m.best_end(-1, k, l) ||
+                            m.h[Impl::kM][m.at(m.len, l, k)] > max_diff))
             return found;
         m.setup(rules, true, max_diff, sp.gape_mode, ry_cap);
-        if (m.prepare(pb, rules) && m.fill_rule_b(rule) && m.best_rule_b(sp, rule, cand)) {
+        // Positional pre-check: the fewest damage events of any alignment within the budget. Above
+        // k_cap even every read position as a site gives a tail below fnr, so nothing passes.
+        if (positional) {
+            m.fill_counts_damage = false;
+            const bool filled = m.fill(pb, rules, 1, 0, 0, 0, 0);
+            m.fill_counts_damage = true;
+            if (!filled || !m.best_end(-1, k, l) || m.h[Impl::kM][m.at(m.len, l, k)] > rule.k_cap()) return found;
+        }
+        const bool ok = positional ? m.prepare(pb, rules) && m.fill_rule_b_pos(rule) && m.best_rule_b_pos(sp, rule, cand)
+                                   : m.prepare(pb, rules) && m.fill_rule_b(rule) && m.best_rule_b(sp, rule, cand);
+        if (ok) {
             if (!accept(cand.diffs, max_diff, rule, sp, ry_max_diff))
                 throw std::logic_error("GappedAligner: rule (b) alignment not accepted");
             consider(cand);

@@ -7,6 +7,7 @@
 
 #include "align/options.hpp"
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <vector>
@@ -26,6 +27,113 @@ struct ScoringParams {
     /// clamped to [0, s_mm]; s_dmg = s_mm when bwa_compat.
     static ScoringParams from_options(const AlnOptions& opt);
 };
+
+// ---------------------------------------------------------------------------------------------
+// Positional damage model (DESIGN §5.6). The rate of a damage-compatible substitution depends on
+// its distance from a molecule end:
+//     f(dist) = floor + (delta_end - floor) * (1 - decay)^dist        (dist = 0 at the end)
+// and on which ends of the molecule the read covers (DamageCurve per substitution type, read
+// orientation). --damage-decay 0 is the constant model (delta_end everywhere, the binomial rule
+// d <= d_max(m)); DamageModel::positional is then false and no positional code runs.
+// ---------------------------------------------------------------------------------------------
+
+/// Where a substitution type's rate is raised, in read orientation (read position i of a read of
+/// length L): Flat = floor everywhere, Five = f(i), Three = f(L-1-i), Ends = f(min(i, L-1-i)).
+enum class DamageCurve : uint8_t { Flat = 0, Five = 1, Three = 2, Ends = 3 };
+
+/// What the read covers of its molecule (from ReadKind): both ends (merged reads, adapter-trimmed
+/// and plain single-end reads), or only its own 5' end (mates of a pair, lone mates).
+enum class DamageEnds : uint8_t { Both = 0, Mate1 = 1, Mate2 = 2 };
+
+class DamageModel;
+
+/// The damage rates of one read (a small value type): the model, the read length and the curve
+/// of each substitution type. A damageable site at read position i whose read base is C/T (code
+/// & 1) is a C->T site, one whose read base is A/G a G->A site (the target is on the read's
+/// strand); delta(i, b) is its rate and cost(i, b) the score of a damage event there.
+struct DamageProfile {
+    const DamageModel* model = nullptr;
+    int len = 0;
+    DamageCurve ct = DamageCurve::Five;
+    DamageCurve ga = DamageCurve::Three;
+
+    double delta(int i, uint8_t read_base) const;
+    int cost(int i, uint8_t read_base) const;
+};
+
+class DamageModel {
+public:
+    /// Constant model (positional() false) unless decay > 0 and not bwa_compat.
+    DamageModel() = default;
+    DamageModel(double delta_end, double decay, double floor, bool ss_library, int s_mm, bool bwa_compat = false);
+    static DamageModel from_options(const AlnOptions& opt, const ScoringParams& sp);
+
+    bool positional() const { return positional_; }
+    bool ss_library() const { return ss_; }
+    double delta_end() const { return end_; }
+    double decay() const { return decay_; }
+    double floor() const { return floor_; }
+
+    /// f(dist) exactly as written above (std::pow; the oracle uses the same expression).
+    double rate(int dist) const;
+    /// min(s_mm, round(-10 log10 rate)), at least 0 (internal units).
+    int cost_of_rate(double rate) const;
+    double rate_at(int dist) const { return dist < static_cast<int>(rates_.size()) ? rates_[static_cast<size_t>(dist)] : rate(dist); }
+    int cost_at(int dist) const {
+        return dist < static_cast<int>(costs_.size()) ? costs_[static_cast<size_t>(dist)] : cost_of_rate(rate(dist));
+    }
+    double floor_rate() const { return floor_; }
+    int floor_cost() const { return floor_cost_; }
+
+    /// The curves of a read: Both (ds) C->T Five, G->A Three; Both (ss) C->T Ends, G->A Flat;
+    /// mates (ds) C->T Five, G->A Flat; ss mate 1 C->T Five, G->A Flat; ss mate 2 (the copy of the
+    /// molecule read from its 3' end) C->T Flat, G->A Five.
+    DamageProfile profile(DamageEnds ends, int len) const;
+
+private:
+    bool positional_ = false;
+    bool ss_ = false;
+    double end_ = 0.3, decay_ = 0.0, floor_ = 0.01;
+    int s_mm_ = 30;
+    int floor_cost_ = 0;
+    std::vector<double> rates_;  ///< rate(dist) for dist < kTable
+    std::vector<int> costs_;
+};
+
+inline double DamageProfile::delta(int i, uint8_t read_base) const {
+    const DamageCurve c = (read_base & 1) ? ct : ga;
+    switch (c) {
+        case DamageCurve::Flat: return model->floor_rate();
+        case DamageCurve::Five: return model->rate_at(i);
+        case DamageCurve::Three: return model->rate_at(len - 1 - i);
+        case DamageCurve::Ends: return model->rate_at(std::min(i, len - 1 - i));
+    }
+    return model->floor_rate();
+}
+
+inline int DamageProfile::cost(int i, uint8_t read_base) const {
+    const DamageCurve c = (read_base & 1) ? ct : ga;
+    switch (c) {
+        case DamageCurve::Flat: return model->floor_cost();
+        case DamageCurve::Five: return model->cost_at(i);
+        case DamageCurve::Three: return model->cost_at(len - 1 - i);
+        case DamageCurve::Ends: return model->cost_at(std::min(i, len - 1 - i));
+    }
+    return model->floor_cost();
+}
+
+/// The Poisson-binomial upper tail P(X >= d), X = sum of independent Bernoulli(p[k]), k < n, by
+/// the recurrence T'[t] = T[t] (1 - p) + T[t-1] p over the sites in the given order (callers pass
+/// them in increasing read position: the banded DP, the verifier and the oracle all do, so their
+/// doubles agree bit for bit). 1 for d <= 0, 0 for d > n.
+double poisson_binomial_tail(const double* p, int n, int d);
+
+/// Adds one site of rate p to tails T[1..K] (T[0] = 1 implicit): T[t] = T[t] (1 - p) + T[t-1] p.
+inline void pb_add_site(double* tail, int K, double p) {
+    const double q = 1.0 - p;
+    for (int t = K; t >= 2; --t) tail[t - 1] = tail[t - 1] * q + tail[t - 2] * p;
+    if (K >= 1) tail[0] = tail[0] * q + 1.0 * p;
+}
 
 /// bwa_cal_maxdiff(len, 0.02, fnr) bit-exactly (spec §2.2: fnr is a C float in bwa), or
 /// the fixed max_diff when fnr <= 0.
@@ -87,6 +195,18 @@ public:
 
     /// Rule (b) off for this read (--dmg-min-len, or --bwa-compat).
     void disable() { enabled_ = false; }
+    /// The positional model (DESIGN §5.6) for this read: the binomial d <= d_max(m) is replaced by
+    /// the Poisson-binomial tail over the alignment's damageable sites, P(X >= d) >= fnr
+    /// (DiffCounts::dmg_tail, see accept()), and d <= k_cap, where k_cap is the largest d whose tail
+    /// over every non-N read position (the most sites any alignment can have) is >= fnr. The
+    /// --dmg-* knobs keep their (d, m) tests. `read`: the read in read orientation, `len` bases.
+    void set_positional(const DamageProfile& prof, double fnr, const uint8_t* read, int len);
+    bool positional() const { return positional_; }
+    const DamageProfile& profile() const { return profile_; }
+    double tail_fnr() const { return fnr_; }
+    int k_cap() const { return k_cap_; }
+    /// Whether a damage tail passes (positional model): d == 0, or tail >= fnr.
+    bool tail_ok(int d, double tail) const { return d <= 0 || tail >= fnr_; }
     void set_min_informative(int k) { min_informative_ = k; }
     /// The multiple-testing test with the read's base composition (C/G count c, A/T count a), its
     /// number N of RY-identical loci (values below 1 count as 1) and the level alpha (> 0).
@@ -97,6 +217,7 @@ public:
     /// Whether `o` makes the same test (ok() agrees on every (d, m)).
     bool same_test(const DamageRule& o) const {
         return budget_ == o.budget_ && enabled_ == o.enabled_ && chance_test_ == o.chance_test_ &&
+               positional_ == o.positional_ && k_cap_ == o.k_cap_ &&
                min_informative_ == o.min_informative_ && n_cg_ == o.n_cg_ && n_at_ == o.n_at_ &&
                log10_n_ == o.log10_n_ && log10_alpha_ == o.log10_alpha_;
     }
@@ -114,6 +235,10 @@ private:
     int n_cg_ = 0, n_at_ = 0;
     double log10_n_ = 0.0;      ///< log10 max(N, 1)
     double log10_alpha_ = 0.0;
+    bool positional_ = false;
+    DamageProfile profile_;
+    double fnr_ = 0.0;
+    int k_cap_ = 0;
 };
 
 /// MAPQ of a primary that only rule (b) accepts, with --dmg-mapq: phred of the probability that
@@ -129,6 +254,11 @@ struct DiffCounts {
     int n_damageable = 0; ///< m: aligned reference C/G sites whose read base is C/T resp. G/A
     int n_gapo = 0;
     int n_gape = 0;
+    /// Positional model (DESIGN §5.6): the summed cost of the damage events (internal units; -1 in
+    /// the constant model, where each costs s_dmg) and P(X >= n_damage) over the damageable sites
+    /// (-1: not computed; producers compute it whenever rule (b) has to decide, see accept()).
+    int dmg_score = -1;
+    double dmg_tail = -1.0;
 
     /// bwa's XM: every mismatch, damage-compatible ones and read Ns included.
     int mismatches() const { return n_mm_other + n_damage; }
@@ -138,7 +268,7 @@ struct DiffCounts {
 
 inline bool operator==(const DiffCounts& a, const DiffCounts& b) {
     return a.n_mm_other == b.n_mm_other && a.n_tv == b.n_tv && a.n_damage == b.n_damage && a.n_damageable == b.n_damageable &&
-           a.n_gapo == b.n_gapo && a.n_gape == b.n_gape;
+           a.n_gapo == b.n_gapo && a.n_gape == b.n_gape && a.dmg_score == b.dmg_score;
 }
 inline bool operator!=(const DiffCounts& a, const DiffCounts& b) { return !(a == b); }
 
@@ -155,11 +285,17 @@ int ry_diffs(const DiffCounts& d, const ScoringParams& p);
 
 /// Acceptance (DESIGN §5.4): (a) all differences incl. damage <= max_diff (bwa's rule;
 /// guarantees the superset), or (b) [not bwa_compat] non-damage differences <= max_diff and
-/// rule.ok(n_damage, n_damageable) (d <= d_max(m) plus the read's calibration tests); in both
-/// cases also ry_diffs <= ry_max_diff (the RY search's budget k_RY: the search finds no
-/// alignment beyond it).
+/// rule.ok(n_damage, n_damageable) (d <= d_max(m) plus the read's calibration tests; with the
+/// positional model d <= k_cap, the knobs and the tail test P(X >= d) >= fnr on d.dmg_tail, which
+/// must then be computed: std::logic_error otherwise); in both cases also ry_diffs <= ry_max_diff
+/// (the RY search's budget k_RY: the search finds no alignment beyond it).
+///
+/// rule_b_needs_tail(): whether accept() would read dmg_tail (rule (a) fails, everything else of
+/// rule (b) passes and d > 0), so producers can skip the tail otherwise.
 bool accept(const DiffCounts& d, int max_diff, const DamageRule& rule, const ScoringParams& p,
             int ry_max_diff = INT_MAX);
+bool rule_b_needs_tail(const DiffCounts& d, int max_diff, const DamageRule& rule, const ScoringParams& p,
+                       int ry_max_diff = INT_MAX);
 
 /// Rule (a) alone (bwa's rule, with the RY budget): accept() without the damage rule.
 bool accept_rule_a(const DiffCounts& d, int max_diff, const ScoringParams& p, int ry_max_diff = INT_MAX);

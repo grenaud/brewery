@@ -132,6 +132,9 @@ target_compile_options(brewery_warnings INTERFACE
     $<$<BOOL:${BREWERY_WERROR}>:-Werror>)
 
 add_library(brewery_arch INTERFACE)
+# No fused multiply-add contraction: the positional damage tail (scoring.hpp) must give the same
+# doubles in the verifier, the banded DP and the oracle (DESIGN §5.6), with or without -march=native.
+target_compile_options(brewery_arch INTERFACE -ffp-contract=off)
 if(BREWERY_NATIVE)
     target_compile_options(brewery_arch INTERFACE -march=native)
 elseif(BREWERY_POPCNT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")

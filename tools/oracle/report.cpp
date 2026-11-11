@@ -77,12 +77,16 @@ std::string report_read(const std::string& name, const ReadCtx& rc, const Params
         for (size_t k = 0; k < spans[i].labels.size(); ++k) {
             const Label& l = spans[i].labels[k];
             Entry en{i, k, 0, 0, 0, 0, false};
-            en.S = p.S_mm * l.o + p.S_dmg * l.d + p.S_gapo * l.go + p.S_gape * l.ge;
+            en.S = p.S_mm * l.o + (p.positional() ? l.ds : p.S_dmg * l.d) + p.S_gapo * l.go + p.S_gape * l.ge;
             en.dt = l.o + l.d + l.go + l.ge;
             en.db = l.o + l.go + l.ge;  // in compat mode d == 0 and o already holds the damage
             en.mm = l.o;
             en.via_a = en.dt <= rc.D;
-            const bool via_b = !p.bwa_compat && l.n_other() <= rc.D && l.d <= p.d_max(l.m);
+            // Rule (b): the binomial d <= d_max(m), or with the positional model the
+            // Poisson-binomial tail of the label's sites, P(X >= d) >= dmg_fnr.
+            const bool via_b = !p.bwa_compat && l.n_other() <= rc.D &&
+                               (p.positional() ? p.site_tail(l.sites, rc.seq, rc.L, l.d) >= p.dmg_fnr
+                                               : l.d <= p.d_max(l.m));
             if (!(en.via_a || via_b)) continue;
             if (!junction) {
                 ents.push_back(en);

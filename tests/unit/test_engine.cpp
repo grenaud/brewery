@@ -571,6 +571,108 @@ TEST_CASE("align.engine.early_stop") {
     set_log_level(saved);
 }
 
+TEST_CASE("align.engine.positional_damage_read_types") {
+    // The positional model (DESIGN §5.6) takes the molecule ends from the read type (merged and
+    // plain single reads both ends; mates and lone mates their own 5' end) and the library type,
+    // in read orientation on both strands. Reads with five G->A (D = 4: only rule (b) can accept
+    // them) among the first or last seven bases: the engine's verdict must be the one of the
+    // profile of the expected DamageEnds (rule (b) evaluated here from that profile directly),
+    // and the cases must include both verdicts. Spot checks of the design: a ds merged read's 3'
+    // G->A are damage, a ds mate's are not; an ss mate 2's 5' G->A (molecule 3' C->T) are damage.
+    // The constant model (decay 0) accepts every case. No gaps (-o 0): a gapped alignment could
+    // trade an event for a gap.
+    const Fixture& f = fixture();
+    // A 60 bp read in read orientation from a unique chrA locus on the given strand, with at
+    // least five G among the seven bases [from, from + 7), five of them turned into A; `target`
+    // gets the reference in read orientation.
+    auto find_read = [&](bool reverse, int from, int64_t& pos, std::string& target) {
+        for (int64_t p = 0; p + 60 <= static_cast<int64_t>(f.chr_a.size()); ++p) {
+            auto overlaps = [&](int64_t b, int64_t n) { return p < b + n && b < p + 60; };
+            if (overlaps(300, 60) || overlaps(1200, 60) || overlaps(700, 50) || overlaps(1500, 50)) continue;
+            std::string w = f.chr_a.substr(static_cast<size_t>(p), 60);
+            if (reverse) w = dna::reverse_complement_copy(w);
+            int g = 0;
+            for (int i = from; i < from + 7; ++i) g += w[static_cast<size_t>(i)] == 'G';
+            if (g < 5) continue;
+            target = w;
+            int n = 0;
+            for (int i = from; i < from + 7 && n < 5; ++i)
+                if (w[static_cast<size_t>(i)] == 'G') w[static_cast<size_t>(i)] = 'A', ++n;
+            pos = p;
+            return w;
+        }
+        pos = -1;
+        return std::string();
+    };
+    struct Case {
+        ReadKind kind;
+        uint8_t lone;
+        DamageEnds ends;  ///< the profile the engine must use
+    };
+    const Case cases[] = {
+        {ReadKind::Merged, 0, DamageEnds::Both},  {ReadKind::Single, 0, DamageEnds::Both},
+        {ReadKind::Mate1, 0, DamageEnds::Mate1},  {ReadKind::Mate2, 0, DamageEnds::Mate2},
+        {ReadKind::Single, 1, DamageEnds::Mate1}, {ReadKind::Single, 2, DamageEnds::Mate2},
+    };
+    AlnOptions opt = adna_options();
+    opt.damage = 0.5;
+    opt.max_gapo = 0;
+    const double fnr = 0.01;
+    int n_verdict[2] = {0, 0};
+    for (const bool ss : {false, true}) {
+        opt.ss_library = ss;
+        opt.damage_decay = 0.0;
+        Engine constant(f.prefix, opt);
+        opt.damage_decay = 0.2;
+        Engine positional(f.prefix, opt);
+        const DamageModel model = DamageModel::from_options(opt, ScoringParams::from_options(opt));
+        for (const bool reverse : {false, true}) {
+            for (const int from : {0, 53}) {
+                int64_t pos = -1;
+                std::string target;
+                const std::string seq = find_read(reverse, from, pos, target);
+                REQUIRE(pos >= 0);
+                for (const Case& c : cases) {
+                    // Rule (b) of the expected profile: d = 5 <= k_cap and P(X >= 5) >= fnr over
+                    // the damageable sites in read order.
+                    const DamageProfile prof = model.profile(c.ends, 60);
+                    std::vector<uint8_t> rd(60);
+                    std::vector<double> sites;
+                    for (size_t i = 0; i < 60; ++i) {
+                        rd[i] = dna::nt4(seq[i]);
+                        const uint8_t tb = dna::nt4(target[i]);
+                        if ((tb == 1 && (rd[i] == 1 || rd[i] == 3)) || (tb == 2 && (rd[i] == 2 || rd[i] == 0)))
+                            sites.push_back(prof.delta(static_cast<int>(i), rd[i]));
+                    }
+                    const DamageBudget budget(opt.damage, fnr, 512);
+                    DamageRule rule(budget);
+                    rule.set_positional(prof, fnr, rd.data(), 60);
+                    const double tail = poisson_binomial_tail(sites.data(), static_cast<int>(sites.size()), 5);
+                    const bool want = rule.ok(5, static_cast<int>(sites.size())) && rule.tail_ok(5, tail);
+                    ++n_verdict[want];
+                    if (!ss && c.kind == ReadKind::Merged && from == 53) CHECK(want);
+                    if (!ss && c.kind == ReadKind::Mate1 && from == 53) CHECK(!want);
+                    if (ss && c.kind == ReadKind::Mate2 && from == 0) CHECK(want);
+
+                    Read r = make_read("r", seq, c.kind);
+                    r.lone_mate = c.lone;
+                    for (Engine* e : {&positional, &constant}) {
+                        const AlnResult a = e->align_read(r);
+                        CHECK_EQ(a.mapped, e == &constant || want);
+                        if (a.mapped) {
+                            CHECK_EQ(a.pos, pos);
+                            CHECK_EQ(a.reverse, reverse);
+                            CHECK_EQ(a.n_damage, 5);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CHECK(n_verdict[0] > 0);
+    CHECK(n_verdict[1] > 0);
+}
+
 TEST_CASE("align.engine.batches_do_not_depend_on_threads") {
     const Fixture& f = fixture();
     std::mt19937 rng(99);

@@ -31,6 +31,10 @@ public:
 
 constexpr uint8_t kN = 4;
 constexpr int kMaxReadLen = 1024;  ///< Label counters are 16-bit; longer reads are rejected.
+/// Positional damage model: the damageable sites of a label are a bitset of read positions, so
+/// reads longer than 64 * kSiteWords are rejected (too_long) in that mode.
+constexpr int kSiteWords = 4;
+constexpr int kMaxPositionalLen = 64 * kSiteWords;
 
 /// bwa's nst_nt4_table: ACGT/acgt -> 0..3, everything else -> 4.
 uint8_t nt4(char c);
@@ -54,6 +58,15 @@ struct Params {
     double ry_err = -1;
     int ry_max_diff = -1;
     static constexpr double kDefaultRyErr = 0.005;  // = AlnOptions::kDefaultRyErr
+    /// Positional damage model (ORACLE.md §2.4; BreWeRY's --damage-decay/--damage-floor/
+    /// --ss-library): a damage-compatible substitution at read position i (read orientation) has
+    /// rate f(x) = floor + (damage - floor) * (1 - decay)^x, x the distance to a molecule end its
+    /// type is raised at; decay 0 (or compat mode) = the constant model. read_type: the molecule
+    /// ends every read covers, 0 both (merged/single), 1 mate 1, 2 mate 2 (only its 5' end).
+    double damage_decay = 0.0;
+    double damage_floor = 0.01;
+    bool ss_library = false;
+    int read_type = 0;
 
     // Derived by finalize(), x10 units.
     int S_mm = 30, S_gapo = 110, S_gape = 40, S_dmg = 5;
@@ -69,6 +82,15 @@ struct Params {
     int d_max(int m) const;
     /// One-line description for the TSV header.
     std::string describe() const;
+    /// The positional model is on.
+    bool positional() const { return damage_decay > 0.0 && !bwa_compat; }
+    /// Rate of a damageable site at read position i whose read base is b (0..3; C/T = C->T
+    /// site, A/G = G->A site) in a read of length L, and the score of a damage event there:
+    /// min(S_mm, round(-10 log10 rate)).
+    double site_rate(int i, uint8_t b, int L) const;
+    int site_cost(int i, uint8_t b, int L) const;
+    /// P(X >= d) for the sites of a label (bits = read positions), added in increasing position.
+    double site_tail(const uint64_t* sites, const uint8_t* seq, int L, int d) const;
 
 private:
     std::vector<int> dmax_table_;
@@ -99,6 +121,8 @@ struct ColTable {
 /// with different s0 are different spans and never compared.
 struct Label {
     int32_t s0 = 0;
+    int32_t ds = 0;   ///< positional model: summed damage score (0 otherwise)
+    uint64_t sites[kSiteWords] = {};  ///< positional model: damageable read positions (0 otherwise)
     uint16_t d = 0;   ///< damage substitutions (0 in compat mode)
     uint16_t m = 0;   ///< damageable reference sites (0 in compat mode)
     uint8_t o = 0;    ///< other mismatches incl. read N (in compat mode also damage)
@@ -109,14 +133,25 @@ struct Label {
     int n_other() const { return o + go + ge; }
     int n_ry() const { return v + go + ge; }  ///< RY differences (P5)
     bool operator==(const Label& b) const {
-        return s0 == b.s0 && d == b.d && m == b.m && o == b.o && go == b.go && ge == b.ge && v == b.v;
+        for (int w = 0; w < kSiteWords; ++w)
+            if (sites[w] != b.sites[w]) return false;
+        return s0 == b.s0 && d == b.d && m == b.m && o == b.o && go == b.go && ge == b.ge && v == b.v && ds == b.ds;
     }
+    void set_site(int i) { sites[i >> 6] |= uint64_t{1} << (i & 63); }
+    void clear_site(int i) { sites[i >> 6] &= ~(uint64_t{1} << (i & 63)); }
 };
 
 /// a is at least as good as b in every respect (same span): every completion of b that is
 /// admissible, accepted and scored S is also admissible and accepted for a, with score <= S.
+/// Positional model: also a.ds <= b.ds and a's sites contain b's (a Poisson-binomial tail only
+/// grows when sites are added).
 inline bool covers(const Label& a, const Label& b) {
-    return a.s0 == b.s0 && a.o <= b.o && a.go <= b.go && a.ge <= b.ge && a.d <= b.d && a.m >= b.m && a.v <= b.v;
+    if (!(a.s0 == b.s0 && a.o <= b.o && a.go <= b.go && a.ge <= b.ge && a.d <= b.d && a.m >= b.m && a.v <= b.v &&
+          a.ds <= b.ds))
+        return false;
+    for (int w = 0; w < kSiteWords; ++w)
+        if ((b.sites[w] & ~a.sites[w]) != 0) return false;
+    return true;
 }
 
 /// Inserts x into a Pareto frontier (no element covers another).

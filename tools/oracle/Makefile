@@ -6,7 +6,7 @@
 #                   simulations (tests/bwa_compat.sh)
 CXX      ?= g++
 CXXFLAGS ?= -O3 -g
-WARN      = -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2
+WARN      = -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -ffp-contract=off
 LDLIBS    = -lz -lpthread
 SRCS      = oracle.cpp common.cpp io.cpp filter.cpp band_dp.cpp brute.cpp report.cpp
 HDRS      = common.hpp io.hpp filter.hpp band_dp.hpp brute.hpp report.hpp

@@ -249,6 +249,25 @@ TEST_CASE("cli.damage_calibration") {
         CHECK(aln_usage().find(o) != std::string::npos);
 }
 
+TEST_CASE("cli.positional_damage") {
+    AlnCommandLine c = parse({"ref", "in"});  // default: the constant model
+    CHECK_EQ(c.aln.damage_decay, 0.0);
+    CHECK_EQ(c.aln.damage_floor, 0.01);
+    CHECK(!c.aln.ss_library);
+    c = parse({"--damage", "0.4", "--damage-decay", "0.3", "--damage-floor", "0.02", "--ss-library", "ref", "in"});
+    CHECK_EQ(c.aln.damage, 0.4);
+    CHECK_EQ(c.aln.damage_decay, 0.3);
+    CHECK_EQ(c.aln.damage_floor, 0.02);
+    CHECK(c.aln.ss_library);
+    CHECK_EQ(parse({"--damage-decay", "1", "ref", "in"}).aln.damage_decay, 1.0);
+    CHECK_THROWS_AS(parse({"--damage-decay", "-0.1", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--damage-decay", "1.5", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--damage-floor", "1", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--damage-floor", "x", "ref", "in"}), UsageError);
+    for (const char* o : {"--damage-decay", "--damage-floor", "--ss-library"})
+        CHECK(aln_usage().find(o) != std::string::npos);
+}
+
 TEST_CASE("cli.usage_errors") {
     CHECK_THROWS_AS(parse({"ref"}), UsageError);
     CHECK_THROWS_AS(parse({"ref", "a", "b", "c"}), UsageError);

@@ -269,6 +269,7 @@ struct Engine::Impl {
         std::unique_ptr<SchemeSearcher<RyIndex>> scheme;  ///< the seed search (--search), if it can apply
         std::vector<uint8_t> read, s;  ///< 2-bit read (original orientation) and S = revcomp(read)
         PackedRead packed;             ///< `read` packed for the verifier
+        GappedRejects rejects;         ///< gapped windows of the current read with no accepted alignment
         DnaAln cand;
         // Loci of the current read; the first n_loci entries of `loci` are live (the rest keep
         // their buffers for the next read).
@@ -296,7 +297,7 @@ struct Engine::Impl {
     template <class Fn>
     void parallel_chunks(size_t n_items, Fn&& fn);
     void align_read(Worker& w, const Read& read, AlnResult& out, MateState* mate = nullptr);
-    DamageRule damage_rule(const Worker& w, int len) const;
+    DamageRule damage_rule(const Worker& w, int len, DamageEnds ends) const;
     void on_hit(Worker& w, const RyHit& h, int len, int max_diff, int ry_max_diff, const DamageRule& damage,
                 SearchControl& ctl);
     void add_alignment(Worker& w, int len, double weight, const VerifySource& src, SearchControl& ctl);
@@ -318,6 +319,7 @@ struct Engine::Impl {
     SearchParams search;
     Verifier verifier;
     DamageBudget budget;
+    DamageModel damage_model;  ///< positional model (DESIGN §5.6), or constant (--damage-decay 0)
     bool text_mode;
     bool early_stop;  ///< AlnOptions::early_stop where it applies
     DnaText text;
@@ -399,6 +401,7 @@ Engine::Impl::Impl(const std::string& prefix, const AlnOptions& o)
       search(search_params(o, scoring, index.sa_interval())),
       verifier(ref, verify_params(o, scoring)),
       budget(o.damage, o.dmg_fnr > 0.0 ? o.dmg_fnr : o.fnr, 512),
+      damage_model(DamageModel::from_options(o, scoring)),
       // Not in non-GAPE mode (-e), where the DP turns a gapped path into alignments the search
       // cannot reach, which pruning the path by its counted transitions would lose (HIPLANE.md §3).
       text_mode(o.gape_mode && (o.text_mode == TextMode::On ||
@@ -417,6 +420,8 @@ Engine::Impl::Impl(const std::string& prefix, const AlnOptions& o)
         fail("-o and -e must be non-negative, with -o + -e at most 255");
     if (opt.max_verify < 0) fail("--max-verify must be 0 (no limit) or positive");
     if (opt.hi_rows < 0) fail("--hi-rows must be at least 0");
+    if (!(opt.damage_decay >= 0.0 && opt.damage_decay <= 1.0) || !(opt.damage_floor >= 0.0 && opt.damage_floor < 1.0))
+        fail("--damage-decay must be in [0, 1] and --damage-floor in [0, 1)");
     if (opt.dmg_fnr >= 1.0 || opt.dmg_min_len < 0 || opt.dmg_min_info < 0 || opt.dmg_alpha < 0.0)
         fail("--dmg-fnr must be below 1, --dmg-min-len, --dmg-min-info and --dmg-alpha at least 0");
     if (opt.hi_rows > 0 && !index.has_hi_plane())
@@ -513,12 +518,18 @@ void Engine::Impl::align_read(Worker& w, const Read& read, AlnResult& out, MateS
     else w.locus_of.clear();
     w.best_weight = 0.0;
     w.n_verified = 0;
+    w.rejects.clear();
     w.pairing = mate != nullptr;
     w.stopped_early = false;
     w.next_settle_check = 0;
     w.sampled = false;
     w.rng = Rng(read_seed(read));
-    const DamageRule damage = damage_rule(w, len);
+    // The molecule ends the read covers (DESIGN §5.6): merged, trimmed and plain single-end reads
+    // both, mates and lone mates only their own 5' end.
+    DamageEnds ends = DamageEnds::Both;
+    if (read.kind == ReadKind::Mate1 || (read.kind == ReadKind::Single && read.lone_mate == 1)) ends = DamageEnds::Mate1;
+    if (read.kind == ReadKind::Mate2 || (read.kind == ReadKind::Single && read.lone_mate == 2)) ends = DamageEnds::Mate2;
+    const DamageRule damage = damage_rule(w, len, ends);
     if (mate) mate->damage = damage;
 
     SearchControl ctl;
@@ -563,8 +574,12 @@ void Engine::Impl::align_read(Worker& w, const Read& read, AlnResult& out, MateS
 // The read's rule (b) test (DamageRule, docs/CALIBRATION.md §2): d <= d_max(m) and the --dmg-*
 // knobs. N, the number of loci RY-identical to the read, is the size of the read's exact RY
 // interval: one backward pass of len rank queries, only with --dmg-alpha or --dmg-mapq.
-DamageRule Engine::Impl::damage_rule(const Worker& w, int len) const {
+DamageRule Engine::Impl::damage_rule(const Worker& w, int len, DamageEnds ends) const {
     DamageRule r(budget);
+    if (damage_model.positional())
+        r.set_positional(damage_model.profile(ends, len),
+                         opt.dmg_fnr > 0.0 ? opt.dmg_fnr : opt.fnr > 0.0 ? opt.fnr : DamageBudget::kDefaultFnr,
+                         w.read.data(), len);
     if (scoring.bwa_compat || len < opt.dmg_min_len) {
         r.disable();
         return r;
@@ -609,7 +624,7 @@ void Engine::Impl::on_hit(Worker& w, const RyHit& h, int len, int max_diff, int 
     if (h.located) {  // found in the search's text mode: one occurrence, position known
         ++w.n_verified;
         if (verifier.verify(w.read.data(), w.packed, len, h.pos, h.n_ins, h.n_del, gapped, max_diff, ry_max_diff, damage,
-                            w.cand))
+                            w.cand, &w.rejects))
             add_alignment(w, len, 1.0, VerifySource{h.pos, h.n_ins, h.n_del, gapped}, ctl);
         return;
     }
@@ -644,7 +659,7 @@ void Engine::Impl::on_hit(Worker& w, const RyHit& h, int len, int max_diff, int 
         for (size_t b = 0; b < nb; ++b) {
             const uint64_t sa_pos = w.batch_pos[b];
             if (!verifier.verify(w.read.data(), w.packed, len, sa_pos, h.n_ins, h.n_del, gapped, max_diff, ry_max_diff,
-                                 damage, w.cand))
+                                 damage, w.cand, &w.rejects))
                 continue;
             add_alignment(w, len, weight, VerifySource{sa_pos, h.n_ins, h.n_del, gapped}, ctl);
         }
@@ -1125,6 +1140,9 @@ void Engine::log_summary() const {
         log_info("damage rule (b): --dmg-fnr %g --dmg-min-len %d --dmg-min-info %d --dmg-alpha %g%s; %llu MAPQs lowered",
                  o.dmg_fnr > 0.0 ? o.dmg_fnr : o.fnr > 0.0 ? o.fnr : DamageBudget::kDefaultFnr, o.dmg_min_len,
                  o.dmg_min_info, o.dmg_alpha, o.dmg_mapq ? " --dmg-mapq" : "", ull(s.dmg_mapq_capped));
+    if (impl_->damage_model.positional())
+        log_info("positional damage model: rate floor + (%g - floor) * (1 - %g)^dist, floor %g, %s library",
+                 o.damage, o.damage_decay, o.damage_floor, o.ss_library ? "single-stranded" : "double-stranded");
     if (s.aborted)
         log_warning("%llu searches stopped at the queue limit (-m %d; seed search: %llu nodes per entry); their hits "
                     "may be incomplete",

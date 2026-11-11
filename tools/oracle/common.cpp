@@ -57,6 +57,9 @@ void Params::finalize() {
         fail("-i %d: the oracle requires -i >= 2 (no gap can then touch a read end)", indel_end_skip);
     if (s_mm <= 0 || s_gapo <= 0 || s_gape <= 0) fail("-M, -O and -E must be > 0");
     if (!(damage >= 0.0 && damage <= 1.0)) fail("--damage must be in [0,1]");
+    if (!(damage_decay >= 0.0 && damage_decay <= 1.0)) fail("--damage-decay must be in [0,1]");
+    if (!(damage_floor >= 0.0 && damage_floor < 1.0)) fail("--damage-floor must be in [0,1)");
+    if (read_type < 0 || read_type > 2) fail("--read-type must be both, mate1 or mate2");
     S_mm = 10 * s_mm;
     S_gapo = 10 * s_gapo;
     S_gape = 10 * s_gape;
@@ -114,6 +117,42 @@ int Params::max_gap_len(int D) const {
 
 int Params::d_max(int m) const { return dmax_table_.at(static_cast<size_t>(m)); }
 
+double Params::site_rate(int i, uint8_t b, int L) const {
+    // Distance to the end where this substitution type is raised; -1: not raised (floor).
+    const bool ct = (b & 1) != 0;  // read C/T: a C->T site; read A/G: a G->A site
+    int x = -1;
+    if (read_type == 0) {
+        if (ss_library) x = ct ? std::min(i, L - 1 - i) : -1;
+        else x = ct ? i : L - 1 - i;
+    } else if (ss_library && read_type == 2) {
+        x = ct ? -1 : i;
+    } else {
+        x = ct ? i : -1;
+    }
+    if (x < 0) return damage_floor;
+    return damage_floor + (damage - damage_floor) * std::pow(1.0 - damage_decay, static_cast<double>(x));
+}
+
+int Params::site_cost(int i, uint8_t b, int L) const {
+    const double r = site_rate(i, b, L);
+    if (!(r > 0.0)) return S_mm;
+    return static_cast<int>(std::min<double>(std::max(0.0, std::round(-10.0 * std::log10(r))), S_mm));
+}
+
+double Params::site_tail(const uint64_t* sites, const uint8_t* seq, int L, int d) const {
+    if (d <= 0) return 1.0;
+    // T[t] = P(X >= t), t = 1..d; T[0] = 1. Recurrence T[t] = T[t] (1 - p) + T[t-1] p, t descending.
+    std::vector<double> T(static_cast<size_t>(d) + 1, 0.0);
+    T[0] = 1.0;
+    for (int i = 0; i < L; ++i) {
+        if (!((sites[i >> 6] >> (i & 63)) & 1)) continue;
+        const double p = site_rate(i, seq[i], L);
+        const double q = 1.0 - p;
+        for (int t = d; t >= 1; --t) T[static_cast<size_t>(t)] = T[static_cast<size_t>(t)] * q + T[static_cast<size_t>(t) - 1] * p;
+    }
+    return T[static_cast<size_t>(d)];
+}
+
 std::string Params::describe() const {
     char buf[512];
     std::snprintf(buf, sizeof buf,
@@ -122,7 +161,13 @@ std::string Params::describe() const {
                   bwa_compat ? "compat" : "damage", static_cast<double>(fnr), max_diff, max_gapo, max_gape,
                   indel_end_skip, S_mm, S_gapo, S_gape, S_dmg, damage, dmg_fnr, max_top2, non_stop ? 1 : 0,
                   ry_err < 0 && !bwa_compat ? kDefaultRyErr : ry_err, ry_max_diff);
-    return buf;
+    std::string out = buf;
+    if (positional()) {
+        std::snprintf(buf, sizeof buf, " damage_decay=%.9g damage_floor=%.9g ss_library=%d read_type=%d", damage_decay,
+                      damage_floor, ss_library ? 1 : 0, read_type);
+        out += buf;
+    }
+    return out;
 }
 
 ColTable::ColTable(bool compat) {
