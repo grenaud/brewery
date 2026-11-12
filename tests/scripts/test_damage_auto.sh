@@ -87,9 +87,10 @@ aln "$TMP/stdin.sam" -t 3 --damage auto --damage-est-min 500 "$G" - < "$TMP/read
 diff <(records "$TMP/auto1.sam") <(records "$TMP/stdin.sam") > /dev/null || die "stdin != file"
 aln "$TMP/small.sam" -t 2 --batch-size 300 --damage auto --damage-est-min 500 "$G" "$TMP/reads.fq"
 RS=$(rate_of "$TMP/small.sam")
+[[ "$RS" == "$RATE" ]] || die "--batch-size 300: rate $RS != $RATE (the estimate must not depend on the batch size)"
 aln "$TMP/small_plain.sam" -t 2 --batch-size 300 --damage "$RS" --damage-decay 0 "$G" "$TMP/reads.fq"
 diff <(records "$TMP/small.sam") <(records "$TMP/small_plain.sam") > /dev/null || die "--batch-size 300 records"
-pass "-t 1 = -t 4 = standard input; --batch-size 300 = --damage $RS"
+pass "-t 1 = -t 4 = standard input; --batch-size 300: same rate, = --damage $RS"
 
 # 4. Interleaved pairs: both mates count; same records as the plain run with the estimate.
 aln "$TMP/pairs.sam" -t 4 -p --damage auto --damage-est-min 500 "$G" "$TMP/pairs.fq"

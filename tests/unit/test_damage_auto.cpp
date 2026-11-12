@@ -13,9 +13,11 @@
 
 #include <htslib/sam.h>
 
+#include <algorithm>
 #include <cmath>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace brewery;
@@ -43,6 +45,7 @@ public:
     const std::vector<RefSeq>& references() const override { return refs_; }
     void align_batch(const std::vector<ReadUnit>& units, std::vector<UnitResult>& results) override {
         results.assign(units.size(), UnitResult{});
+        chunks.emplace_back(units.empty() ? UINT64_MAX : units.front().id, units.size());
         const double f = target_ + slope_ * (rate_ - target_);
         for (size_t i = 0; i < units.size(); ++i) {
             aligned.push_back(units[i].id);
@@ -57,6 +60,7 @@ public:
     }
     std::vector<double> rates;
     std::vector<uint64_t> aligned;  ///< unit ids in the order aligned
+    std::vector<std::pair<uint64_t, size_t>> chunks;  ///< (first unit id, size) of every align_batch call
 
 private:
     std::vector<RefSeq> refs_;
@@ -209,6 +213,45 @@ TEST_CASE("align.damage_auto.fixed_point_iteration") {
     CHECK_EQ(pe.iterations.size(), size_t{5});
     CHECK_EQ(pe.set_units, uint64_t{5000});
     CHECK_EQ(pe.iterations[0].counts.reads, uint64_t{2000});
+}
+
+TEST_CASE("align.damage_auto.independent_of_batch_size") {
+    // The sub-chunks lie at fixed positions of the estimation set, across the input batches: the
+    // same chunks (and so the same estimate) whatever --batch-size, also when the set wraps around
+    // and when --damage-est-max ends inside a batch. Regression: the sub-chunks used to stop at
+    // every batch end, so the estimate on real data changed with --batch-size.
+    for (const uint64_t max_units : {uint64_t{1000000}, uint64_t{2500}}) {
+        for (const uint64_t n : {uint64_t{30000}, uint64_t{2900}}) {
+            std::vector<std::pair<uint64_t, size_t>> ref_chunks;
+            double ref_delta = -1.0;
+            for (const size_t batch : {size_t{3000}, size_t{777}, size_t{1000}, size_t{1}, size_t{100000}}) {
+                FakeAligner fa(0.1, 0.5, n * 2 / 3);  // the last third is uninformative
+                Input in(n, batch);
+                DamageAutoOptions o;
+                o.min_reads = 700;
+                o.chunk_units = 256;
+                o.max_units = max_units;
+                std::vector<std::vector<ReadUnit>> buffered;
+                const DamageEstimate e = estimate_damage(fa, o, in.source(), buffered);
+                CHECK(!e.fallback);
+                if (ref_delta < 0.0) {
+                    ref_chunks = fa.chunks;
+                    ref_delta = e.delta;
+                    for (size_t k = 0; k + 1 < fa.chunks.size(); ++k)
+                        CHECK(fa.chunks[k].second == o.chunk_units ||
+                              fa.chunks[k].first + fa.chunks[k].second == std::min(n, max_units));
+                } else {
+                    CHECK(fa.chunks == ref_chunks);
+                    CHECK_EQ(e.delta, ref_delta);
+                }
+                // Every pulled unit is kept once, in input order.
+                uint64_t id = 0;
+                for (const auto& b : buffered)
+                    for (const ReadUnit& u : b) CHECK_EQ(u.id, id++);
+                CHECK(id >= std::min(n, e.set_units));
+            }
+        }
+    }
 }
 
 TEST_CASE("align.damage_auto.small_input_wraps_around") {
@@ -513,6 +556,48 @@ TEST_CASE("align.damage_auto.restart_equals_a_fresh_engine") {
             check_same(x[i].r2, y[i].r2);
             CHECK(!y[i].r2.mapped);
         }
+    }
+    // The mate rescue's damage score (round(3 s_dmg / s_mm): 1 at 0.3 and 0.08, 3 at 0.0005): pairs
+    // whose mate 2 has 4 transversions (left to the rescue) and 6 damage transitions, in a batch
+    // whose other pairs give the insert-size model. A restart at 0.0005 rescues them as a fresh
+    // engine at 0.0005 does, not as at 0.3 (the matrix is rebuilt).
+    {
+        std::vector<ReadUnit> mixed = synth_units(g, 1200, 0.15, 11, 3);
+        for (int i = 0; i < 40; ++i) {
+            const std::string frag = g.seq.substr(20000 + 3000 * static_cast<size_t>(i), 170);
+            ReadUnit u;
+            u.id = mixed.size();
+            u.paired = true;
+            u.r1 = synth_read("dmgmate" + std::to_string(i), frag.substr(0, 45), ReadKind::Mate1);
+            std::string m2 = dna::reverse_complement_copy(frag).substr(0, 45);
+            for (const size_t k : {5, 15, 25, 35}) m2[k] = m2[k] == 'A' || m2[k] == 'G' ? 'C' : 'A';
+            int n_dmg = 0;
+            for (size_t k = 0; k < m2.size() && n_dmg < 6; ++k) {
+                if (k == 5 || k == 15 || k == 25 || k == 35) continue;
+                if (m2[k] == 'C') m2[k] = 'T', ++n_dmg;
+                else if (m2[k] == 'G') m2[k] = 'A', ++n_dmg;
+            }
+            u.r2 = synth_read(u.r1.name, m2, ReadKind::Mate2);
+            mixed.push_back(std::move(u));
+        }
+        Engine restarted(g.prefix, constant_options(0.3));
+        restarted.align_batch(mixed, r);
+        restarted.restart_with_damage(0.0005);
+        Engine at_low(g.prefix, constant_options(0.0005)), at_03(g.prefix, constant_options(0.3));
+        std::vector<UnitResult> x, y, z;
+        restarted.align_batch(mixed, x);
+        at_low.align_batch(mixed, y);
+        at_03.align_batch(mixed, z);
+        size_t rescue_differs = 0;
+        for (size_t i = 0; i < mixed.size(); ++i) {
+            check_same(x[i].r1, y[i].r1);
+            if (mixed[i].paired) check_same(x[i].r2, y[i].r2);
+            CHECK(x[i].r2.cigar == y[i].r2.cigar);
+            if (mixed[i].paired && (y[i].r2.mapped != z[i].r2.mapped || y[i].r2.cigar != z[i].r2.cigar ||
+                                    y[i].r2.pos != z[i].r2.pos))
+                ++rescue_differs;
+        }
+        CHECK(rescue_differs > 0);  // the test is sensitive to the rescue scores
     }
     diff_from_03 = mapped_at_03 - warm.stats().mapped;
     CHECK(diff_from_03 > 0);  // the rate matters: fewer damaged reads pass rule (b) at 0.08

@@ -354,6 +354,11 @@ input itself (`src/align/damage_auto.{hpp,cpp}`; the driver is `cli/aln_cmd.cpp`
   high (synthetic constant-rate reads, `align.damage_auto.estimates_a_known_rate`: truth 0.15 →
   0.1063 with (a), 0.1507 with (a)+(b); truth 0.05 → 0.0488 / 0.0502). With (b) the acceptance itself
   depends on δ (d ≤ d_max(m) at the current rate), which is why the estimate is iterated to a fixed point.
+  Gargammel check (review 2026-11-12, chr1_m15000, truth = Σ(CT+GA events) / Σ(C+G sites) of the
+  endogenous merged reads in truth.tsv): vi_none 0 → (a)+(b) 0.0005, (a) 0.0003; vi_dhigh 0.0792 →
+  0.0811 / 0.0725; vi_extreme 0.1366 → 0.1392 / 0.1097; vi_ssextreme 0.1357 (C→T 0.271, G→A 0) →
+  0.1363 / 0.1074. (a)+(b) is within +0.003 of the truth (sequencing errors add a little); (a) alone is
+  biased low by up to 0.027, so `ab` stays the default.
 * **Iteration.** Start at 0.3; align the next sub-chunks (4096 units) of the input at the current rate
   until ≥ `--damage-est-min` (2000) informative reads have been seen at it; their δ̂ (rounded to four
   decimals, capped at 0.95) is the new rate (`Aligner::restart_with_damage`). Converged when
@@ -367,15 +372,24 @@ input itself (`src/align/damage_auto.{hpp,cpp}`; the driver is `cli/aln_cmd.cpp`
   scores, damage budget, rescue matrix; the insert-size model and the statistics are reset) and all
   batches are aligned from the first, with their original boundaries. The output therefore equals a
   plain run with `--damage <estimate> --damage-decay 0` (cli.damage_auto checks this for single reads,
-  pairs, stdin, `--batch-size`). The estimate depends only on the input and the options (fixed
-  sub-chunks, integer sums), not on `-t`.
+  pairs, stdin, `--batch-size`). The estimate depends only on the input and the options (sub-chunks
+  at fixed positions of the estimation set, which may span input batches; integer sums), not on `-t`
+  nor on `--batch-size`. (Before the review fix the sub-chunks stopped at every batch end, so the
+  iteration boundaries and the estimate changed with `--batch-size`: vi_dhigh 0.0811 / 0.0806 / 0.0779
+  at 262144 / 5000 / 1000; now 0.0811 at all of them; `align.damage_auto.independent_of_batch_size`.)
 * **Reporting.** Each iteration is logged (rate aligned at, informative reads, events / sites, estimate),
   then the result (converged or not, units, informative reads); the same summary goes to `@PG DS`.
 * **Restrictions.** `--bwa-compat` (no damage model) and `--damage-decay > 0` are errors;
   `--damage-floor` / `--ss-library` are ignored with a warning, as under `--damage-decay 0`.
 * **Cost.** The estimation aligns about iterations × (min reads / informative fraction) extra units
   (chr1_m15000 sets: 3 iterations, 23k extra units for 15k reads); for real libraries of millions of
-  reads this is a few percent. Accuracy and speed against the positional default: measured separately.
+  reads this is a few percent. Lower rates also align more slowly (chr1_m15000 vi_dhigh, -t 8:
+  32.6 s CPU at 0.0811 vs 20.5 s at 0.3). Fallback (no informative reads) costs a whole extra pass over
+  the estimation set (chr1 vi_dhigh 300k units, forced fallback: 767 s vs 375 s CPU; peak RSS 928 vs
+  871 MB with all 300k units buffered). Quick accuracy on chr1_m15000 (6,855 endogenous reads, start
+  ±5 bp; default positional / auto / constant 0.3): correct q25 vi_none 5,622 / 5,688 / 5,582, vi_dhigh
+  5,585 / 5,578 / 5,526, vi_extreme 5,532 / 5,498 / 5,479; wrong q25 0-1 / 0-5 / 0; decoys q25 vi_none
+  230 / 33 / 399, vi_extreme 229 / 228 / 438. The full chr1/hg38 comparison is measured separately.
 
 ## 6. Hit selection, MAPQ and tags
 

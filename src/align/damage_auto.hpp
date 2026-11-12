@@ -21,7 +21,8 @@
 // stream): the caller re-aligns them with the final rate, after Aligner::restart_with_damage, so
 // that every read of the output is aligned with that one rate and the output equals a run with
 // --damage <rate> --damage-decay 0 (same batches). The estimate depends only on the input and the
-// options (fixed sub-chunks of the batches, integer sums), not on the number of threads.
+// options (sub-chunks at fixed positions of the estimation set, which may span input batches;
+// integer sums), not on the number of threads nor on the batch size.
 #pragma once
 
 #include "align/aligner.hpp"
@@ -48,8 +49,9 @@ struct DamageAutoOptions {
     Rule rule = Rule::AB;               ///< --damage-est-rule
     double start = 0.3;                 ///< provisional rate of the first iteration
     double fallback = 0.3;              ///< rate used when no iteration completes
-    /// Units aligned at a time between checks (a sub-chunk of a batch; fixed so that the estimate
-    /// does not depend on the thread count).
+    /// Units aligned at a time between checks (at fixed positions of the estimation set, across
+    /// input batches; fixed so that the estimate depends on neither the thread count nor the
+    /// batch size).
     size_t chunk_units = 4096;
     /// Iterations at most; then the last estimate is used (not converged).
     int max_iterations = 20;

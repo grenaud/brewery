@@ -91,55 +91,71 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
     uint64_t acc_units = 0;
     std::vector<ReadUnit> chunk;
     std::vector<UnitResult> results;
-    // The estimation set: the first min(max_units, input) units, walked cyclically in sub-chunks
-    // (batch b, offset off); its batches are pulled from the input during the first pass.
-    size_t b = 0, off = 0;
-    bool first_pass = true;
-    for (;;) {
-        if (b == buffered.size()) {  // end of what has been pulled
+    // The estimation set: the first min(max_units, input) units, walked cyclically in sub-chunks of
+    // chunk_units at fixed positions of the set (unit `pos` onwards), which may span input batches:
+    // the estimate does not depend on --batch-size (nor on the thread count). Its batches are
+    // pulled from the input during the first pass, only as far as the next sub-chunk needs.
+    std::vector<uint64_t> batch_start;  // first set position of each buffered batch
+    uint64_t pulled = 0;                // units in `buffered`
+    bool input_done = false;
+    const auto pull_until = [&](uint64_t need) {
+        while (!input_done && pulled < need) {
             std::vector<ReadUnit> batch;
-            if (first_pass && est.set_units < o.max_units && next(batch) && !batch.empty()) {
-                est.buffered_units += batch.size();
-                buffered.push_back(std::move(batch));
-            } else {
-                if (first_pass && est.set_units < o.max_units) est.input_ended = true;
-                if (est.set_units == 0 || acc_units >= est.set_units) break;  // empty, or a whole pass too few
-                first_pass = false;
-                b = 0;
+            if (!next(batch) || batch.empty()) {
+                input_done = true;
+                break;
+            }
+            batch_start.push_back(pulled);
+            pulled += batch.size();
+            est.buffered_units += batch.size();
+            buffered.push_back(std::move(batch));
+        }
+    };
+    // Calls f(unit) for the units at set positions [from, from + n), in order.
+    const auto for_units = [&](uint64_t from, size_t n, const auto& f) {
+        size_t b = static_cast<size_t>(std::upper_bound(batch_start.begin(), batch_start.end(), from) - batch_start.begin()) - 1;
+        size_t off = static_cast<size_t>(from - batch_start[b]);
+        for (size_t i = 0; i < n; ++i) {
+            while (off == buffered[b].size()) {
+                ++b;
                 off = 0;
             }
+            f(buffered[b][off++]);
         }
-        std::vector<ReadUnit>& batch = buffered[b];
-        // In the first pass the set grows up to max_units; later passes stop at its end.
-        uint64_t start_of_batch = 0;
-        for (size_t k = 0; k < b; ++k) start_of_batch += buffered[k].size();
-        // Later passes also stop where the units aligned at this rate would cover the set twice.
-        const uint64_t set_left = first_pass ? o.max_units - est.set_units
-                                             : std::min(est.set_units - (start_of_batch + off), est.set_units - acc_units);
-        const size_t n = static_cast<size_t>(
-            std::min<uint64_t>({static_cast<uint64_t>(o.chunk_units), static_cast<uint64_t>(batch.size() - off), set_left}));
-        if (n == 0) {  // the set ends inside this batch (max_units): wrap around
-            if (acc_units >= est.set_units) break;  // a whole pass at this rate has too few informative reads
-            first_pass = false;
-            b = 0;
-            off = 0;
-            continue;
+    };
+    uint64_t pos = 0;  // set position of the next unit to align
+    bool first_pass = true;
+    for (;;) {
+        uint64_t n64;
+        if (first_pass) {
+            pull_until(std::min(pos + static_cast<uint64_t>(o.chunk_units), o.max_units));
+            const uint64_t avail = std::min(pulled, o.max_units);
+            if (avail <= pos) {  // the set is complete: wrap around (or stop)
+                first_pass = false;
+                if (est.set_units == 0 || acc_units >= est.set_units) break;  // empty, or a whole pass too few
+                pos = 0;
+                continue;
+            }
+            n64 = std::min<uint64_t>(o.chunk_units, avail - pos);
+        } else {
+            // Later passes stop at the end of the set, and where the units aligned at this rate
+            // would cover the set twice (no unit counts twice in one iteration).
+            n64 = std::min<uint64_t>({static_cast<uint64_t>(o.chunk_units), est.set_units - pos, est.set_units - acc_units});
         }
-        // ReadUnits are move-only: the sub-chunk is moved out of the batch and back.
+        const size_t n = static_cast<size_t>(n64);
+        // ReadUnits are move-only: the sub-chunk is moved out of the batches and back.
         chunk.clear();
-        for (size_t i = 0; i < n; ++i) chunk.push_back(std::move(batch[off + i]));
+        for_units(pos, n, [&](ReadUnit& u) { chunk.push_back(std::move(u)); });
         aligner.align_batch(chunk, results);
-        for (size_t i = 0; i < n; ++i) batch[off + i] = std::move(chunk[i]);
+        size_t i = 0;
+        for_units(pos, n, [&](ReadUnit& u) { u = std::move(chunk[i++]); });
         if (results.size() != n) throw std::logic_error("estimate_damage: aligner returned too few results");
-        for (size_t i = 0; i < n; ++i) acc.add(results[i], batch[off + i].paired, o);
-        if (first_pass) est.set_units += n;
+        i = 0;
+        for_units(pos, n, [&](ReadUnit& u) { acc.add(results[i++], u.paired, o); });
+        pos += n;
+        if (first_pass) est.set_units = pos;
         est.units_aligned += n;
         acc_units += n;
-        off += n;
-        if (off == batch.size()) {
-            ++b;
-            off = 0;
-        }
 
         if (acc.reads >= o.min_reads && acc.sites > 0) {
             DamageIteration it;
@@ -166,11 +182,9 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
         } else if (!first_pass && acc_units >= est.set_units) {
             break;  // a whole pass over the set at this rate has too few informative reads
         }
-        if (!first_pass && b == buffered.size()) {  // end of a later pass: wrap around
-            b = 0;
-            off = 0;
-        }
+        if (!first_pass && pos == est.set_units) pos = 0;  // end of a later pass: wrap around
     }
+    est.input_ended = input_done && pulled < o.max_units;
     est.partial = acc;
     if (est.iterations.empty()) {
         est.fallback = true;
