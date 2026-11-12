@@ -41,6 +41,12 @@ struct AlnResult {
     int xo = 0;            ///< XO: number of gap opens
     int xg = 0;            ///< XG: number of gap opens + gap extensions (bwa: n_gapo + n_gape)
     int n_damage = 0;      ///< YD:i (BreWeRY): substitutions explained by damage (ref C->read T, ref G->read A)
+    /// Not written: the damageable reference sites of the alignment (ref C read as C/T, ref G read as
+    /// G/A; DiffCounts::n_damageable), and whether only the damage rule (b) accepts it (more
+    /// differences than bwa's budget). --damage auto estimates delta from them (damage_auto.hpp).
+    /// Not set for a mate placed by the Smith-Waterman rescue (XT:M).
+    int n_damageable = 0;
+    bool rule_b_only = false;
 
     // Optional bwa extras
     bool write_x0 = true;  ///< bwa omits X0 and X1 for a mate-rescued hit, also when XT is N

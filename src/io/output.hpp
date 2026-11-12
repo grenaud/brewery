@@ -43,6 +43,7 @@ struct WriterOptions {
     int threads = 0;                      ///< extra htslib threads (BAM compression)
     std::string program_version;          ///< @PG VN
     std::string command_line;             ///< @PG CL (tabs/newlines are replaced by spaces)
+    std::string description;              ///< @PG DS if non-empty (e.g. the --damage auto estimate)
     std::string read_group;               ///< bwa -r line, e.g. "@RG\\tID:x\\tSM:y" (literal \t allowed)
 };
 

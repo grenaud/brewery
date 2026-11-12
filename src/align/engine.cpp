@@ -137,6 +137,7 @@ void set_alignment(const DnaAln& a, int len, int full_len, AlnResult& out) {
     out.xo = a.diffs.n_gapo;
     out.xg = a.diffs.gap_bases();
     out.n_damage = a.diffs.n_damage;
+    out.n_damageable = a.diffs.n_damageable;
     out.xn = static_cast<int>(std::min<int64_t>(a.n_ambiguous, INT_MAX));
 }
 
@@ -878,6 +879,7 @@ void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, int ry
     ++w.stats.mapped;
     const int all_diffs = a.diffs.mismatches() + a.diffs.n_gapo + (scoring.gape_mode ? a.diffs.n_gape : 0);
     w.stats.beyond_bwa_budget += all_diffs > max_diff;
+    out.rule_b_only = all_diffs > max_diff;
     // --dmg-mapq: a primary that only rule (b) accepts is no more certain than the chance that
     // some RY-identical locus passes as well.
     if (opt.dmg_mapq && all_diffs > max_diff && damage.enabled()) {
@@ -1023,6 +1025,7 @@ void Engine::Impl::moved_alignment(Worker& w, const MateState& m, const std::vec
         }
     }
     set_alignment(a, len, full_len, out);  // X0/X1 stay the single-end counts, as in bwa
+    out.rule_b_only = !accept_rule_a(a.diffs, m.max_diff, scoring);
     out.xt = xt_of(a.n_ambiguous, out.x0 > 1 ? 'R' : 'U');
 }
 
@@ -1058,6 +1061,8 @@ void Engine::Impl::rescue_alignment(Worker& w, const SwAln& sw, int32_t tid, boo
     out.xo = sw.n_gapo;
     out.xg = sw.n_gapo + sw.n_gape;
     out.n_damage = d.n_damage;
+    out.n_damageable = d.n_damageable;
+    out.rule_b_only = false;  // the rescue has its own scores (XT:M), not rules (a)/(b)
     const int64_t n_amb = ref.count_ambiguous(fpos, rlen);
     out.xn = static_cast<int>(std::min<int64_t>(n_amb, INT_MAX));
     out.xt = xt_of(n_amb, 'M');
@@ -1248,6 +1253,29 @@ void Engine::log_summary() const {
                  ull(s.sw_singletons_mated), ull(s.sw_singletons), ull(s.sw_discordant_fixed), ull(s.sw_discordant));
     }
 }
+
+void Engine::restart_with_damage(double delta) {
+    Impl& im = *impl_;
+    if (im.opt.bwa_compat) fail("--damage auto cannot be combined with --bwa-compat");
+    if (im.damage_model.positional() || im.opt.damage_decay > 0.0)
+        fail("a damage rate can only be re-set under the constant model (--damage-decay 0)");
+    if (!(delta >= 0.0 && delta < 1.0)) fail("damage rate %g is not in [0, 1)", delta);
+    // Everything Impl's constructor derives from opt.damage, in the same order.
+    im.opt.damage = delta;
+    im.scoring = ScoringParams::from_options(im.opt);
+    im.verifier.set_params(verify_params(im.opt, im.scoring));
+    im.budget = DamageBudget(im.opt.damage, rule_b_fnr(im.opt), 512);
+    im.damage_model = DamageModel::from_options(im.opt, im.scoring);
+    im.sw_matrix = rescue_score_matrix(static_cast<int>(std::lround(3.0 * im.scoring.s_dmg / std::max(1, im.scoring.s_mm))));
+    // The search parameters do not depend on the damage rate (search_params), so the workers'
+    // searchers stay valid; their statistics and the pair state start over.
+    for (auto& w : im.workers) w->stats = EngineStats{};
+    im.isize_last = InsertSizeEstimate{};
+    im.isize = InsertSizeModel{};
+    im.isize_prev = InsertSizeModel{};
+}
+
+void Aligner::restart_with_damage(double) { throw std::logic_error("this aligner cannot change its damage rate"); }
 
 std::unique_ptr<Aligner> make_aligner(const std::string& prefix, const AlnOptions& opt) {
     return std::make_unique<Engine>(prefix, opt);

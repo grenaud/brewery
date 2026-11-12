@@ -145,6 +145,9 @@ class Verifier {
 public:
     Verifier(const Reference& ref, const VerifyParams& p);
 
+    /// Replaces the parameters (Engine::restart_with_damage: a new --damage).
+    void set_params(const VerifyParams& p) { p_ = p; }
+
     /// `read`: 2-bit codes (4 = N) in the ORIGINAL read orientation, length `len`.
     /// `sa_pos`: SA value of the candidate row; n_ins/n_del: the RY path's gap counts
     /// (ref_len estimate = len + n_del - n_ins); `gapped`: whether to run the banded DP

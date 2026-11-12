@@ -122,15 +122,18 @@ SamHeaderPtr build_output_header(const std::vector<RefSeq>& refs, std::string_vi
 
     const std::string version = opt.program_version.empty() ? "unknown" : opt.program_version;
     const std::string cl = sanitize_header_value(opt.command_line);
-    int r = cl.empty() ? sam_hdr_add_pg(h.get(), "brewery", "PN", "brewery", "VN", version.c_str(), nullptr)
-                       : sam_hdr_add_pg(h.get(), "brewery", "PN", "brewery", "VN", version.c_str(), "CL",
-                                        cl.c_str(), nullptr);
+    const std::string ds = sanitize_header_value(opt.description);
+    // Optional CL and DS: the first missing key ends the variadic list.
+    const char* k1 = !cl.empty() ? "CL" : !ds.empty() ? "DS" : nullptr;
+    const char* v1 = !cl.empty() ? cl.c_str() : ds.c_str();
+    const char* k2 = !cl.empty() && !ds.empty() ? "DS" : nullptr;
+    int r = sam_hdr_add_pg(h.get(), "brewery", "PN", "brewery", "VN", version.c_str(), k1, v1, k2, ds.c_str(), nullptr);
     if (r != 0) {
         // Inconsistent input @PG chain (e.g. PP pointing to a missing ID): add an unchained line.
         log_warning("cannot chain @PG to the input's @PG lines; adding an unchained @PG line");
         const char* id = sam_hdr_pg_id(h.get(), "brewery");
-        r = sam_hdr_add_line(h.get(), "PG", "ID", id ? id : "brewery", "PN", "brewery", "VN", version.c_str(),
-                             cl.empty() ? nullptr : "CL", cl.c_str(), nullptr);
+        r = sam_hdr_add_line(h.get(), "PG", "ID", id ? id : "brewery", "PN", "brewery", "VN", version.c_str(), k1, v1,
+                             k2, ds.c_str(), nullptr);
         if (r != 0) fail("cannot add the @PG line to the output header");
     }
 

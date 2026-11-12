@@ -56,6 +56,11 @@ enum LongOnly : int {
     kOptDamageDecay,
     kOptDamageFloor,
     kOptSsLibrary,
+    kOptDamageTol,
+    kOptDamageEstMax,
+    kOptDamageEstMin,
+    kOptDamageEstMapq,
+    kOptDamageEstRule,
 };
 
 constexpr const char kShortOpts[] = ":n:o:e:i:d:l:k:LR:m:t:NM:O:E:q:f:b012IYB:pr:v:h";
@@ -70,6 +75,11 @@ const option kLongOpts[] = {
     {"damage-decay", required_argument, nullptr, kOptDamageDecay},
     {"damage-floor", required_argument, nullptr, kOptDamageFloor},
     {"ss-library", no_argument, nullptr, kOptSsLibrary},
+    {"damage-tol", required_argument, nullptr, kOptDamageTol},
+    {"damage-est-max", required_argument, nullptr, kOptDamageEstMax},
+    {"damage-est-min", required_argument, nullptr, kOptDamageEstMin},
+    {"damage-est-mapq", required_argument, nullptr, kOptDamageEstMapq},
+    {"damage-est-rule", required_argument, nullptr, kOptDamageEstRule},
     {"interleaved", no_argument, nullptr, 'p'},
     {"read-group", required_argument, nullptr, 'r'},
     {"xa-hits", required_argument, nullptr, kOptXaHits},
@@ -183,6 +193,7 @@ std::string aln_usage() {
     const AlnOptions adna = preset_options(Preset::Adna), fast = preset_options(Preset::Fast),
                      sens = preset_options(Preset::Sensitive);
     const AlnCommandLine c;
+    const DamageAutoOptions da;
     return strprintf(
         "Usage: brewery aln [options] <idxbase> <in1> [in2]\n"
         "\n"
@@ -239,7 +250,7 @@ std::string aln_usage() {
         "  --force-isize         ignore the insert-size estimate (sampe -A)\n"
         "\n"
         "BreWeRY options:\n"
-        "  --damage FLOAT        probability that a C reads as T (G as A) at a molecule end\n"
+        "  --damage FLOAT|auto   probability that a C reads as T (G as A) at a molecule end\n"
         "                        (--damage-decay 0: everywhere) [%.2f]\n"
         "  --damage-decay FLOAT  positional damage: the C->T/G->A rate at distance x from a\n"
         "                        molecule end is floor + (damage - floor) * (1 - FLOAT)^x;\n"
@@ -250,6 +261,19 @@ std::string aln_usage() {
         "                        constant rate --damage everywhere; give --ss-library\n"
         "                        for single-stranded libraries [%g]\n"
         "  --damage-floor FLOAT  rate --damage-decay decays towards [%g]\n"
+        "  --damage auto         estimate a constant rate from the input (implies --damage-decay\n"
+        "                        0): align reads at a provisional rate %.2f, set the rate to\n"
+        "                        events/sites (C->T, G->A over aligned C/G) of unique reads\n"
+        "                        with MAPQ >= --damage-est-mapq, repeat on the next reads until\n"
+        "                        it changes by less than --damage-tol, then align every read\n"
+        "                        (the first ones again) with it; logged and in @PG DS\n"
+        "  --damage-tol FLOAT    convergence tolerance of --damage auto [%g]\n"
+        "  --damage-est-max INT  read units used for the estimate at most (kept in memory) [%llu]\n"
+        "  --damage-est-min INT  informative reads per iteration; with fewer in the whole\n"
+        "                        input, the provisional rate is used (warning) [%llu]\n"
+        "  --damage-est-mapq INT minimum MAPQ of an informative read [%d]\n"
+        "  --damage-est-rule STR a|ab: informative reads accepted by bwa's rule (a) only, or\n"
+        "                        also by the damage rule (b) [%s]\n"
         "  --ss-library          single-stranded library (with --damage-decay): C->T at both\n"
         "                        ends of merged/single reads, no G->A excess; mate 2 shows the\n"
         "                        molecule's 3' C->T as G->A at its 5' end\n"
@@ -307,7 +331,9 @@ std::string aln_usage() {
         adna.fnr, adna.max_gapo, adna.seed_len, fast.fnr, sens.ry_err,
         d.fnr, d.max_gapo, d.indel_end_skip, d.max_del_occ, d.seed_len, d.max_seed_diff, d.max_entries,
         d.s_mm, d.s_gapo, d.s_gape, d.max_top2, d.trim_qual, d.max_xa_hits, d.max_xa_hits_disc,
-        d.max_insert, d.max_pair_occ, d.ap_prior, d.damage, d.damage_decay, d.damage_floor, AlnOptions::kDefaultRyErr, d.max_verify, d.hi_rows, c.batch_size);
+        d.max_insert, d.max_pair_occ, d.ap_prior, d.damage, d.damage_decay, d.damage_floor, da.start, da.tol,
+        static_cast<unsigned long long>(da.max_units), static_cast<unsigned long long>(da.min_reads), da.min_mapq,
+        da.rule == DamageAutoOptions::Rule::A ? "a" : "ab", AlnOptions::kDefaultRyErr, d.max_verify, d.hi_rows, c.batch_size);
 }
 
 AlnCommandLine parse_aln_command_line(int argc, char** argv) {
@@ -394,9 +420,32 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
             case kOptSam: cl.output.format = OutputFormat::Sam; break;
             case kOptUbam: cl.output.format = OutputFormat::UncompressedBam; break;
             case kOptDamage:
-                a.damage = parse_double(optarg, c);
-                if (a.damage < 0.0 || a.damage >= 1.0)
-                    throw UsageError(strprintf("--damage %s: must be in [0, 1)", optarg));
+                if (std::strcmp(optarg, "auto") == 0) {
+                    cl.damage_auto.enabled = true;
+                    a.damage = cl.damage_auto.start;
+                    break;
+                }
+                cl.damage_auto.enabled = false;
+                {
+                    errno = 0;
+                    char* end = nullptr;
+                    a.damage = std::strtod(optarg, &end);
+                    if (end == optarg || *end != '\0' || errno == ERANGE || !(a.damage >= 0.0 && a.damage < 1.0))
+                        throw UsageError(strprintf("--damage %s: must be a number in [0, 1) or 'auto'", optarg));
+                }
+                break;
+            case kOptDamageTol:
+                cl.damage_auto.tol = parse_double(optarg, c);
+                if (cl.damage_auto.tol < DamageAutoOptions::kResolution || cl.damage_auto.tol >= 1.0)
+                    throw UsageError(strprintf("--damage-tol %s: must be in [%g, 1)", optarg, DamageAutoOptions::kResolution));
+                break;
+            case kOptDamageEstMax: cl.damage_auto.max_units = static_cast<uint64_t>(parse_long(optarg, c, 1, LONG_MAX)); break;
+            case kOptDamageEstMin: cl.damage_auto.min_reads = static_cast<uint64_t>(parse_long(optarg, c, 1, LONG_MAX)); break;
+            case kOptDamageEstMapq: cl.damage_auto.min_mapq = parse_int(optarg, c, 0, 255); break;
+            case kOptDamageEstRule:
+                if (std::strcmp(optarg, "a") == 0) cl.damage_auto.rule = DamageAutoOptions::Rule::A;
+                else if (std::strcmp(optarg, "ab") == 0) cl.damage_auto.rule = DamageAutoOptions::Rule::AB;
+                else throw UsageError(strprintf("--damage-est-rule %s: expected a or ab", optarg));
                 break;
             case kOptBwaCompat: a.bwa_compat = true; break;
             case kOptDamageDecay:
@@ -487,6 +536,22 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
     // Damage-model options that the chosen model ignores (DESIGN §5.6).
     const auto was_given = [&](int o) { return std::find(given.begin(), given.end(), o) != given.end(); };
     std::string ignored;
+    // --damage auto (DESIGN §5.7) estimates the rate of the constant model.
+    if (cl.damage_auto.enabled) {
+        if (a.bwa_compat)
+            throw UsageError("--damage auto cannot be combined with --bwa-compat (which has no damage model)");
+        if (was_given(kOptDamageDecay) && a.damage_decay > 0.0)
+            throw UsageError("--damage auto estimates the rate of the constant model; it cannot be combined with "
+                             "--damage-decay > 0");
+        a.damage_decay = 0.0;
+    } else {
+        for (const auto& [o, name] : {std::pair<int, const char*>{kOptDamageTol, "--damage-tol"},
+                                      {kOptDamageEstMax, "--damage-est-max"}, {kOptDamageEstMin, "--damage-est-min"},
+                                      {kOptDamageEstMapq, "--damage-est-mapq"}, {kOptDamageEstRule, "--damage-est-rule"}})
+            if (was_given(o)) ignored += std::string(ignored.empty() ? "" : ", ") + name;
+        if (!ignored.empty()) cl.warnings.push_back(ignored + " ignored: they apply to --damage auto only");
+        ignored.clear();
+    }
     if (a.bwa_compat) {
         for (const auto& [o, name] : {std::pair<int, const char*>{kOptDamageDecay, "--damage-decay"},
                                       {kOptDamageFloor, "--damage-floor"}, {kOptSsLibrary, "--ss-library"}})

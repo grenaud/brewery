@@ -341,6 +341,42 @@ above (the same code path and output as before the positional model existed). Wi
   `--damage-floor` without `--damage-decay`, and the three options with `--bwa-compat`, log a
   warning that they are ignored; the two cheap rejection bounds above. Speed is in STATUS.md.
 
+### 5.7 Estimated constant rate (`--damage auto`, 2026-11-12)
+
+`--damage auto` aligns with the constant model (§5, `--damage-decay 0`) at a rate δ estimated from the
+input itself (`src/align/damage_auto.{hpp,cpp}`; the driver is `cli/aln_cmd.cpp`).
+
+* **Estimator.** δ̂ = Σd / Σm over the primaries of *informative* reads: mapped, unique (XT:U, X0 = 1),
+  MAPQ ≥ `--damage-est-mapq` (25), not placed by the mate rescue (XT:M); d = damage events (YD), m =
+  damageable sites (ref C read as C/T, ref G read as G/A; `AlnResult::n_damageable`). Both mates of a
+  pair count. `--damage-est-rule ab` (default) takes alignments accepted by rule (a) or (b);
+  `--damage-est-rule a` only rule (a). Rule (a) truncates d at D − n_other and is biased low when δ is
+  high (synthetic constant-rate reads, `align.damage_auto.estimates_a_known_rate`: truth 0.15 →
+  0.1063 with (a), 0.1507 with (a)+(b); truth 0.05 → 0.0488 / 0.0502). With (b) the acceptance itself
+  depends on δ (d ≤ d_max(m) at the current rate), which is why the estimate is iterated to a fixed point.
+* **Iteration.** Start at 0.3; align the next sub-chunks (4096 units) of the input at the current rate
+  until ≥ `--damage-est-min` (2000) informative reads have been seen at it; their δ̂ (rounded to four
+  decimals, capped at 0.95) is the new rate (`Aligner::restart_with_damage`). Converged when
+  |δ̂ − rate it was aligned at| < `--damage-tol` (0.01). The units used are the first
+  `--damage-est-max` (1,000,000) of the input; if an iteration needs more, they are walked again from the
+  start (a small input converges on all of its reads), never counting a unit twice in one iteration.
+  At most 20 iterations (then the last estimate, with a warning). If a whole pass at one rate has too few
+  informative reads before any iteration completed, the rate falls back to 0.3 with a warning.
+* **One rate for every read.** The input may be a stream (stdin, fd), so every batch read during the
+  estimation is kept in memory; then the engine is restarted with the final rate (scoring, verifier
+  scores, damage budget, rescue matrix; the insert-size model and the statistics are reset) and all
+  batches are aligned from the first, with their original boundaries. The output therefore equals a
+  plain run with `--damage <estimate> --damage-decay 0` (cli.damage_auto checks this for single reads,
+  pairs, stdin, `--batch-size`). The estimate depends only on the input and the options (fixed
+  sub-chunks, integer sums), not on `-t`.
+* **Reporting.** Each iteration is logged (rate aligned at, informative reads, events / sites, estimate),
+  then the result (converged or not, units, informative reads); the same summary goes to `@PG DS`.
+* **Restrictions.** `--bwa-compat` (no damage model) and `--damage-decay > 0` are errors;
+  `--damage-floor` / `--ss-library` are ignored with a warning, as under `--damage-decay 0`.
+* **Cost.** The estimation aligns about iterations × (min reads / informative fraction) extra units
+  (chr1_m15000 sets: 3 iterations, 23k extra units for 15k reads); for real libraries of millions of
+  reads this is a few percent. Accuracy and speed against the positional default: measured separately.
+
 ## 6. Hit selection, MAPQ and tags
 
 * **Best hit:** the lowest S, with ties broken at random (bwa uses `drand48`; we seed reproducibly).

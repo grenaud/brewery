@@ -1,6 +1,7 @@
 // Command-line parsing for `brewery aln`.
 #pragma once
 
+#include "align/damage_auto.hpp"
 #include "align/options.hpp"
 #include "io/output.hpp"
 #include "io/reads.hpp"
@@ -14,6 +15,7 @@ namespace brewery {
 
 struct AlnCommandLine {
     AlnOptions aln;
+    DamageAutoOptions damage_auto;   ///< --damage auto and its --damage-tol / --damage-est-* options
     ReadSourceOptions input;
     WriterOptions output;  ///< program_version / command_line are filled by the driver
     std::string index_prefix;

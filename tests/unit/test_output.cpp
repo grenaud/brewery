@@ -136,6 +136,26 @@ TEST_CASE("io.output.header_pg_id_clash_and_empty_input") {
     CHECK(el[1].find("PP:") == std::string::npos);
 }
 
+TEST_CASE("io.output.header_pg_description") {
+    // @PG DS (the --damage auto estimate), with and without CL; tabs sanitised.
+    WriterOptions o;
+    o.program_version = "1";
+    o.description = "--damage auto: rate 0.1234\t(converged)";
+    auto pg_of = [&](const WriterOptions& w) {
+        SamHeaderPtr h = build_output_header(kRefs, "", w, nullptr);
+        const auto lines = header_lines(h.get());
+        return lines[index_of_prefix(lines, "@PG\tID:brewery")];
+    };
+    std::string pg = pg_of(o);
+    CHECK(pg.find("\tDS:--damage auto: rate 0.1234 (converged)") != std::string::npos);
+    CHECK(pg.find("\tCL:") == std::string::npos);
+    o.command_line = "brewery aln --damage auto";
+    pg = pg_of(o);
+    CHECK(pg.find("\tCL:brewery aln --damage auto\tDS:--damage auto: rate 0.1234") != std::string::npos);
+    o.description.clear();
+    CHECK(pg_of(o).find("DS:") == std::string::npos);
+}
+
 TEST_CASE("io.output.header_read_group_option") {
     WriterOptions o;
     o.read_group = "@RG\\tID:new\\tSM:x";

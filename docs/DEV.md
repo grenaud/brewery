@@ -43,6 +43,7 @@ src/
     ry_search.hpp       RySearcher: bwa's bwt_match_gap on the RY index (+ ry_search_impl.hpp, template)
     row_set.{hpp,cpp}   row mode's row sets: PEXT split kernels (row_set_kernel.inc, BMI2 + portable), arena
     scoring.{hpp,cpp}   score units, bwa_cal_maxdiff, the damage budget d_max(m), accept(), approx_mapq
+    damage_auto.{hpp,cpp} --damage auto: the iterated estimate of a constant damage rate (DESIGN §5.7)
     verify.{hpp,cpp}    Verifier: DNA verification of an RY hit, accept-aware
     banded.{hpp,cpp}    base classes, counts, MD/NM, the banded gapped DP (incl. exact rule (b))
     refine.{hpp,cpp}    bwa_refine_gapped's ksw_global and fix-ups (--bwa-compat CIGARs)
@@ -109,7 +110,7 @@ cores, most of it in htslib.
 ## 3. Tests
 
 ```sh
-(cd build && ctest --output-on-failure)          # everything: 25 unit + 4 command-line entries (~15 s, ASan ~100 s)
+(cd build && ctest --output-on-failure)          # everything: 28 unit + 5 command-line + 2 bench entries (~45 s with -j4, ASan ~170 s)
 build/tests/brewery_tests                        # all unit tests
 build/tests/brewery_tests io.reads.              # tests whose name starts with a prefix
 build/tests/brewery_tests --file test_reads.cpp  # tests defined in one file (this is what CTest runs)

@@ -1,5 +1,6 @@
 // `brewery aln` driver: ReadSource -> Aligner (batch) -> AlignmentWriter.
 #include "align/aligner.hpp"
+#include "align/damage_auto.hpp"
 #include "cli/aln_cli.hpp"
 #include "cli/commands.hpp"
 #include "io/output.hpp"
@@ -58,6 +59,12 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
                  n.c_str(), a.max_gapo, a.seed_len, a.n_threads,
                  a.seed_min_len > 0 ? strprintf(" --seed-%s %d", a.seed_fixed ? "fixed" : "min-len", a.seed_min_len).c_str() : "",
                  a.bwa_compat ? " --bwa-compat" : "");
+        if (cl.damage_auto.enabled)
+            log_info("--damage auto: constant damage model, provisional rate %.2f, tolerance %g, at most %llu read "
+                     "units, %llu informative reads (MAPQ >= %d, rule %s) per iteration",
+                     cl.damage_auto.start, cl.damage_auto.tol, static_cast<unsigned long long>(cl.damage_auto.max_units),
+                     static_cast<unsigned long long>(cl.damage_auto.min_reads), cl.damage_auto.min_mapq,
+                     cl.damage_auto.rule == DamageAutoOptions::Rule::A ? "(a) only" : "(a) or (b)");
     }
 
     // Open the input first so that a bad input path fails before the index is loaded.
@@ -70,16 +77,57 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
     WriterOptions wopt = cl.output;
     wopt.program_version = BREWERY_VERSION;
     wopt.command_line = command_line;
+
+    // --damage auto (damage_auto.hpp): estimate the rate on the first batches, which are kept and
+    // aligned again below with the final rate, before the header (its @PG DS names the rate).
+    std::vector<std::vector<ReadUnit>> buffered;
+    if (cl.damage_auto.enabled) {
+        WallTimer est_timer;
+        const DamageEstimate est = estimate_damage(
+            *aligner, cl.damage_auto,
+            [&](std::vector<ReadUnit>& b) { return source.next_batch(b, cl.batch_size) > 0; }, buffered);
+        for (size_t i = 0; i < est.iterations.size(); ++i) {
+            const DamageIteration& it = est.iterations[i];
+            log_info("--damage auto iteration %zu: aligned at %.4f: %llu informative reads in %llu units, "
+                     "%llu events / %llu sites = %.4f",
+                     i + 1, it.aligned_at, static_cast<unsigned long long>(it.counts.reads),
+                     static_cast<unsigned long long>(it.units), static_cast<unsigned long long>(it.counts.events),
+                     static_cast<unsigned long long>(it.counts.sites), it.estimate);
+        }
+        if (est.fallback)
+            log_warning("--damage auto: too few informative reads (%llu, at least --damage-est-min %llu needed) in "
+                        "%llu read units; using the constant rate %.4f",
+                        static_cast<unsigned long long>(est.partial.reads),
+                        static_cast<unsigned long long>(cl.damage_auto.min_reads),
+                        static_cast<unsigned long long>(est.set_units), est.delta);
+        else if (!est.converged)
+            log_warning("--damage auto: the estimate did not converge to within %g in %zu iterations; using the last "
+                        "estimate %.4f",
+                        cl.damage_auto.tol, est.iterations.size(), est.delta);
+        log_info("%s; %llu read units aligned in %.2f s; re-aligning the %llu buffered read units with it",
+                 est.summary().c_str(), static_cast<unsigned long long>(est.units_aligned), est_timer.seconds(),
+                 static_cast<unsigned long long>(est.buffered_units));
+        aligner->restart_with_damage(est.delta);
+        wopt.description = est.summary();
+    }
+
     AlignmentWriter writer(wopt, aligner->references(), source.header_text());
 
-    std::vector<ReadUnit> batch;
     std::vector<UnitResult> results;
-    while (source.next_batch(batch, cl.batch_size) > 0) {
+    const auto align_and_write = [&](const std::vector<ReadUnit>& batch) {
         aligner->align_batch(batch, results);
         if (results.size() != batch.size())
             throw std::logic_error("aligner returned " + std::to_string(results.size()) + " results for " +
                                    std::to_string(batch.size()) + " read units");
         for (size_t i = 0; i < batch.size(); ++i) writer.write(batch[i], results[i]);
+    };
+    for (std::vector<ReadUnit>& b : buffered) {
+        align_and_write(b);
+        std::vector<ReadUnit>().swap(b);  // release the memory as we go
+    }
+    std::vector<ReadUnit> batch;
+    while (source.next_batch(batch, cl.batch_size) > 0) {
+        align_and_write(batch);
         log_debug("processed %llu units", static_cast<unsigned long long>(source.stats().units));
     }
     writer.close();

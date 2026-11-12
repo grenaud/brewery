@@ -310,3 +310,41 @@ TEST_CASE("cli.usage_text_mentions_defaults") {
     CHECK(u.find("-n 0.01 -o 2 -l 16500") != std::string::npos);
     CHECK(u.find("--damage") != std::string::npos);
 }
+
+TEST_CASE("cli.damage_auto") {
+    AlnCommandLine c = parse({"ref", "in"});
+    CHECK(!c.damage_auto.enabled);
+    c = parse({"--damage", "auto", "ref", "in"});
+    CHECK(c.damage_auto.enabled);
+    CHECK_EQ(c.aln.damage_decay, 0.0);  // implies the constant model
+    CHECK_EQ(c.aln.damage, c.damage_auto.start);
+    CHECK_EQ(c.damage_auto.tol, 0.01);
+    CHECK(c.damage_auto.rule == DamageAutoOptions::Rule::AB);
+    CHECK(c.warnings.empty());
+    c = parse({"--damage", "auto", "--damage-tol", "0.005", "--damage-est-max", "5000", "--damage-est-min", "100",
+               "--damage-est-mapq", "30", "--damage-est-rule", "a", "--damage-decay", "0", "ref", "in"});
+    CHECK_EQ(c.damage_auto.tol, 0.005);
+    CHECK_EQ(c.damage_auto.max_units, uint64_t{5000});
+    CHECK_EQ(c.damage_auto.min_reads, uint64_t{100});
+    CHECK_EQ(c.damage_auto.min_mapq, 30);
+    CHECK(c.damage_auto.rule == DamageAutoOptions::Rule::A);
+    // The last --damage wins.
+    c = parse({"--damage", "auto", "--damage", "0.2", "ref", "in"});
+    CHECK(!c.damage_auto.enabled);
+    CHECK_EQ(c.aln.damage, 0.2);
+    CHECK_EQ(c.aln.damage_decay, 0.1);
+    // Positional-model options are ignored with a warning, as under --damage-decay 0.
+    CHECK_EQ(parse({"--damage", "auto", "--ss-library", "ref", "in"}).warnings.size(), size_t{1});
+    // Errors.
+    CHECK_THROWS_AS(parse({"--damage", "auto", "--bwa-compat", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--damage", "auto", "--damage-decay", "0.1", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--damage", "auto", "--damage-tol", "0.00001", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--damage", "auto", "--damage-est-max", "0", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--damage", "auto", "--damage-est-rule", "x", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--damage", "Auto", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--damage", "1", "ref", "in"}), UsageError);
+    // --damage-tol and --damage-est-* without --damage auto: a warning.
+    c = parse({"--damage-tol", "0.02", "--damage-est-min", "10", "ref", "in"});
+    REQUIRE_EQ(c.warnings.size(), size_t{1});
+    CHECK(c.warnings[0].find("--damage-tol, --damage-est-min ignored") != std::string::npos);
+}

@@ -27,6 +27,12 @@ public:
 
     /// Logs the engine's own end-of-run statistics (called once by the driver).
     virtual void log_summary() const {}
+
+    /// Sets the constant damage rate (--damage, with --damage-decay 0) and forgets everything earlier
+    /// batches left behind (the insert-size model of pairs, the statistics), so that the next batches
+    /// are aligned exactly as by a new aligner built with that rate. Used by --damage auto
+    /// (damage_auto.hpp). Throws std::logic_error if the aligner does not support it.
+    virtual void restart_with_damage(double delta);
 };
 
 /// Loads the index named by `prefix` (<prefix>.pac/.ann/.amb/.rybwt/.rysa, written by
