@@ -389,7 +389,13 @@ input itself (`src/align/damage_auto.{hpp,cpp}`; the driver is `cli/aln_cmd.cpp`
   871 MB with all 300k units buffered). Quick accuracy on chr1_m15000 (6,855 endogenous reads, start
   ±5 bp; default positional / auto / constant 0.3): correct q25 vi_none 5,622 / 5,688 / 5,582, vi_dhigh
   5,585 / 5,578 / 5,526, vi_extreme 5,532 / 5,498 / 5,479; wrong q25 0-1 / 0-5 / 0; decoys q25 vi_none
-  230 / 33 / 399, vi_extreme 229 / 228 / 438. The full chr1/hg38 comparison is measured separately.
+  230 / 33 / 399, vi_extreme 229 / 228 / 438. Full chr1/hg38 comparison: STATUS.md §6.11 (row S4-auto
+  of STEPS.md).
+* **Decoy bias (hg38, 2026-11-12).** On a library with 55% bacterial/random molecules, roughly 5% of the
+  informative reads are decoys whose C/T, G/A mismatches count as damage: mixed-input estimates
+  0.0832 / 0.1448 (dhigh / extreme) against 0.0772 / 0.1343 from the endogenous reads alone and a truth
+  of 0.0790 / 0.1371. Within `--damage-tol`; a cap on the non-damage mismatches of an informative read
+  would remove it (not done).
 
 ## 6. Hit selection, MAPQ and tags
 

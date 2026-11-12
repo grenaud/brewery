@@ -115,6 +115,11 @@ bwa aln's generic settings (`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
   aligned with that one rate. The estimate is logged and written to `@PG DS`; with too few informative
   reads (`--damage-est-min`, 2000 per iteration) the rate stays 0.3 with a warning. Not with `--bwa-compat`
   or `--damage-decay > 0`.
+  Measured on simulated chr1/hg38 (docs/STATUS.md §6.11): the estimate is within 0.008 of the true mean
+  rate after 3 iterations; on undamaged data it maps far fewer decoys than the default (hg38 vi_none
+  MAPQ ≥ 25: 586 vs 2,402), on damaged data it places fewer reads than the positional default (hg38
+  -675 of 186,011, more wrong at MAPQ ≥ 25: 78 vs 29) since one mean rate underweights terminal damage;
+  0.73x bwa's CPU on hg38 (default 0.62x).
   `--bwa-compat` scores damage like any mismatch, to reproduce bwa's hits. The `YD:i` tag counts the
   substitutions explained by damage. `--dmg-fnr`, `--dmg-min-len`, `--dmg-min-info`, `--dmg-alpha` and
   `--dmg-mapq` calibrate the damage acceptance rule; they are off by default, and docs/CALIBRATION.md

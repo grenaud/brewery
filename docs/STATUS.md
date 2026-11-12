@@ -1,4 +1,4 @@
-# BreWeRY status (2026-11-11)
+# BreWeRY status (2026-11-12)
 
 What works, how it was validated, how it compares with bwa, and what is still missing. The design is in
 [DESIGN.md](DESIGN.md), the module contracts in [DEV.md](DEV.md), the exact reference aligner used for
@@ -38,7 +38,7 @@ with a seed) awaits a decision (§7). Three problems remain open:
 | DNA verification | ungapped and banded gapped DP pinned to the RY hit's locus, after a Myers bit-vector lower bound; returns the lowest-score alignment that `accept()` takes, exactly for rule (a) and rule (b); bwa's ksw refinement for `--bwa-compat` CIGARs. |
 | single-end engine | `-q` trimming (XC), N rejection, D = `bwa_cal_maxdiff`, locus merging, bwa's reporting window with d* = max, top2b, c1/c2, MAPQ, random primary among equal best hits (seeded by read name: output independent of threads and batches), XT/X0/X1/XM/XO/XG/NM/MD/YD/XN/XA, threads. Every candidate row is verified by default (`--max-verify 0`). |
 | paired-end engine | bwa sampe (`pairing.hpp`): insert size per batch (`infer_isize`), FR pairing with sampe's pair score and MAPQ rules, proper flag, RNEXT/PNEXT/TLEN, SM/AM, XA as sampe, unmapped mate placed at its mate, Smith-Waterman mate rescue (`bwa_paired_sw` with bwa's ksw; damage-aware scores by default). |
-| `--damage auto` | (2026-11-12, DESIGN §5.7) the constant model at a rate estimated from the input: iterated δ̂ = Σ events / Σ damageable sites of unique MAPQ ≥ 25 primaries until it moves by < `--damage-tol`, then every read (the buffered first batches again) aligned with it; equals a plain `--damage <estimate> --damage-decay 0` run; logged and in `@PG DS`; fallback 0.3 with a warning. Tested on synthetic known rates (`unit.damage_auto`, `cli.damage_auto`); accuracy/speed against the positional default on chr1/hg38 not measured yet. |
+| `--damage auto` | (2026-11-12, DESIGN §5.7) the constant model at a rate estimated from the input: iterated δ̂ = Σ events / Σ damageable sites of unique MAPQ ≥ 25 primaries until it moves by < `--damage-tol`, then every read (the buffered first batches again) aligned with it; equals a plain `--damage <estimate> --damage-decay 0` run; logged and in `@PG DS`; fallback 0.3 with a warning. Tested on synthetic known rates (`unit.damage_auto`, `cli.damage_auto`). chr1/hg38 (§6.11, row S4-auto): estimates within +0.0005..+0.008 of the gargammel mean rate (hg38 decoys bias it up), 3 iterations; against the positional default hg38 -675 endogenous correct, wrong q25 29 → 78, but vi_none decoys q25 2,402 → 586; 0.73x bwa CPU (S4 0.62x). Default unchanged. |
 | I/O | BAM/SAM/CRAM/FASTQ(.gz) from files, `-`, `/dev/fd/N`, FIFOs; merged + paired reads in one BAM; two-file and interleaved FASTQ pairs; aux passthrough; input order kept. |
 
 Tests: 25 unit + 4 command-line CTest entries. All pass in Release (gcc 9.4, about 15 s) and in
@@ -735,8 +735,122 @@ side by side (bench/posdmg_cal.py; S3 = the constant model of Step 3; S4-const =
   `--damage-decay 0.3` took 1,388 s CPU (one purine-run read ~700 s); a hash map makes it 63 s with
   identical output (commit 524fd9f).
 
+### 6.11 `--damage auto` on chr1 and hg38 (2026-11-12)
+
+Row S4-auto of [STEPS.md](STEPS.md) (binary bef65a8, sha 98a80ff2aa2a; `-n 0.01 -o 2 -l 16500 --damage auto`,
+nothing else; `--ss-library` does not apply to the constant model). Compared with bwa, S3 (the constant
+model at 0.3; S4-const has identical records) and S4 (the positional default; ss sets `--ss-library`).
+**hg38:** run_steps aligns the hg38 sets as two runs (endogenous, decoys), but an estimate from a
+decoy-only file would mean nothing, so `--damage auto` was run on the **mixed** input (the same 100,000
+molecules, endogenous + decoys in one file, as real data; `bench/run_damage_auto_hg38.sh`); the endo/decoy rows
+are the split runs at that estimate (`--damage <est> --damage-decay 0`), whose records equal the mixed auto
+run's (eval_gargammel on the mixed output: same correct / q25 / wrong / decoy counts on all four sets),
+and the estimation CPU and wall (mixed auto run minus the two split runs) are added to the endo row, so the
+CPU is that of the real auto run (`work/steps/runs/S4-auto/hg38_note.txt`). chr1 sets are one file already;
+there the auto records equal a plain run at the estimate (md5 checked on all four sets).
+
+**Estimate against the truth** (truth.tsv, endogenous merged reads of the subsample, `bench/damage_truth_rates.py`; mean = Σ(C→T + G→A
+events) / Σ(C + G sites) over the whole read = the constant model's δ; end = C→T at the 5' base / G→A at
+the 3' base (ss: C→T at the 3' base); interior = sites ≥ 10 bases from both ends). Units = read units
+aligned during the estimation (each iteration 8,192 units = two 4,096 sub-chunks).
+
+| genome | set | true mean | true end 5' C→T / 3' G→A (ss: 3' C→T) | true interior | estimate (Δ) | iterations | units aligned for the estimate / input |
+|---|---|---:|---:|---:|---:|---:|---:|
+| chr1 | vi_none | 0 | 0 / 0 | 0 | 0.0005 (+0.0005) | 3 | 23,192 / 15,000 (wraps) |
+| chr1 | vi_dhigh | 0.0792 | 0.345 / 0.344 | 0.073 | 0.0811 (+0.0019) | 3 | 23,192 / 15,000 |
+| chr1 | vi_extreme | 0.1366 | 0.502 / 0.527 | 0.111 | 0.1392 (+0.0026) | 3 | 23,192 / 15,000 |
+| chr1 | vi_ssextreme | 0.1357 | 0.504 / (0.497) | 0.110 | 0.1363 (+0.0006) | 3 | 23,192 / 15,000 |
+| hg38 | vi_none | 0 | 0 / 0 | 0 | 0.0009 (+0.0009) | 3 | 24,576 / 100,000 |
+| hg38 | vi_dhigh | 0.0790 | 0.323 / 0.331 | 0.073 | 0.0832 (+0.0042) | 3 | 24,576 / 100,000 |
+| hg38 | vi_extreme | 0.1371 | 0.494 / 0.496 | 0.111 | 0.1448 (+0.0077) | 3 | 24,576 / 100,000 |
+| hg38 | vi_ssextreme | 0.1366 | 0.492 / (0.496) | 0.111 | 0.1433 (+0.0067) | 3 | 24,576 / 100,000 |
+
+Iterations from 0.3 (hg38): none 0.0362 → 0.0029 → 0.0009; dhigh 0.1100 → 0.0866 → 0.0832; extreme
+0.1624 → 0.1461 → 0.1448; ss 0.1634 → 0.1455 → 0.1433. **Decoys bias the estimate up on hg38:** the same
+endogenous reads alone give 0.0772 (dhigh) and 0.1343 (extreme), 0.002-0.003 *below* the truth, against
+0.0832 / 0.1448 on the mixed file. On the whole genome roughly 5% of the informative reads (unique, MAPQ ≥ 25)
+of a 55%-decoy library are bacterial/random reads, whose C/T and G/A mismatches count as damage events.
+The bias is within `--damage-tol` and smaller than the gap between the constant rate and the terminal rates, so it
+does not change the accuracy picture below; a filter on the non-damage mismatches of informative reads
+would remove it (not done).
+
+**hg38 whole genome** (414,145 records, `-t 6`; totals over the four sets):
+
+| label | CPU s | × bwa | endogenous correct (of 186,011) | correct MAPQ ≥ 25 | bwa-correct lost / moved | wrong MAPQ ≥ 25 | decoys mapped (MAPQ ≥ 25) | decoys MAPQ ≥ 25 <30 / 30-39 / 40+ bp |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| bwa_adna | 6,974.1 | 1.00x | 136,814 | 126,393 | - | 466 | 9,847 (3,699) | 3,404 / 294 / 1 |
+| S3 constant 0.3 | 2,412.2 | 0.35x | 154,937 | 138,547 | 5 / 15 | 5 | 37,996 (14,745) | 2,551 / 11,871 / 323 |
+| S4 positional (default) | 4,327.5 | 0.62x | **155,282** | 140,546 | 5 / 38 | 29 | 27,313 (9,435) | 2,927 / 6,493 / 15 |
+| S4-auto `--damage auto` | 5,109.8 | 0.73x | 154,607 | **140,596** | 5 / **5** | 78 | 19,483 (8,175) | 3,652 / 4,517 / 6 |
+
+| label | 0 ev (n=64,201) | 1-3 ev (n=84,194) | 4 ev (n=15,918) | 5+ ev (n=21,698) | <30 bp (n=14,507) | 30-39 bp (n=35,290) | 40-49 bp (n=42,405) | 50-69 bp (n=58,320) | 70+ bp (n=35,489) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bwa_adna | 54,335 | 67,973 | 10,239 | 4,267 | 9,467 | 25,210 | 31,965 | 44,074 | 26,098 |
+| S3 constant 0.3 | 54,302 | 69,827 | 13,026 | 17,782 | 10,683 | 28,303 | 35,314 | 49,818 | 30,819 |
+| S4 positional | 54,310 | 70,140 | 13,119 | 17,713 | 10,794 | 28,385 | 35,390 | 49,900 | 30,813 |
+| S4-auto | 54,314 | 69,827 | 13,004 | 17,462 | 10,627 | 28,212 | 35,223 | 49,757 | 30,788 |
+
+Per damage level (CPU s / endogenous correct / correct q25 / wrong q25 / decoys q25), bwa · S3 · S4 · auto:
+
+| set | bwa | S3 constant 0.3 | S4 positional | S4-auto |
+|---|---|---|---|---|
+| vi_none | 1,269 / 39,355 / 36,255 / 0 / 857 | 486 / 39,332 / 35,252 / 0 / 3,644 | 680 / 39,337 / 35,646 / 0 / 2,402 | 1,011 / 39,340 / 36,274 / 0 / 586 |
+| vi_dhigh | 1,499 / 36,732 / 33,915 / 51 / 903 | 566 / 38,822 / 34,764 / 2 / 3,703 | 865 / 38,940 / 35,275 / 3 / 2,369 | 1,106 / 38,741 / 35,282 / 19 / 2,022 |
+| vi_extreme | 2,120 / 30,343 / 28,077 / 219 / 983 | 684 / 38,373 / 34,252 / 2 / 3,753 | 1,132 / 38,505 / 34,796 / 15 / 2,343 | 1,432 / 38,265 / 34,521 / 32 / 2,747 |
+| vi_ssextreme | 2,086 / 30,384 / 28,146 / 196 / 956 | 676 / 38,410 / 34,279 / 1 / 3,645 | 1,651 / 38,500 / 34,829 / 11 / 2,321 | 1,561 / 38,261 / 34,519 / 27 / 2,820 |
+
+auto CPU split (mixed run minus the final pass): estimation 201 / 214 / 417 / 451 s, final pass 810 / 892 /
+1,015 / 1,110 s. Wall: 187 / 207 / 423 / 507 s, of which the estimation 31 / 39 / 170 / 214 s: each
+4,096-unit sub-chunk waits for its slowest read, so the estimation uses the 6 threads poorly on the
+extreme sets (2-2.5 threads busy).
+
+**chr1 group** (62,137 records, `-t 6`):
+
+| label | CPU s | × bwa | endogenous correct (of 28,388) | correct MAPQ ≥ 25 | bwa-correct lost / moved | wrong MAPQ ≥ 25 | decoys mapped (MAPQ ≥ 25) | decoys MAPQ ≥ 25 <30 / 30-39 / 40+ bp |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| bwa_adna | 244.2 | 1.00x | 21,312 | 19,908 | - | 73 | 752 (388) | 376 / 12 / 0 |
+| S3 constant 0.3 | 93.6 | 0.38x | 24,216 | 22,036 | 0 / 2 | 0 | 3,535 (1,700) | 638 / 1,055 / 7 |
+| S4 positional (default) | 117.8 | 0.48x | **24,238** | **22,254** | 0 / 4 | 5 | 2,164 (913) | 533 / 380 / 0 |
+| S4-auto `--damage auto` | 315.1 | 1.29x | 24,147 | 22,228 | 0 / 2 | 12 | 1,394 (654) | 464 / 190 / 0 |
+
+| label | 0 ev (n=9,704) | 1-3 ev (n=12,652) | 4 ev (n=2,585) | 5+ ev (n=3,447) | <30 bp (n=2,082) | 30-39 bp (n=5,437) | 40-49 bp (n=6,435) | 50-69 bp (n=9,077) | 70+ bp (n=5,357) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bwa_adna | 8,379 | 10,577 | 1,695 | 661 | 1,504 | 3,988 | 4,889 | 6,945 | 3,986 |
+| S3 constant 0.3 | 8,367 | 10,770 | 2,168 | 2,911 | 1,652 | 4,502 | 5,485 | 7,890 | 4,687 |
+| S4 positional | 8,366 | 10,792 | 2,179 | 2,901 | 1,656 | 4,511 | 5,494 | 7,897 | 4,680 |
+| S4-auto | 8,363 | 10,769 | 2,162 | 2,853 | 1,637 | 4,486 | 5,473 | 7,873 | 4,678 |
+
+| set | bwa | S3 constant 0.3 | S4 positional | S4-auto |
+|---|---|---|---|---|
+| vi_none | 40.6 / 6,127 / 5,687 / 0 / 98 | 21.4 / 6,112 / 5,583 / 0 / 399 | 24.6 / 6,111 / 5,623 / 0 / 230 | 68.8 / 6,109 / 5,689 / 0 / 33 |
+| vi_dhigh | 51.3 / 5,739 / 5,365 / 7 / 101 | 20.8 / 6,068 / 5,527 / 0 / 427 | 27.1 / 6,078 / 5,586 / 0 / 222 | 79.6 / 6,055 / 5,579 / 1 / 154 |
+| vi_extreme | 74.1 / 4,745 / 4,461 / 35 / 89 | 26.1 / 6,034 / 5,483 / 0 / 438 | 33.5 / 6,039 / 5,536 / 1 / 229 | 79.1 / 6,010 / 5,502 / 5 / 228 |
+| vi_ssextreme | 78.1 / 4,701 / 4,395 / 31 / 100 | 25.3 / 6,002 / 5,443 / 0 / 436 | 32.5 / 6,010 / 5,509 / 4 / 232 | 87.6 / 5,973 / 5,458 / 6 / 239 |
+
+chr1 auto CPU split: a plain run at the estimate costs 28.1 / 33.1 / 32.1 / 37.4 s (records identical),
+so the estimation (23,192 units for 15,000 reads) is 41-50 s of the 69-88 s.
+
+* **Verdict.** On damaged libraries the constant rate at the *mean* loses to the positional default:
+  the mean (0.08-0.14) is far below the terminal rates (0.32-0.53) where most damage events sit, so
+  reads with terminal events lose score: hg38 -675 endogenous correct (-251 with 5+ events, -313 with
+  1-3), wrong at MAPQ ≥ 25 29 → 78 (dhigh 3 → 19, extreme 15 → 32; bwa 466). Correct at MAPQ ≥ 25 is
+  level overall (+50 on hg38, -26 on chr1) because a low rate gives mismatches back their weight and
+  MAPQ rises. **On undamaged / lightly damaged data auto is the best mode:** hg38 vi_none decoys at MAPQ
+  ≥ 25 2,402 → 586 (bwa 857), correct q25 +628, no loss of correct reads; dhigh decoys 2,369 → 2,022.
+  bwa-correct reads moved: 5 (S4 38). Speed: hg38 0.73x bwa (S4 0.62x); a low rate aligns more slowly
+  (vi_none decoys 543 s at 0.0009 vs 170 s at 0.3), and the estimation adds 25-41% to the final pass on these
+  100,000-molecule inputs (24,576 units aligned), negligible for millions of reads; on 15,000-read chr1 sets it costs 1.5-2x the
+  final pass (the estimate needs ~9,000 informative reads whatever the input size).
+* **Shipped default unchanged** (positional). `--damage auto` is the mode for libraries believed to be
+  weakly damaged or of unknown damage when decoy suppression matters more than the last damaged reads.
+
 ## 7. Known gaps and open decisions
 
+* **`--damage auto` (§6.11).** The constant rate at the library mean loses damaged reads against the
+  positional default (hg38 -675 correct, wrong q25 29 → 78); decoys bias the estimate up by ≤ 0.008 on
+  hg38; the estimation sub-chunks (4,096 units, one barrier each) leave threads idle on slow reads
+  (hg38 vi_extreme: 170 s wall for 417 s CPU at -t 6). A positional *estimated* model (end + interior
+  rates from the same counts) is the natural next step if auto is to compete on damaged data.
 * **Short decoys on the whole genome (hg38, §6.9, §6.10).** With the constant model 14,745 of 228,134
   decoy reads map at MAPQ ≥ 25 (bwa 3,699), 80% of them 30-39 bp reads aligned through 4-17 C→T/G→A
   events. The positional model (default since S4) brings this to 9,435 (30-39 bp: 6,493). The rest have
