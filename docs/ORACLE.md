@@ -38,7 +38,7 @@ Reads are FASTQ or FASTA, plain or gzip, `-` for stdin. The name is the first wo
 | `--damage F` | δ, the constant C→T / G→A probability | 0.3 |
 | `--bwa-compat` | damage is scored and budgeted as an ordinary mismatch; rule (b) is off | off |
 | `--dmg-fnr F` | threshold of rule (b) | `fnr`, or 0.04 with an integer `-n` |
-| `--damage-decay F` | positional damage model (section 2.4); 0 = constant δ | 0 |
+| `--damage-decay F` | positional damage model (section 2.4); 0 = constant δ. BreWeRY's default is 0.1 with `--damage-floor 0.1` since 2026-11-11; the oracle keeps 0, so pass the model to both explicitly | 0 |
 | `--damage-floor F` | rate the positional model decays towards | 0.01 |
 | `--ss-library` | single-stranded library (positional model) | off |
 | `--read-type T` | `both`, `mate1` or `mate2`: the molecule ends every read covers (positional model) | `both` |

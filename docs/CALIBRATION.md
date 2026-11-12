@@ -10,6 +10,11 @@ not transfer.** There the chance test (`--dmg-alpha`) rejects true placements of
 1,700 → 1,066) and costs 5x CPU; `--dmg-fnr 1e-4` alone adds decoys (1,934). The recommendation below
 holds for mtDNA references only; for large references see STATUS §7.
 
+**Update 2026-11-11 (positional damage model, §7): the default damage model is now the positional
+model, `--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`,** chosen on the hg38 chr1 sets and checked on
+hg38 (more endogenous reads placed, 36-46% fewer decoys at MAPQ ≥ 25, 1.3-1.8x the CPU of the constant
+model, still 0.5-0.6x bwa's). `--damage-decay 0` restores the constant model that §1-6 calibrate.
+
 ## 1. Summary
 
 The constant-δ model stays as it is. Five options calibrate rule (b) around it (§2); with all of them
@@ -384,3 +389,215 @@ All 105 configurations (δ 0.3 omitted from the options; "gain" = all sets, rCRS
 * **CPU of rejected reads.** Every read rule (b) rejects is searched to the end of its RY budget; that is
   why a stricter δ costs so much and why `--dmg-alpha` costs 2-4%. The lossless early stop of
   fast_search.md §4.5 (Step 3) would reduce it.
+
+## 7. Positional damage model (2026-11-11)
+
+The positional model (DESIGN §5.6: rate `floor + (δ_end − floor)(1 − λ)^x` at distance x from the end
+where the substitution type is raised; cost −10 log10(rate), rule (b) a Poisson-binomial tail over
+the aligned C/G sites) has three knobs: `--damage` (δ_end), `--damage-decay` (λ) and `--damage-floor`.
+Harness: `work/cal/run_sweep.sh` (configs `work/cal/cfg{1,2,3}.tsv`) runs `bench/run_steps.sh` on the
+chr1 group (15,000 molecules × none/dhigh/extreme/ss-extreme, 62,137 reads, `-t 6`, one run;
+`SS_EXTRA=--ss-library`: the ss-extreme set gets `--ss-library` whenever the positional model is on);
+table: `python3 -I bench/posdmg_cal.py work/cal/sweep --ref const`. Binary: 524fd9f (the
+GappedRejects fix below), constant model = `const`.
+
+### 7.1 Result
+
+* **Floors of 0.001-0.03 lose rescue.** Every setting with floor ≤ 0.03 places 345-2,773 fewer
+  endogenous reads than the constant model (losses at 5+ damage events and in reads ≥ 50 bp) and
+  places 38-117 reads wrongly at MAPQ ≥ 25 (constant: 0; bwa: 73), for decoys at MAPQ ≥ 25 of 325-659
+  (constant 1,700, bwa 388). The reason is the simulation: gargammel's damage here has a high
+  interior rate. Measured on the truth (`work/cal/empirical_rates.py`, merged reads; C→T by distance
+  from the 5' end, G→A from the 3' end): dhigh 0.33 at the end, 0.16 at 3 bp, a plateau of ~0.14
+  from 6 bp; extreme and ss-extreme 0.50, 0.38, 0.32 at 6 bp, ~0.23 from 12 bp. A floor of 0.01 calls a
+  real interior event a 20-dB substitution, and a 50 bp read with six interior events fails the tail.
+* **A floor near the measured interior rate wins on both axes.** Floor 0.1 with a slow decay keeps
+  every rescued read and removes about half of the decoys:
+
+| setting | CPU (× const) | correct (Δ const) | wrong MAPQ ≥ 25 | decoys MAPQ ≥ 25 (30-39 bp) |
+|---|---:|---:|---:|---:|
+| bwa aln | 244.2 s (2.63x) | 21,312 (-2,904) | 73 | 388 (12) |
+| constant (`--damage-decay 0`) | 92.8 s | 24,216 | 0 | 1,700 (1,055) |
+| **d 0.3, λ 0.1, floor 0.1 (chosen)** | 120.7 s (1.30x) | 24,238 (+22) | 5 | 913 (380) |
+| d 0.3, λ 0.1, floor 0.15 | 112.7 s (1.21x) | 24,256 (+40) | 2 | 1,106 (568) |
+| d 0.3, λ 0.2, floor 0.1 | 125.4 s (1.35x) | 24,188 (-28) | 11 | 756 (274) |
+| d 0.3, λ 0.3, floor 0.1 | 143.0 s (1.54x) | 24,160 (-56) | 7 | 720 (241) |
+| d 0.4, λ 0.2, floor 0.1 (runner-up) | 125.7 s (1.36x) | 24,216 (0) | 3 | 823 (329) |
+| d 0.5, λ 0.1, floor 0.1 | 111.2 s (1.20x) | 24,270 (+54) | 0 | 1,133 (624) |
+| d 0.3, λ 0.1, floor 0.03 | 255.8 s (2.76x) | 23,871 (-345) | 38 | 659 (196) |
+| d 0.3, λ 0.3, floor 0.01 | 177.3 s (1.91x) | 21,926 (-2,290) | 117 | 418 (29) |
+
+* **Choice: `--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`.** On chr1 it is the setting that
+  gains correct reads while halving the decoys (and leaves `--damage` at its old value, so
+  `--damage-decay 0` is exactly the old default). The runner-up (δ_end 0.4, λ 0.2) was run on hg38
+  too and lost there (below).
+* **hg38 whole genome** (the §6.9 sets of STATUS, 414,145 records, `-t 6`; STEPS.md rows S4, S4-alt
+  in `work/cal/hg38alt`):
+
+| hg38 | CPU (× bwa) | correct (Δ constant) | correct MAPQ ≥ 25 | bwa-correct lost / moved | wrong MAPQ ≥ 25 | decoys MAPQ ≥ 25 (30-39 bp) |
+|---|---:|---:|---:|---:|---:|---:|
+| bwa aln | 6,974 s (1.00x) | 136,814 | 126,393 | | 466 | 3,699 (294) |
+| constant (S3) | 2,412 s (0.35x) | 154,937 | 138,547 | 5 / 15 | 5 | 14,745 (11,871) |
+| **chosen (S4)** | 4,328 s (0.62x) | 155,282 (+345) | 140,546 | 5 / 38 | 29 | 9,435 (6,493) |
+| runner-up (δ_end 0.4, λ 0.2) | 4,433 s (0.64x) | 155,106 (+169) | 140,531 | 5 / 45 | 39 | 9,117 (6,045) |
+
+  Evidence for the default: more endogenous reads placed (+345, +1,999 at MAPQ ≥ 25) and 36% fewer
+  decoys at MAPQ ≥ 25 (30-39 bp: -45%), at 1.8x the constant model's CPU (still 0.62x bwa's). Costs:
+  wrong placements at MAPQ ≥ 25 5 → 29 (bwa 466) and bwa-correct reads moved 15 → 38 of 136,814.
+* **Other groups (STEPS.md row S4):** chr21 +14 correct, contaminants at MAPQ ≥ 25 124 → 61, CPU
+  0.53x → 0.62x bwa; **rCRS damaged sets -1,024 of 387,122 correct (-0.26%; reads with 5+ events, mostly
+  on vi_ssextreme), decoys 167 → 45, CPU 0.36x → 0.93x bwa**; rCRS perfect sets -146 of 119,654.
+* **Caveat: the floor is fitted to the simulation.** Real libraries usually have interior rates of
+  0.01-0.03 (the sims: 0.14-0.23). Against the constant model (0.3 everywhere) a floor of 0.1 is
+  still more permissive than real interior damage needs, so on real data it should not lose rescue
+  relative to the constant model; a lower floor would remove more decoys there and should be
+  measured on a real or realistically simulated library before lowering the default.
+* **Decoys remain 2.6x bwa's on hg38** (9,435 vs 3,699). Most are 30-39 bp reads whose events sit
+  near the ends; the positional model only stops interior events.
+
+### 7.2 Speed: rejected reads and the rejected-window cache
+
+The first chr1 runs took 1,388 s CPU on vi_extreme alone (constant 25 s), with single purine-run reads
+(`AAGAAG…`, an all-R RY string, 1.5×10^5 RY-identical loci on chr1) running for ~700 s. A read the model
+rejects runs its whole RY budget, and every gapped candidate window it rejects was kept in a vector
+that every later candidate scanned linearly (`GappedRejects`), so the cost grew with the square of the
+windows. A hash map (commit 524fd9f) makes it 63 s on the same set with identical output; on chr1 the
+model now costs 1.2-1.5x the constant model at floor 0.1 and 1.6-2.8x at lower floors (more reads
+rejected and searched to the end). rCRS ch_extreme merged reads (`-t 8`) are unchanged by the fix:
+2.9 s CPU constant, 69.3 s with `--damage-decay 0.3` (floor 0.01), where few windows are rejected per
+read and the cost is the search and the rule-(b) DP of rejected reads (STATUS §7).
+
+### 7.3 Full sweep (chr1 group)
+
+| label | options | CPU s | × bwa | × const | endogenous correct | Δ const | ± bwa | correct MAPQ ≥ 25 | bwa-correct lost / moved | wrong MAPQ ≥ 25 | decoys mapped (MAPQ ≥ 25) | decoys MAPQ ≥ 25 <30 / 30-39 / 40+ bp |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bwa_adna | `aln -n 0.01 -o 2 -l 16500` | 244.2 | 1.00x | 2.63x | 21,312 | -2904 | +0 | 19,908 | - | 73 | 752 (388) | 376 / 12 / 0 |
+| const | `-` | 92.8 | 0.38x | 1.00x | 24,216 | +0 | +2904 | 22,036 | 0 / 2 | 0 | 3,535 (1,700) | 638 / 1,055 / 7 |
+| d30_k1_f001 | `--damage-decay 0.1 --damage-floor 0.001` | 214.8 | 0.88x | 2.32x | 23,087 | -1129 | +1775 | 21,442 | 0 / 6 | 64 | 1,442 (596) | 453 / 143 / 0 |
+| d30_k1_f01 | `--damage-decay 0.1 --damage-floor 0.01` | 237.3 | 0.97x | 2.56x | 23,391 | -825 | +2079 | 21,673 | 0 / 7 | 53 | 1,512 (622) | 461 / 161 / 0 |
+| d30_k1_f03 | `--damage-decay 0.1 --damage-floor 0.03` | 255.8 | 1.05x | 2.76x | 23,871 | -345 | +2559 | 22,042 | 0 / 5 | 38 | 1,635 (659) | 463 / 196 / 0 |
+| d30_k2_f001 | `--damage-decay 0.2 --damage-floor 0.001` | 183.4 | 0.75x | 1.98x | 22,033 | -2183 | +721 | 20,574 | 0 / 8 | 117 | 1,052 (440) | 404 / 36 / 0 |
+| d30_k2_f01 | `--damage-decay 0.2 --damage-floor 0.01` | 202.5 | 0.83x | 2.18x | 22,336 | -1880 | +1024 | 20,821 | 0 / 8 | 111 | 1,122 (461) | 408 / 53 / 0 |
+| d30_k2_f03 | `--damage-decay 0.2 --damage-floor 0.03` | 251.8 | 1.03x | 2.71x | 23,197 | -1019 | +1885 | 21,494 | 0 / 6 | 82 | 1,295 (527) | 435 / 92 / 0 |
+| d30_k3_f001 | `--damage-decay 0.3 --damage-floor 0.001` | 163.3 | 0.67x | 1.76x | 21,697 | -2519 | +385 | 20,305 | 0 / 10 | 98 | 870 (383) | 357 / 26 / 0 |
+| d30_k3_f01 | `--damage-decay 0.3 --damage-floor 0.01` | 177.3 | 0.73x | 1.91x | 21,926 | -2290 | +614 | 20,477 | 0 / 7 | 117 | 990 (418) | 389 / 29 / 0 |
+| d30_k3_f03 | `--damage-decay 0.3 --damage-floor 0.03` | 257.3 | 1.05x | 2.77x | 22,770 | -1446 | +1458 | 21,103 | 0 / 5 | 113 | 1,151 (465) | 396 / 69 / 0 |
+| d30_k4_f001 | `--damage-decay 0.4 --damage-floor 0.001` | 155.4 | 0.64x | 1.68x | 21,574 | -2642 | +262 | 20,223 | 0 / 10 | 93 | 782 (367) | 347 / 20 / 0 |
+| d30_k4_f01 | `--damage-decay 0.4 --damage-floor 0.01` | 172.9 | 0.71x | 1.86x | 21,758 | -2458 | +446 | 20,332 | 0 / 6 | 106 | 897 (400) | 374 / 26 / 0 |
+| d30_k4_f03 | `--damage-decay 0.4 --damage-floor 0.03` | 232.8 | 0.95x | 2.51x | 22,515 | -1701 | +1203 | 20,891 | 0 / 5 | 114 | 1,102 (453) | 393 / 60 / 0 |
+| d30_k5_f001 | `--damage-decay 0.5 --damage-floor 0.001` | 152.1 | 0.62x | 1.64x | 21,498 | -2718 | +186 | 20,169 | 0 / 8 | 103 | 729 (373) | 353 / 20 / 0 |
+| d30_k5_f01 | `--damage-decay 0.5 --damage-floor 0.01` | 160.7 | 0.66x | 1.73x | 21,670 | -2546 | +358 | 20,262 | 0 / 5 | 106 | 838 (375) | 352 / 23 / 0 |
+| d30_k5_f03 | `--damage-decay 0.5 --damage-floor 0.03` | 221.4 | 0.91x | 2.39x | 22,394 | -1822 | +1082 | 20,782 | 0 / 5 | 112 | 1,068 (440) | 388 / 52 / 0 |
+| d30_k7_f001 | `--damage-decay 0.7 --damage-floor 0.001` | 150.1 | 0.61x | 1.62x | 21,443 | -2773 | +131 | 20,142 | 0 / 5 | 96 | 615 (325) | 310 / 15 / 0 |
+| d30_k7_f01 | `--damage-decay 0.7 --damage-floor 0.01` | 155.8 | 0.64x | 1.68x | 21,592 | -2624 | +280 | 20,176 | 0 / 5 | 107 | 785 (371) | 348 / 23 / 0 |
+| d30_k7_f03 | `--damage-decay 0.7 --damage-floor 0.03` | 214.8 | 0.88x | 2.32x | 22,241 | -1975 | +929 | 20,647 | 0 / 5 | 116 | 1,029 (426) | 380 / 46 / 0 |
+| d30_k1_f05 | `--damage-decay 0.1 --damage-floor 0.05` | 201.9 | 0.83x | 2.18x | 24,086 | -130 | +2774 | 22,198 | 0 / 6 | 14 | 1,779 (724) | 486 / 238 / 0 |
+| d30_k1_f1 | `--damage-decay 0.1 --damage-floor 0.1` | 120.7 | 0.49x | 1.30x | 24,238 | +22 | +2926 | 22,254 | 0 / 4 | 5 | 2,164 (913) | 533 / 380 / 0 |
+| d30_k1_f15 | `--damage-decay 0.1 --damage-floor 0.15` | 112.7 | 0.46x | 1.21x | 24,256 | +40 | +2944 | 22,225 | 0 / 4 | 2 | 2,560 (1,106) | 538 / 568 / 0 |
+| d30_k2_f05 | `--damage-decay 0.2 --damage-floor 0.05` | 256.4 | 1.05x | 2.76x | 23,780 | -436 | +2468 | 21,978 | 0 / 4 | 41 | 1,446 (592) | 450 / 142 / 0 |
+| d30_k2_f1 | `--damage-decay 0.2 --damage-floor 0.1` | 125.4 | 0.51x | 1.35x | 24,188 | -28 | +2876 | 22,214 | 0 / 4 | 11 | 1,867 (756) | 482 / 274 / 0 |
+| d30_k2_f15 | `--damage-decay 0.2 --damage-floor 0.15` | 114.9 | 0.47x | 1.24x | 24,237 | +21 | +2925 | 22,223 | 0 / 4 | 4 | 2,336 (1,010) | 538 / 472 / 0 |
+| d30_k3_f05 | `--damage-decay 0.3 --damage-floor 0.05` | 260.9 | 1.07x | 2.81x | 23,574 | -642 | +2262 | 21,800 | 0 / 6 | 64 | 1,340 (552) | 442 / 110 / 0 |
+| d30_k3_f1 | `--damage-decay 0.3 --damage-floor 0.1` | 143.0 | 0.59x | 1.54x | 24,160 | -56 | +2848 | 22,201 | 0 / 5 | 7 | 1,763 (720) | 479 / 241 / 0 |
+| d30_k3_f15 | `--damage-decay 0.3 --damage-floor 0.15` | 115.1 | 0.47x | 1.24x | 24,224 | +8 | +2912 | 22,212 | 0 / 5 | 3 | 2,244 (960) | 528 / 432 / 0 |
+| d30_k05_f03 | `--damage-decay 0.05 --damage-floor 0.03` | 177.2 | 0.73x | 1.91x | 24,173 | -43 | +2861 | 22,243 | 0 / 4 | 6 | 2,114 (879) | 510 / 369 / 0 |
+| d30_k05_f01 | `--damage-decay 0.05 --damage-floor 0.01` | 202.7 | 0.83x | 2.19x | 24,072 | -144 | +2760 | 22,190 | 0 / 5 | 16 | 2,003 (828) | 514 / 314 / 0 |
+| d20_k1_f1 | `--damage 0.2 --damage-decay 0.1 --damage-floor 0.1` | 134.8 | 0.55x | 1.45x | 24,193 | -23 | +2881 | 22,220 | 0 / 5 | 7 | 1,858 (757) | 483 / 274 / 0 |
+| d20_k2_f1 | `--damage 0.2 --damage-decay 0.2 --damage-floor 0.1` | 153.6 | 0.63x | 1.66x | 24,140 | -76 | +2828 | 22,179 | 0 / 7 | 14 | 1,714 (703) | 488 / 215 / 0 |
+| d40_k1_f1 | `--damage 0.4 --damage-decay 0.1 --damage-floor 0.1` | 115.3 | 0.47x | 1.24x | 24,257 | +41 | +2945 | 22,246 | 0 / 4 | 2 | 2,443 (1,032) | 529 / 503 / 0 |
+| d40_k2_f1 | `--damage 0.4 --damage-decay 0.2 --damage-floor 0.1` | 125.7 | 0.51x | 1.36x | 24,216 | +0 | +2904 | 22,241 | 0 / 5 | 3 | 2,007 (823) | 494 / 329 / 0 |
+| d50_k1_f1 | `--damage 0.5 --damage-decay 0.1 --damage-floor 0.1` | 111.2 | 0.46x | 1.20x | 24,270 | +54 | +2958 | 22,247 | 0 / 6 | 0 | 2,719 (1,133) | 509 / 624 / 0 |
+| d50_k2_f1 | `--damage 0.5 --damage-decay 0.2 --damage-floor 0.1` | 126.7 | 0.52x | 1.37x | 24,237 | +21 | +2925 | 22,256 | 0 / 8 | 3 | 2,169 (893) | 510 / 383 / 0 |
+| d30_k1_f07 | `--damage-decay 0.1 --damage-floor 0.07` | 138.9 | 0.57x | 1.50x | 24,179 | -37 | +2867 | 22,249 | 0 / 4 | 7 | 1,914 (771) | 488 / 283 / 0 |
+| d30_k15_f1 | `--damage-decay 0.15 --damage-floor 0.1` | 124.5 | 0.51x | 1.34x | 24,210 | -6 | +2898 | 22,233 | 0 / 6 | 8 | 1,957 (793) | 483 / 310 / 0 |
+| d40_k15_f1 | `--damage 0.4 --damage-decay 0.15 --damage-floor 0.1` | 127.8 | 0.52x | 1.38x | 24,239 | +23 | +2927 | 22,258 | 0 / 5 | 4 | 2,171 (893) | 517 / 376 / 0 |
+
+Endogenous correct by damage events in the read (truth), then by effective length; in brackets Δ const.
+
+| label | 0 ev (n=9,704) | 1-3 ev (n=12,652) | 4 ev (n=2,585) | 5+ ev (n=3,447) | <30 bp (n=2,082) | 30-39 bp (n=5,437) | 40-49 bp (n=6,435) | 50-69 bp (n=9,077) | 70+ bp (n=5,357) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bwa_adna | 8,379 (+12) | 10,577 (-193) | 1,695 (-473) | 661 (-2250) | 1,504 (-148) | 3,988 (-514) | 4,889 (-596) | 6,945 (-945) | 3,986 (-701) |
+| const | 8,367 (+0) | 10,770 (+0) | 2,168 (+0) | 2,911 (+0) | 1,652 (+0) | 4,502 (+0) | 5,485 (+0) | 7,890 (+0) | 4,687 (+0) |
+| d30_k1_f001 | 8,365 (-2) | 10,790 (+20) | 2,162 (-6) | 1,770 (-1141) | 1,630 (-22) | 4,454 (-48) | 5,384 (-101) | 7,492 (-398) | 4,127 (-560) |
+| d30_k1_f01 | 8,365 (-2) | 10,789 (+19) | 2,170 (+2) | 2,067 (-844) | 1,640 (-12) | 4,474 (-28) | 5,422 (-63) | 7,621 (-269) | 4,234 (-453) |
+| d30_k1_f03 | 8,364 (-3) | 10,790 (+20) | 2,180 (+12) | 2,537 (-374) | 1,645 (-7) | 4,495 (-7) | 5,463 (-22) | 7,778 (-112) | 4,490 (-197) |
+| d30_k2_f001 | 8,364 (-3) | 10,776 (+6) | 2,032 (-136) | 861 (-2050) | 1,588 (-64) | 4,264 (-238) | 5,124 (-361) | 7,064 (-826) | 3,993 (-694) |
+| d30_k2_f01 | 8,365 (-2) | 10,784 (+14) | 2,087 (-81) | 1,100 (-1811) | 1,597 (-55) | 4,318 (-184) | 5,212 (-273) | 7,185 (-705) | 4,024 (-663) |
+| d30_k2_f03 | 8,365 (-2) | 10,795 (+25) | 2,151 (-17) | 1,886 (-1025) | 1,615 (-37) | 4,419 (-83) | 5,348 (-137) | 7,542 (-348) | 4,273 (-414) |
+| d30_k3_f001 | 8,364 (-3) | 10,758 (-12) | 1,873 (-295) | 702 (-2209) | 1,573 (-79) | 4,116 (-386) | 5,035 (-450) | 6,986 (-904) | 3,987 (-700) |
+| d30_k3_f01 | 8,365 (-2) | 10,771 (+1) | 1,982 (-186) | 808 (-2103) | 1,579 (-73) | 4,201 (-301) | 5,094 (-391) | 7,055 (-835) | 3,997 (-690) |
+| d30_k3_f03 | 8,365 (-2) | 10,790 (+20) | 2,110 (-58) | 1,505 (-1406) | 1,596 (-56) | 4,344 (-158) | 5,263 (-222) | 7,398 (-492) | 4,169 (-518) |
+| d30_k4_f001 | 8,364 (-3) | 10,733 (-37) | 1,801 (-367) | 676 (-2235) | 1,568 (-84) | 4,060 (-442) | 4,997 (-488) | 6,964 (-926) | 3,985 (-702) |
+| d30_k4_f01 | 8,365 (-2) | 10,767 (-3) | 1,904 (-264) | 722 (-2189) | 1,571 (-81) | 4,136 (-366) | 5,052 (-433) | 7,008 (-882) | 3,991 (-696) |
+| d30_k4_f03 | 8,365 (-2) | 10,783 (+13) | 2,072 (-96) | 1,295 (-1616) | 1,586 (-66) | 4,299 (-203) | 5,202 (-283) | 7,300 (-590) | 4,128 (-559) |
+| d30_k5_f001 | 8,368 (+1) | 10,710 (-60) | 1,750 (-418) | 670 (-2241) | 1,560 (-92) | 4,025 (-477) | 4,969 (-516) | 6,960 (-930) | 3,984 (-703) |
+| d30_k5_f01 | 8,364 (-3) | 10,760 (-10) | 1,857 (-311) | 689 (-2222) | 1,570 (-82) | 4,097 (-405) | 5,028 (-457) | 6,985 (-905) | 3,990 (-697) |
+| d30_k5_f03 | 8,365 (-2) | 10,781 (+11) | 2,049 (-119) | 1,199 (-1712) | 1,582 (-70) | 4,269 (-233) | 5,176 (-309) | 7,250 (-640) | 4,117 (-570) |
+| d30_k7_f001 | 8,366 (-1) | 10,681 (-89) | 1,728 (-440) | 668 (-2243) | 1,546 (-106) | 4,005 (-497) | 4,959 (-526) | 6,951 (-939) | 3,982 (-705) |
+| d30_k7_f01 | 8,364 (-3) | 10,755 (-15) | 1,794 (-374) | 679 (-2232) | 1,568 (-84) | 4,046 (-456) | 5,008 (-477) | 6,979 (-911) | 3,991 (-696) |
+| d30_k7_f03 | 8,365 (-2) | 10,775 (+5) | 2,021 (-147) | 1,080 (-1831) | 1,577 (-75) | 4,233 (-269) | 5,143 (-342) | 7,192 (-698) | 4,096 (-591) |
+| d30_k1_f05 | 8,364 (-3) | 10,790 (+20) | 2,180 (+12) | 2,752 (-159) | 1,648 (-4) | 4,504 (+2) | 5,479 (-6) | 7,847 (-43) | 4,608 (-79) |
+| d30_k1_f1 | 8,366 (-1) | 10,792 (+22) | 2,179 (+11) | 2,901 (-10) | 1,656 (+4) | 4,511 (+9) | 5,494 (+9) | 7,897 (+7) | 4,680 (-7) |
+| d30_k1_f15 | 8,366 (-1) | 10,794 (+24) | 2,178 (+10) | 2,918 (+7) | 1,658 (+6) | 4,510 (+8) | 5,497 (+12) | 7,903 (+13) | 4,688 (+1) |
+| d30_k2_f05 | 8,366 (-1) | 10,793 (+23) | 2,165 (-3) | 2,456 (-455) | 1,629 (-23) | 4,470 (-32) | 5,425 (-60) | 7,743 (-147) | 4,513 (-174) |
+| d30_k2_f1 | 8,366 (-1) | 10,791 (+21) | 2,176 (+8) | 2,855 (-56) | 1,650 (-2) | 4,501 (-1) | 5,487 (+2) | 7,878 (-12) | 4,672 (-15) |
+| d30_k2_f15 | 8,366 (-1) | 10,788 (+18) | 2,173 (+5) | 2,910 (-1) | 1,655 (+3) | 4,504 (+2) | 5,495 (+10) | 7,898 (+8) | 4,685 (-2) |
+| d30_k3_f05 | 8,365 (-2) | 10,791 (+21) | 2,153 (-15) | 2,265 (-646) | 1,614 (-38) | 4,434 (-68) | 5,382 (-103) | 7,675 (-215) | 4,469 (-218) |
+| d30_k3_f1 | 8,366 (-1) | 10,787 (+17) | 2,172 (+4) | 2,835 (-76) | 1,646 (-6) | 4,495 (-7) | 5,482 (-3) | 7,867 (-23) | 4,670 (-17) |
+| d30_k3_f15 | 8,366 (-1) | 10,787 (+17) | 2,173 (+5) | 2,898 (-13) | 1,652 (+0) | 4,504 (+2) | 5,490 (+5) | 7,892 (+2) | 4,686 (-1) |
+| d30_k05_f03 | 8,364 (-3) | 10,790 (+20) | 2,181 (+13) | 2,838 (-73) | 1,653 (+1) | 4,510 (+8) | 5,490 (+5) | 7,884 (-6) | 4,636 (-51) |
+| d30_k05_f01 | 8,364 (-3) | 10,791 (+21) | 2,180 (+12) | 2,737 (-174) | 1,651 (-1) | 4,506 (+4) | 5,487 (+2) | 7,853 (-37) | 4,575 (-112) |
+| d20_k1_f1 | 8,366 (-1) | 10,795 (+25) | 2,177 (+9) | 2,855 (-56) | 1,650 (-2) | 4,504 (+2) | 5,484 (-1) | 7,880 (-10) | 4,675 (-12) |
+| d20_k2_f1 | 8,366 (-1) | 10,790 (+20) | 2,171 (+3) | 2,813 (-98) | 1,640 (-12) | 4,489 (-13) | 5,479 (-6) | 7,866 (-24) | 4,666 (-21) |
+| d40_k1_f1 | 8,366 (-1) | 10,792 (+22) | 2,181 (+13) | 2,918 (+7) | 1,659 (+7) | 4,514 (+12) | 5,497 (+12) | 7,901 (+11) | 4,686 (-1) |
+| d40_k2_f1 | 8,366 (-1) | 10,791 (+21) | 2,176 (+8) | 2,883 (-28) | 1,654 (+2) | 4,507 (+5) | 5,493 (+8) | 7,888 (-2) | 4,674 (-13) |
+| d50_k1_f1 | 8,367 (+0) | 10,790 (+20) | 2,181 (+13) | 2,932 (+21) | 1,660 (+8) | 4,516 (+14) | 5,501 (+16) | 7,906 (+16) | 4,687 (+0) |
+| d50_k2_f1 | 8,366 (-1) | 10,792 (+22) | 2,177 (+9) | 2,902 (-9) | 1,657 (+5) | 4,509 (+7) | 5,496 (+11) | 7,897 (+7) | 4,678 (-9) |
+| d30_k1_f07 | 8,364 (-3) | 10,791 (+21) | 2,179 (+11) | 2,845 (-66) | 1,653 (+1) | 4,507 (+5) | 5,485 (+0) | 7,879 (-11) | 4,655 (-32) |
+| d30_k15_f1 | 8,366 (-1) | 10,793 (+23) | 2,177 (+9) | 2,874 (-37) | 1,652 (+0) | 4,505 (+3) | 5,489 (+4) | 7,887 (-3) | 4,677 (-10) |
+| d40_k15_f1 | 8,366 (-1) | 10,793 (+23) | 2,179 (+11) | 2,901 (-10) | 1,657 (+5) | 4,512 (+10) | 5,495 (+10) | 7,897 (+7) | 4,678 (-9) |
+
+Decoys mapped at MAPQ ≥ 25 by damage-level set.
+
+| label | none | dhigh | extreme | ssextreme |
+|---|---:|---:|---:|---:|
+| bwa_adna | 98 | 101 | 89 | 100 |
+| const | 399 | 427 | 438 | 436 |
+| d30_k1_f001 | 153 | 146 | 144 | 153 |
+| d30_k1_f01 | 158 | 154 | 149 | 161 |
+| d30_k1_f03 | 168 | 165 | 161 | 165 |
+| d30_k2_f001 | 111 | 106 | 116 | 107 |
+| d30_k2_f01 | 108 | 114 | 125 | 114 |
+| d30_k2_f03 | 123 | 128 | 136 | 140 |
+| d30_k3_f001 | 98 | 93 | 97 | 95 |
+| d30_k3_f01 | 97 | 100 | 118 | 103 |
+| d30_k3_f03 | 112 | 116 | 121 | 116 |
+| d30_k4_f001 | 96 | 89 | 92 | 90 |
+| d30_k4_f01 | 94 | 97 | 107 | 102 |
+| d30_k4_f03 | 106 | 111 | 122 | 114 |
+| d30_k5_f001 | 93 | 92 | 97 | 91 |
+| d30_k5_f01 | 87 | 93 | 100 | 95 |
+| d30_k5_f03 | 104 | 105 | 119 | 112 |
+| d30_k7_f001 | 79 | 86 | 78 | 82 |
+| d30_k7_f01 | 87 | 93 | 96 | 95 |
+| d30_k7_f03 | 98 | 103 | 119 | 106 |
+| d30_k1_f05 | 178 | 179 | 181 | 186 |
+| d30_k1_f1 | 230 | 222 | 229 | 232 |
+| d30_k1_f15 | 282 | 274 | 273 | 277 |
+| d30_k2_f05 | 146 | 143 | 143 | 160 |
+| d30_k2_f1 | 181 | 189 | 181 | 205 |
+| d30_k2_f15 | 258 | 246 | 248 | 258 |
+| d30_k3_f05 | 130 | 134 | 135 | 153 |
+| d30_k3_f1 | 173 | 175 | 173 | 199 |
+| d30_k3_f15 | 238 | 231 | 242 | 249 |
+| d30_k05_f03 | 235 | 226 | 231 | 187 |
+| d30_k05_f01 | 221 | 216 | 223 | 168 |
+| d20_k1_f1 | 181 | 185 | 186 | 205 |
+| d20_k2_f1 | 175 | 165 | 167 | 196 |
+| d40_k1_f1 | 273 | 254 | 255 | 250 |
+| d40_k2_f1 | 198 | 198 | 201 | 226 |
+| d50_k1_f1 | 287 | 284 | 281 | 281 |
+| d50_k2_f1 | 219 | 216 | 219 | 239 |
+| d30_k1_f07 | 190 | 192 | 187 | 202 |
+| d30_k15_f1 | 198 | 194 | 185 | 216 |
+| d40_k15_f1 | 223 | 216 | 222 | 232 |

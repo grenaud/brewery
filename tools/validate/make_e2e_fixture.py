@@ -13,7 +13,9 @@ cut from tests/data/rCRS.fa are added (prefix syn.): 1-3 bp deletions and insert
 10 bases from the ends, 1-3 read Ns, and reads over the reference N at chrM:3107, each with
 random C->T / G->A damage and either strand. Then it writes, for all chosen reads:
   rcrs_reads.fq.gz                 the reads
-  rcrs_reads.oracle_default.tsv.gz oracle --window --junctions (default mode)
+  rcrs_reads.oracle_default.tsv.gz oracle --window --junctions --damage-decay 0.1 --damage-floor 0.1
+                                   (BreWeRY's default: the positional damage model)
+  rcrs_reads.oracle_constant.tsv.gz oracle --window --junctions (the constant model, --damage-decay 0)
   rcrs_reads.oracle_compat.tsv.gz  oracle --bwa-compat --window --junctions
   rcrs_reads.bwa.sam.gz            bwa aln -n 0.01 -o 2 -l 16500 + samse
 All with the aDNA options and the reference tests/data/rCRS.fa (bwa and the oracle run in a
@@ -186,13 +188,16 @@ def main():
         reads = [by_name[x] for x in picked] + synthetic_reads(rng)
         write_fastq(os.path.join(tmp, "rcrs_reads.fq"), reads)
         targets = {
-            "rcrs_reads.oracle_default.tsv": [a.oracle, "--window", "--junctions"],
+            "rcrs_reads.oracle_default.tsv": [a.oracle, "--window", "--junctions", "--damage-decay", "0.1",
+                                              "--damage-floor", "0.1"],
+            "rcrs_reads.oracle_constant.tsv": [a.oracle, "--window", "--junctions"],
             "rcrs_reads.oracle_compat.tsv": [a.oracle, "--bwa-compat", "--window", "--junctions"],
         }
         for fname, cmd in targets.items():
             run(cmd + OPTS + ["rCRS.fa", "rcrs_reads.fq"], os.path.join(tmp, fname), cwd=tmp)
         bwa_sam(a.bwa, tmp, "rcrs_reads.fq", os.path.join(tmp, "rcrs_reads.bwa.sam"))
-        for fname in ("rcrs_reads.fq", "rcrs_reads.oracle_default.tsv", "rcrs_reads.oracle_compat.tsv",
+        for fname in ("rcrs_reads.fq", "rcrs_reads.oracle_default.tsv", "rcrs_reads.oracle_constant.tsv",
+                      "rcrs_reads.oracle_compat.tsv",
                       "rcrs_reads.bwa.sam"):
             with open(os.path.join(tmp, fname), "rb") as src_fh, \
                     gzip.GzipFile(os.path.join(a.out, fname + ".gz"), "wb", mtime=0) as dst:

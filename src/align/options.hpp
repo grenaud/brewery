@@ -94,10 +94,11 @@ struct AlnOptions {
     /// dist from a molecule end is floor + (damage - floor) * (1 - decay)^dist, with the curves of
     /// the read type (merged/single reads: C->T from the 5' end, G->A from the 3' end; mates: C->T
     /// from their 5' end only; --ss-library: C->T at both ends). 0: the constant model, `damage`
-    /// at every position (rule (b) binomial in d and m).
-    double damage_decay = 0.0;
+    /// at every position (rule (b) binomial in d and m). Default 0.1 with floor 0.1: calibrated on the
+    /// hg38 chr1 and whole-genome gargammel sets (docs/CALIBRATION.md §7).
+    double damage_decay = 0.1;
     /// --damage-floor: the rate the positional model decays towards.
-    double damage_floor = 0.01;
+    double damage_floor = 0.1;
     /// --ss-library: single-stranded library (C->T at both molecule ends, no G->A excess).
     bool ss_library = false;
     /// --bwa-compat: score damage like any mismatch and disable the damage

@@ -77,6 +77,10 @@ AlnOptions adna_options() {
     o.max_diff = -1;
     o.max_gapo = 2;
     o.seed_len = 16500;
+    // The constant damage model (the tests below set --damage-decay themselves where they test the
+    // positional model, with the floor it had when they were written).
+    o.damage_decay = 0.0;
+    o.damage_floor = 0.01;
     return o;
 }
 

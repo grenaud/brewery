@@ -250,9 +250,10 @@ TEST_CASE("cli.damage_calibration") {
 }
 
 TEST_CASE("cli.positional_damage") {
-    AlnCommandLine c = parse({"ref", "in"});  // default: the constant model
-    CHECK_EQ(c.aln.damage_decay, 0.0);
-    CHECK_EQ(c.aln.damage_floor, 0.01);
+    AlnCommandLine c = parse({"ref", "in"});  // default: the positional model, calibrated (CALIBRATION.md §7)
+    CHECK_EQ(c.aln.damage, 0.3);
+    CHECK_EQ(c.aln.damage_decay, 0.1);
+    CHECK_EQ(c.aln.damage_floor, 0.1);
     CHECK(!c.aln.ss_library);
     c = parse({"--damage", "0.4", "--damage-decay", "0.3", "--damage-floor", "0.02", "--ss-library", "ref", "in"});
     CHECK_EQ(c.aln.damage, 0.4);
@@ -269,7 +270,9 @@ TEST_CASE("cli.positional_damage") {
     // Options the chosen model ignores are reported (logged by the driver), the others are not.
     CHECK(parse({"ref", "in"}).warnings.empty());
     CHECK(parse({"--damage-decay", "0.3", "--damage-floor", "0.02", "--ss-library", "ref", "in"}).warnings.empty());
-    c = parse({"--ss-library", "ref", "in"});
+    CHECK(parse({"--ss-library", "ref", "in"}).warnings.empty());  // the default model is positional
+    CHECK(parse({"--damage-decay", "0", "ref", "in"}).warnings.empty());
+    c = parse({"--ss-library", "--damage-decay", "0", "ref", "in"});
     REQUIRE(c.warnings.size() == 1);
     CHECK(c.warnings[0].find("--ss-library") != std::string::npos);
     c = parse({"--damage-floor", "0.2", "--damage-decay", "0", "ref", "in"});

@@ -20,12 +20,15 @@ through, and output records are written in input order.
 **Status:** `brewery index`, the single-end engine and bwa sampe's paired-end logic work. On rCRS
 simulations the engine equals an exact oracle, and `--bwa-compat` reproduces `bwa aln` + `samse`/`sampe`
 record by record up to documented bwa quirks. With bwa's aDNA settings (`--adna`) BreWeRY rescues damaged
-reads bwa misses and is faster than bwa: on simulated hg38 chr1 sets it places 85.3% of the endogenous
-reads correctly against bwa's 75.1% at 0.38x bwa's CPU time (`--fast`: 0.25x), on rCRS 0.34x and on chr21
-0.52x ([docs/STEPS.md](docs/STEPS.md)). Its own RY difference budget gives up a few bwa hits with several
-transversions or indels (0-0.1% of bwa's correctly placed reads). Open issues: the damage rule maps more
-decoy reads than bwa (chr1: 1,700 bacterial/random reads at MAPQ ≥ 25 against bwa's 388; calibration
-options in docs/CALIBRATION.md), mtDNA reads across the origin stay unmapped, and hg38 is untested. Details: [docs/STATUS.md](docs/STATUS.md).
+reads bwa misses and is faster than bwa: on simulated hg38 chr1 sets it places 85.4% of the endogenous
+reads correctly against bwa's 75.1% at 0.48x bwa's CPU time (constant damage model: 0.38x, `--fast`: 0.25x),
+on rCRS 0.93x (constant model 0.36x) and on chr21 0.62x ([docs/STEPS.md](docs/STEPS.md)). Its own RY difference budget gives up a few bwa hits with several
+transversions or indels (0-0.1% of bwa's correctly placed reads). On the whole of hg38 primary (simulated,
+414k reads) the default places 155,282 endogenous reads correctly against bwa's 136,814 at 0.62x bwa's CPU.
+The default damage model is positional (since 2026-11-11): the C→T/G→A rate decays from the molecule
+ends towards a floor (docs/CALIBRATION.md §7). Open issues: BreWeRY still maps more decoy reads than bwa
+(hg38: 9,435 bacterial/random reads at MAPQ ≥ 25 against bwa's 3,699; chr1: 913 against 388), and mtDNA reads
+across the origin stay unmapped. Details: [docs/STATUS.md](docs/STATUS.md).
 
 ## Build
 
@@ -72,13 +75,15 @@ brewery aln --bwa-compat -n 0.01 -o 2 -l 16500 ref.fa in.bam > out.sam        # 
 
 | mode | settings | hg38 chr1 sets: CPU vs `bwa aln -n 0.01 -o 2 -l 16500` | endogenous reads placed correctly (bwa: 21,312) | decoys at MAPQ ≥ 25 (bwa: 388) |
 |---|---|---:|---:|---:|
-| `--adna` | `-n 0.01 -o 2 -l 16500` | 0.38x | 24,216 | 1,700 |
-| `--fast` | `--adna` with `-n 0.02` | 0.25x | 24,216 | 1,033 |
-| `--fast --seed-min-len 16` | | 0.19x | 24,204 | 485 |
-| `--sensitive` | `--adna` with `--ry-err 0.01` | 0.87x | 24,218 | 1,584 |
+| `--adna` | `-n 0.01 -o 2 -l 16500` | 0.48x | 24,238 | 913 |
+| `--sensitive` | `--adna` with `--ry-err 0.01` | 1.11x | 24,242 | 889 |
+| `--adna --damage-decay 0` (constant damage model, Step 3) | | 0.38x | 24,216 | 1,700 |
+| `--fast --damage-decay 0` | `--adna` with `-n 0.02` | 0.25x | 24,216 | 1,033 |
+| `--fast --seed-min-len 16 --damage-decay 0` | | 0.19x | 24,204 | 485 |
 
-(15,000-molecule subsample of each of four damage levels, 62,137 reads; docs/STEPS.md, Step 3. On the
-chr21 and rCRS sets `--fast` places 0.1% fewer reads than `--adna` and `--sensitive` up to 0.1% more.)
+(15,000-molecule subsample of each of four damage levels, 62,137 reads; docs/STEPS.md, rows S4 and Step 3;
+`--fast` was measured with the constant model only. On the whole of hg38 the default uses 0.62x bwa's CPU
+and `--sensitive` 1.16x.)
 Without a mode, BreWeRY uses `--adna` (`-n 0.01 -o 2 -l 16500`) on every core (`-t 0`). `--bwa-defaults` gives
 bwa aln's generic settings (`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
 
@@ -96,12 +101,14 @@ bwa aln's generic settings (`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
   options are long options here: `--max-insert` (`-a`), `--max-pair-occ` (`-o`), `--ap-prior` (`-c`),
   `--xa-hits` (`-n`), `--xa-hits-disc` (`-N`), `--no-mate-sw` (`-s`), `--force-isize` (`-A`).
 - **Read group:** `-r '@RG\tID:..'`.
-- **Damage:** `--damage P` sets the constant C→T / G→A probability. The default of 0.3 is provisional.
-  `--damage-decay F` (off by default) switches to the positional model (docs/DESIGN.md §5.6): the
-  rate decays from P at the molecule ends towards `--damage-floor` (0.01), C→T from the 5' end and
-  G→A from the 3' end of merged/single reads, C→T from the 5' end only for mates, `--ss-library` for
-  single-stranded libraries; damage events are scored by position and rule (b) uses the
-  Poisson-binomial tail of the aligned C/G sites.
+- **Damage:** the default is the positional model (docs/DESIGN.md §5.6): the C→T / G→A rate is
+  `--damage` (0.3) at the molecule ends and decays by `--damage-decay` (0.1) per base towards
+  `--damage-floor` (0.1), C→T from the 5' end and G→A from the 3' end of merged/single reads, C→T from
+  the 5' end only for mates. **Give `--ss-library` for single-stranded libraries** (C→T at both ends).
+  Damage events are scored by position and rule (b) uses the Poisson-binomial tail of the aligned C/G
+  sites. The defaults were calibrated on simulated data with high interior damage (docs/CALIBRATION.md
+  §7); `--damage-decay 0` gives the constant model (one rate `--damage` everywhere, the default before
+  2026-11-11).
   `--bwa-compat` scores damage like any mismatch, to reproduce bwa's hits. The `YD:i` tag counts the
   substitutions explained by damage. `--dmg-fnr`, `--dmg-min-len`, `--dmg-min-info`, `--dmg-alpha` and
   `--dmg-mapq` calibrate the damage acceptance rule; they are off by default, and docs/CALIBRATION.md

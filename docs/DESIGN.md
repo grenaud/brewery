@@ -18,9 +18,10 @@ Research behind the decisions below is in `docs/research/`.
    matches.
 2. **Faster than that bwa command** (the long-term goal). SIMD and multithreading come after correctness.
 3. **Everything goes through the RY index.** There is no DNA or 3-letter fallback index.
-4. **Damage model:** a single constant probability δ for C→T and G→A (the default), or the positional
-   model of §5.6 (`--damage-decay`, 2026-11-11: δ by read position, read type and library type,
-   decaying from the molecule ends towards a floor). Ref T→read C and ref A→read G are never damage.
+4. **Damage model:** the positional model of §5.6 (the default since 2026-11-11: δ by read position,
+   read type and library type, decaying from the molecule ends towards a floor; `--damage 0.3
+   --damage-decay 0.1 --damage-floor 0.1`, calibrated in CALIBRATION.md §7), or a single constant
+   probability δ for C→T and G→A anywhere (`--damage-decay 0`). Ref T→read C and ref A→read G are never damage.
 5. **Input:** BAM/SAM/FASTQ(.gz) read from a path, `-` or `/dev/fd/N` in a single pass. A single BAM can
    mix merged reads and paired-end reads. **Output:** SAM/BAM with bwa-style fields and tags, with the
    input's aux tags passed through.
@@ -245,12 +246,14 @@ For each RY hit (SA interval and path counters):
 
 ### 5.6 Positional damage model (`--damage-decay`, 2026-11-11)
 
-Off by default (`--damage-decay 0`: the constant model above, the same code path and output as
-before). With `--damage-decay λ > 0`:
+The default since 2026-11-11 (`--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`, chosen on the
+hg38 chr1 sets and checked on hg38, CALIBRATION.md §7). `--damage-decay 0` gives the constant model
+above (the same code path and output as before the positional model existed). With
+`--damage-decay λ > 0`:
 
 * **Rate by distance.** A damage-compatible substitution at distance x from the molecule end where
   its type is raised has rate `f(x) = floor + (δ_end − floor)·(1 − λ)^x`, with `δ_end = --damage`
-  and `floor = --damage-floor` (default 0.01); elsewhere the rate is `floor`. `λ = 1` raises only
+  and `floor = --damage-floor` (default 0.1); elsewhere the rate is `floor`. `λ = 1` raises only
   the terminal base. Computed as written (`std::pow`, `-ffp-contract=off`), so the oracle's
   independent code gives the same doubles.
 * **Read orientation.** Every site is classified in read orientation (5'→3' as sequenced): the

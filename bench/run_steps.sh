@@ -37,7 +37,8 @@
 # [vi_dhigh vi_extreme vi_ssextreme ch_extreme perfect_vi_*]; "" = none), CHR21 [1], CHR1 [1], CHR1_THREADS [6],
 # CHR1_REPS [1], CHR1_MOLECULES [15000], CHR1_DAMAGES [none dhigh extreme ssextreme], HG38 [0], HG38_THREADS [6],
 # HG38_REPS [1], HG38_MOLECULES [20000], HG38_DAMAGES [as chr1], HG38_IDX [data/ref/hg38_full/hg38_primary.brewery],
-# HG38_REF [data/ref/hg38_full/hg38_primary.fa], EVAL_JOBS [6], REPORT [docs/STEPS.md].
+# HG38_REF [data/ref/hg38_full/hg38_primary.fa], EVAL_JOBS [6], REPORT [docs/STEPS.md],
+# SS_EXTRA [""]: options added for the single-stranded sets only (*ssextreme*, e.g. --ss-library).
 # The binary is copied to OUT/bin/<sha> first, so rebuilding it during a run does not matter; the
 # index is built with that binary once per sha in OUT/idx/<sha>.
 set -euo pipefail
@@ -82,6 +83,10 @@ BASE_OPTS=(-n 0.01 -o 2 -l 16500)
 BREWERY_OPTS=("${BASE_OPTS[@]}")
 [ "${BREWERY_BASE:-1}" = 1 ] || BREWERY_OPTS=()
 OPTS_STR="${BREWERY_OPTS[*]}${EXTRA[*]:+${BREWERY_OPTS[*]:+ }${EXTRA[*]}}"
+# shellcheck disable=SC2206
+SS_EXTRA=(${SS_EXTRA:-})
+[ ${#SS_EXTRA[@]} -eq 0 ] || OPTS_STR+=" (ss sets: ${SS_EXTRA[*]})"
+extra_of() { case $1 in *ssextreme*) echo "${SS_EXTRA[*]}" ;; esac; }
 PY="python3 -I"
 STEPS_PY=$ROOT/bench/steps.py
 TIME=/usr/bin/time
@@ -300,7 +305,8 @@ for rep in $(seq 1 "$MAXREPS"); do
   for d in $ALL_SETS; do
     [ "$rep" -le "$(reps_of "$d")" ] || continue
     mkdir -p "$RUN/$d"
-    timed "$RUN/$d/rep$rep.time" "$BIN" aln -t "$(threads_of "$d")" "${BREWERY_OPTS[@]}" "${EXTRA[@]}" "$(index_of "$d")" "$(input_of "$d")" \
+    # shellcheck disable=SC2046
+    timed "$RUN/$d/rep$rep.time" "$BIN" aln -t "$(threads_of "$d")" "${BREWERY_OPTS[@]}" "${EXTRA[@]}" $(extra_of "$d") "$(index_of "$d")" "$(input_of "$d")" \
       > "$RUN/$d/rep$rep.sam" 2> "$RUN/$d/rep$rep.log"
     if [ "$rep" -gt 1 ]; then
       if [ "$(sam_md5 "$RUN/$d/rep$rep.sam")" = "$(sam_md5 "$RUN/$d/rep1.sam")" ]; then echo yes; else echo NO; fi > "$RUN/$d/identical"

@@ -2,7 +2,8 @@
 # End-to-end alignment on rCRS: `brewery index` on tests/data/rCRS.fa, then `brewery aln` with bwa's
 # aDNA options on rcrs_reads.fq.gz (160 reads: simulated endogenous, NuMT and bacterial reads plus
 # synthetic indel, read-N and reference-N reads; tools/validate/make_e2e_fixture.py). Expected results:
-#   rcrs_reads.oracle_default.tsv.gz, rcrs_reads.oracle_compat.tsv.gz   the exact oracle (tools/oracle)
+#   rcrs_reads.oracle_default.tsv.gz (positional model, the default), rcrs_reads.oracle_constant.tsv.gz
+#   (--damage-decay 0), rcrs_reads.oracle_compat.tsv.gz                  the exact oracle (tools/oracle)
 #   rcrs_reads.bwa.sam.gz                                                bwa 0.7.17 aln + samse
 # and on 122 pairs (rcrs_pairs_r1/r2.fq.gz: proper, mate-rescued, discordant and singleton pairs;
 # tools/validate/make_pe_fixture.py) against rcrs_pairs.bwa.sam.gz, bwa 0.7.17 aln + sampe.
@@ -25,6 +26,9 @@ oracle_check() {
 aln "$TMP/default.sam" "${OPTS[@]}" "$IDX" "$READS"
 oracle_check "$DATA/rcrs_reads.oracle_default.tsv.gz" "$TMP/default.sam"
 pass "default mode = oracle (placement, score, X0, X1, MAPQ)"
+aln "$TMP/constant.sam" --damage-decay 0 "${OPTS[@]}" "$IDX" "$READS"
+oracle_check "$DATA/rcrs_reads.oracle_constant.tsv.gz" "$TMP/constant.sam"
+pass "constant damage model (--damage-decay 0) = oracle"
 
 # 1b. The seed search (the default) and the backtracking search give the same records, at the
 #     default budget, at k_RY = D and with --bwa-compat.

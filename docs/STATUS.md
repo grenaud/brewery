@@ -14,11 +14,14 @@ by default (§6.5). An independent verification found that this held only with s
 mode, and that text mode changed results with seeding on; the five findings were fixed on 2026-10-30
 ([HIPLANE.md](HIPLANE.md) §3.1; re-checked on the final code on 2026-11-05, HIPLANE.md §4). The residual (text mode
 with a seed) awaits a decision (§7). Three problems remain open:
-1. The provisional damage model maps contaminants: 0.7-1.9% of the bacterial reads against rCRS and
+1. The damage model maps contaminants: 0.7-1.9% of the bacterial reads against rCRS and
    8.5% against hg38 chr21 before Step 1; since the RY budget (Step 1) far fewer (chr21: 169 of 5,959; hg38
    chr1 sets: 1,700 decoys at MAPQ ≥ 25 against bwa's 388; `--fast` 1,033). On the whole of hg38 it is the
-   main weakness: 14,745 decoys at MAPQ ≥ 25 against bwa's 3,699, almost all 30-39 bp reads explained by many
-   C→T/G→A events (§6.9). The rCRS calibration presets do not transfer to chr1 (§6.8, §7).
+   main weakness: 14,745 decoys at MAPQ ≥ 25 against bwa's 3,699 with the constant model, almost all 30-39 bp
+   reads explained by many C→T/G→A events (§6.9). **Since S4 (2026-11-11, §6.10) the default is the
+   positional damage model** (`--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`): hg38 9,435 decoys at
+   MAPQ ≥ 25 (-36%) with 345 more endogenous reads placed, chr1 913 (-46%) with 22 more, at 1.3-1.8x the
+   constant model's CPU (hg38 0.62x bwa). Still 2.6x bwa's decoys on hg38.
 2. *(Solved by the speed plan, STEPS.md.)* CPU time was 2.4-10x bwa's on rCRS and up to 160x on
    contaminants against chr21. After Steps 1-3 the default uses 0.38x bwa's CPU on the hg38 chr1 sets,
    0.34x on rCRS and 0.52x on chr21 (`--fast`: 0.25x / 0.32x / 0.33x). On the whole of hg38 primary (§6.9):
@@ -683,20 +686,68 @@ the index; bwa = `aln -n 0.01 -o 2 -l 16500` + `samse`/`sampe`. One run per conf
   length-aware cap on damage events, or a terminal/positional damage model, would remove most of them; this is
   the rule-(b) calibration of §7 and is not changed here.
 
+### 6.10 Positional damage model as the default (S4, 2026-11-11)
+
+Rows S4, S4-const, S4-sensitive of [STEPS.md](STEPS.md); calibration in [CALIBRATION.md](CALIBRATION.md) §7
+(chr1 sweep of `--damage-decay` 0.05-0.7 × `--damage-floor` 0.001-0.15 × `--damage` 0.2-0.5, 39 settings).
+Binary 524fd9f + the new defaults; the ss-extreme sets get `--ss-library` (`SS_EXTRA`). Speed and accuracy
+side by side (bench/posdmg_cal.py; S3 = the constant model of Step 3; S4-const = this binary with
+`--damage-decay 0`, records identical to S3 on all 16 chr1/rCRS/chr21 sets):
+
+**hg38 whole genome** (414,145 records, `-t 6`, one run each):
+
+| label | options | CPU s | × bwa | × S3 | endogenous correct | Δ S3 | ± bwa | correct MAPQ ≥ 25 | bwa-correct lost / moved | wrong MAPQ ≥ 25 | decoys mapped (MAPQ ≥ 25) | decoys MAPQ ≥ 25 <30 / 30-39 / 40+ bp |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bwa_adna | `aln -n 0.01 -o 2 -l 16500` | 6974.1 | 1.00x | 2.89x | 136,814 | -18123 | +0 | 126,393 | - | 466 | 9,847 (3,699) | 3,404 / 294 / 1 |
+| S3 | `-` | 2412.2 | 0.35x | 1.00x | 154,937 | +0 | +18123 | 138,547 | 5 / 15 | 5 | 37,996 (14,745) | 2,551 / 11,871 / 323 |
+| S3-sensitive | `--sensitive` | 4975.2 | 0.71x | 2.06x | 154,981 | +44 | +18167 | 138,580 | 0 / 15 | 3 | 38,589 (13,711) | 1,349 / 11,871 / 491 |
+| S4 | `--damage-decay 0.1 --damage-floor 0.1` | 4327.5 | 0.62x | 1.79x | 155,282 | +345 | +18468 | 140,546 | 5 / 38 | 29 | 27,313 (9,435) | 2,927 / 6,493 / 15 |
+| S4-sensitive | `--sensitive --damage-decay 0.1 --damage-floor 0.1` | 8096.6 | 1.16x | 3.36x | 155,330 | +393 | +18516 | 140,545 | 0 / 38 | 26 | 28,499 (7,879) | 1,367 / 6,493 / 19 |
+
+**hg38 chr1 group** (62,137 records, `-t 6`):
+
+| label | options | CPU s | × bwa | × S3 | endogenous correct | Δ S3 | ± bwa | correct MAPQ ≥ 25 | bwa-correct lost / moved | wrong MAPQ ≥ 25 | decoys mapped (MAPQ ≥ 25) | decoys MAPQ ≥ 25 <30 / 30-39 / 40+ bp |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| bwa_adna | `aln -n 0.01 -o 2 -l 16500` | 244.2 | 1.00x | 2.61x | 21,312 | -2904 | +0 | 19,908 | - | 73 | 752 (388) | 376 / 12 / 0 |
+| S3 | `-` | 93.6 | 0.38x | 1.00x | 24,216 | +0 | +2904 | 22,036 | 0 / 2 | 0 | 3,535 (1,700) | 638 / 1,055 / 7 |
+| S3-fast | `--fast` | 61.5 | 0.25x | 0.66x | 24,216 | +0 | +2904 | 22,039 | 0 / 2 | 0 | 2,130 (1,033) | 726 / 307 / 0 |
+| S3-sensitive | `--sensitive` | 211.9 | 0.87x | 2.26x | 24,218 | +2 | +2906 | 22,039 | 0 / 2 | 0 | 3,896 (1,584) | 520 / 1,055 / 9 |
+| S4 | `--damage-decay 0.1 --damage-floor 0.1` | 117.8 | 0.48x | 1.26x | 24,238 | +22 | +2926 | 22,254 | 0 / 4 | 5 | 2,164 (913) | 533 / 380 / 0 |
+| S4-sensitive | `--sensitive --damage-decay 0.1 --damage-floor 0.1` | 272.2 | 1.11x | 2.91x | 24,242 | +26 | +2930 | 22,257 | 0 / 4 | 6 | 2,732 (889) | 509 / 380 / 0 |
+| S4-const | `-` | 91.8 | 0.38x | 0.98x | 24,216 | +0 | +2904 | 22,036 | 0 / 2 | 0 | 3,535 (1,700) | 638 / 1,055 / 7 |
+
+* **Speed.** hg38: 0.62x bwa's CPU (constant 0.35x): endogenous reads 18.2 ms/read (1.27x bwa: reads the
+  model rejects run their whole RY budget), decoys 4.2 ms/read (0.22x); wall 1,141 s (bwa 1,382). chr1 0.48x bwa
+  (constant 0.38x). rCRS damaged sets 0.93x bwa (constant 0.36x; ch_extreme 15.0 s against 4.0 s constant
+  and 11.7 s bwa), perfect sets 0.62x, chr21 0.62x. `--sensitive` with the model costs 1.11-1.16x bwa.
+* **Accuracy.** hg38 +345 endogenous reads correct (+1,999 at MAPQ ≥ 25; the undamaged reads regain MAPQ:
+  0 events 76.5% at MAPQ ≥ 25 against 75.4%), decoys at MAPQ ≥ 25 14,745 → 9,435 (30-39 bp 11,871 → 6,493);
+  wrong at MAPQ ≥ 25 5 → 29 (bwa 466), bwa-correct reads moved 15 → 38 (of 136,814). chr1 +22 correct,
+  decoys 1,700 → 913, wrong 0 → 5. chr21 +14 correct, contaminants at MAPQ ≥ 25 124 → 61. **rCRS: -1,024 of
+  387,122 correct (-0.26%), all but a few with 5+ damage events, most on the ss sets** (vi_ssextreme -683,
+  ch_extreme -190, vi_extreme -148); perfect sets -146 of 119,654; rCRS decoys 167 → 45.
+* **Why floor 0.1.** The gargammel sets have interior damage rates of 0.14 (dhigh) and 0.23 (extreme,
+  ss-extreme) (CALIBRATION.md §7.1); floors ≤ 0.03 lose 345-2,773 rescued chr1 reads. On real libraries with
+  lower interior rates a lower floor would remove more decoys; to be measured on real data.
+* **Fix found by this calibration:** `GappedRejects` (the per-read cache of rejected gapped windows)
+  scanned a vector linearly, quadratic in the windows a rejected read collects: chr1 vi_extreme with
+  `--damage-decay 0.3` took 1,388 s CPU (one purine-run read ~700 s); a hash map makes it 63 s with
+  identical output (commit 524fd9f).
+
 ## 7. Known gaps and open decisions
 
-* **Short decoys on the whole genome (hg38, §6.9).** 14,745 of 228,134 decoy reads map at MAPQ ≥ 25 (bwa
-  3,699), 80% of them 30-39 bp reads aligned through 4-17 C→T/G→A events; true endogenous reads < 40 bp at
-  MAPQ ≥ 25 have ≤ 3 events in 85-100% of cases. A damage-event cap that depends on read length (or a
-  terminal damage model) is the obvious lever; it belongs to the rule-(b) calibration below and needs a
-  decision, so it is not applied.
-* **Positional damage model (`--damage-decay`, opt-in, DESIGN §5.6): speed before calibration.** On
-  rCRS ch_extreme merged (123,973 reads, `-n 0.01 -o 2 -l 16500 -t 8`): constant model 2.7 s CPU / 0.8 s
-  wall / 95,082 mapped; `--damage-decay 0.3` 68.9 s CPU / 9.3 s wall / 74,062 mapped (bb8b40a: 94.2 s /
-  12.6 s, same output; the oracle takes 12.2 s wall). Peak RSS 524 MB vs 148 MB. The cost is in the reads
-  the model rejects: about half is the exhaustive RY search they now run to the end, half the gapped
-  rule-(b) DP over their candidates (callgrind on 2k reads). It is about 25x the constant model in CPU and
-  must be reported next to accuracy in the chr1/hg38 calibration; per-locus rejection caching is the next lever.
+* **Short decoys on the whole genome (hg38, §6.9, §6.10).** With the constant model 14,745 of 228,134
+  decoy reads map at MAPQ ≥ 25 (bwa 3,699), 80% of them 30-39 bp reads aligned through 4-17 C→T/G→A
+  events. The positional model (default since S4) brings this to 9,435 (30-39 bp: 6,493). The rest have
+  their events near the read ends, where the model allows them; a lower floor (if real data support it)
+  or a length-aware test would be the next levers.
+* **Positional damage model (default since S4, DESIGN §5.6): speed.** On hg38 1.8x the constant
+  model's CPU (0.62x bwa), chr1 1.26x, rCRS damaged sets 2.6x (0.93x bwa), with `--sensitive` 1.11-1.16x
+  bwa. The cost is in reads the model rejects: they run the whole RY budget and the rule-(b) DP of their
+  gapped candidates. rCRS ch_extreme merged reads (`-t 8`) with `--damage-decay 0.3 --damage-floor 0.01`:
+  69 s CPU against 2.9 s constant (unchanged by the GappedRejects fix, which removed the quadratic case
+  on chr1). Per-locus rejection caching and a cheaper rejection of reads beyond any acceptable damage
+  pattern are the next levers.
 * **Damage model calibration (decision for the user; measured 2026-11-09, docs/CALIBRATION.md).**
   Before Step 1, rule (b) at δ = 0.3 accepted 0.7-1.9% of the bacterial reads against rCRS and 8.5% of
   the chr21 contaminants. On the Step-1 build (RY budget) that is already down to 506 of 375,695 bacterial
