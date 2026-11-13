@@ -466,12 +466,16 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
         est.units_aligned += n;
         acc_units += n;
 
-        if (acc.reads >= o.reads() && acc.sites > 0) {
+        // The positional fit needs binned sites (sites at a reference N count in `sites` only).
+        const bool have_sites =
+            o.positional() ? std::any_of(acc.bin_sites.begin(), acc.bin_sites.end(), [](uint64_t v) { return v > 0; })
+                           : acc.sites > 0;
+        if (acc.reads >= o.reads() && have_sites) {
             DamageIteration it;
             it.aligned_at = params;
             if (o.positional()) {
                 if (!fit_damage_curve(acc.bin_sites, acc.bin_events, it.estimate))
-                    throw std::logic_error("estimate_damage: informative reads without binned sites");
+                    throw std::logic_error("estimate_damage: no binned sites");
             } else {
                 it.estimate = DamageParams{acc.rate(), 0.0, 0.0};
             }
