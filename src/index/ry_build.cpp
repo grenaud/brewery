@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -404,33 +405,44 @@ private:
     std::vector<uint64_t> words_;
 };
 
+/// Packed SA samples (ry_format.hpp, .rysa version 2) of a text of n symbols at interval s.
+struct PackedSa {
+    uint32_t sa_intv = 0;
+    uint32_t bits = 0;
+    uint64_t n_sa = 0;
+    std::vector<uint64_t> words;
+
+    PackedSa(uint64_t n, uint32_t s)
+        : sa_intv(s), bits(ryfmt::sa_bits(n)), n_sa(ryfmt::n_sa(n, s)), words(ryfmt::sa_packed_words(n_sa, bits), 0) {}
+    void put(uint64_t row, uint64_t pos) { ryfmt::sa_put(words.data(), bits, row / sa_intv, pos); }
+    uint64_t bytes() const { return sizeof(ryfmt::SaHeader) + words.size() * sizeof(uint64_t); }
+};
+
 /// SA[row] for every row that is a multiple of sa_intv, by walking LF from row 0 (SA = n)
 /// through the whole text, as bwt_cal_sa does; the same walk fills `hi` if given.
-std::vector<uint64_t> sample_sa(const RyBwt& ry, HiPlaneBuilder* hi) {
-    const ryfmt::BwtHeader& h = ry.header;
-    const uint64_t* blocks = ry.blocks.data();
-    const uint64_t mask = h.sa_intv - 1;
-    std::vector<uint64_t> sa(ryfmt::n_sa(h.seq_len, h.sa_intv));
-    walk_text(
-        h.seq_len, h.primary, [&](uint64_t row) { return ryfmt::lf(blocks, h.primary, h.l2[1], row); },
-        [&](uint64_t row, uint64_t pos) {
-            if ((row & mask) == 0) sa[row / h.sa_intv] = pos;
-            if (hi) hi->visit(row, pos);
-        });
+template <class Lf>
+PackedSa sample_sa(uint64_t n, uint64_t primary, uint32_t sa_intv, Lf&& lf, HiPlaneBuilder* hi) {
+    const uint64_t mask = sa_intv - 1;
+    PackedSa sa(n, sa_intv);
+    walk_text(n, primary, lf, [&](uint64_t row, uint64_t pos) {
+        if ((row & mask) == 0) sa.put(row, pos);
+        if (hi) hi->visit(row, pos);
+    });
     return sa;
 }
 
-void write_rysa(const ryfmt::BwtHeader& bh, const std::vector<uint64_t>& sa, const std::string& path) {
+void write_rysa(uint64_t seq_len, uint64_t primary, const PackedSa& sa, const std::string& path) {
     ryfmt::SaHeader h{};
     std::memcpy(h.magic, ryfmt::kSaMagic, sizeof h.magic);
-    h.version = ryfmt::kVersion;
-    h.sa_intv = bh.sa_intv;
-    h.seq_len = bh.seq_len;
-    h.primary = bh.primary;
-    h.n_sa = sa.size();
+    h.version = ryfmt::kSaPackedVersion;
+    h.sa_intv = sa.sa_intv;
+    h.seq_len = seq_len;
+    h.primary = primary;
+    h.n_sa = sa.n_sa;
+    h.sa_bits = sa.bits;
     index_io::OutputFile out(path);
     out.write(&h, sizeof h);
-    out.write(sa.data(), sa.size() * sizeof(uint64_t));
+    out.write(sa.words.data(), sa.words.size() * sizeof(uint64_t));
     out.close();
 }
 
@@ -442,7 +454,8 @@ double peak_rss_mb() { return static_cast<double>(peak_rss_kb()) / 1024.0; }
 uint32_t auto_sa_interval(uint64_t n) {
     constexpr uint64_t kMaxSampleBytes = uint64_t{64} << 20;
     uint32_t s = 1;
-    while (s < 32 && (n / s + 1) * sizeof(uint64_t) > kMaxSampleBytes) s *= 2;
+    while (s < kAutoSaMaxInterval && ryfmt::sa_packed_words(ryfmt::n_sa(n, s), ryfmt::sa_bits(n)) * 8 > kMaxSampleBytes)
+        s *= 2;
     return s;
 }
 
@@ -499,12 +512,21 @@ void build_index(const std::string& fasta, const std::string& prefix, const Inde
     step.reset();
     std::unique_ptr<HiPlaneBuilder> hi;
     if (opt.hi_plane) hi = std::make_unique<HiPlaneBuilder>(staged.tmp(".pac"), n);
-    write_rysa(ry.header, sample_sa(ry, hi.get()), staged.tmp(".rysa"));
+    uint64_t sa_bytes;
+    {
+        const ryfmt::BwtHeader& bh = ry.header;
+        const uint64_t* blocks = ry.blocks.data();
+        const PackedSa sa = sample_sa(
+            bh.seq_len, bh.primary, bh.sa_intv, [&](uint64_t row) { return ryfmt::lf(blocks, bh.primary, bh.l2[1], row); },
+            hi.get());
+        write_rysa(bh.seq_len, bh.primary, sa, staged.tmp(".rysa"));
+        sa_bytes = sa.bytes();
+    }
     if (hi)
         hi->write(staged.tmp(kHiExt), ry.header.primary, ryfmt::blocks_hash(ry.blocks.data(), ry.blocks.size()),
                   pac_hash);
-    log_info("[4/4] wrote %s.rysa (%.1f MB, SA interval %u)%s in %.2f s", prefix.c_str(),
-             megabytes(sizeof(ryfmt::SaHeader) + ryfmt::n_sa(n, sa_interval) * sizeof(uint64_t)), sa_interval,
+    log_info("[4/4] wrote %s.rysa (%.1f MB, SA interval %u, %u-bit samples)%s in %.2f s", prefix.c_str(),
+             megabytes(sa_bytes), sa_interval, ryfmt::sa_bits(n),
              hi ? strprintf(" and %s%s (%.1f MB)", prefix.c_str(), kHiExt, megabytes(hi->bytes())).c_str() : "",
              step.seconds());
     hi.reset();
@@ -545,6 +567,37 @@ void add_hi_plane(const std::string& prefix) {
     }
     log_info("wrote %s%s (%.1f MB) in %.2f s (peak RSS %.1f MB)", prefix.c_str(), kHiExt, megabytes(hi.bytes()),
              timer.seconds(), peak_rss_mb());
+}
+
+void resample_sa(const std::string& prefix, uint32_t sa_interval) {
+    if (prefix.empty()) fail("the index prefix is empty");
+    if (!ryfmt::is_power_of_2(sa_interval) || sa_interval > (1u << 20))
+        fail("the SA interval must be a power of 2 up to 2^20, not %u", sa_interval);
+    WallTimer timer;
+    const RyIndex fm(prefix, false);
+    const uint64_t n = fm.seq_len();
+    const PackedSa sa = sample_sa(n, fm.primary(), sa_interval, [&](uint64_t row) { return fm.lf(row); }, nullptr);
+    // The new samples go to a temporary file, then the interval recorded in the .rybwt header is
+    // rewritten in place (4 bytes), then the .rysa is renamed: a failure before the rename leaves
+    // the old pair; between the two steps the loader reports the mismatch.
+    const std::string tmp = prefix + ".rysa.brewery-tmp" + std::to_string(getpid());
+    try {
+        write_rysa(n, fm.primary(), sa, tmp);
+        const std::string bwt_path = prefix + ".rybwt";
+        index_io::FilePtr f(std::fopen(bwt_path.c_str(), "r+b"));
+        if (!f) fail("cannot open '%s' for writing: %s", bwt_path.c_str(), errno_message(errno).c_str());
+        if (std::fseek(f.get(), static_cast<long>(offsetof(ryfmt::BwtHeader, sa_intv)), SEEK_SET) != 0 ||
+            std::fwrite(&sa_interval, sizeof sa_interval, 1, f.get()) != 1 || std::fflush(f.get()) != 0)
+            fail("cannot write the header of '%s': %s", bwt_path.c_str(), errno_message(errno).c_str());
+        f.reset();
+        if (std::rename(tmp.c_str(), (prefix + ".rysa").c_str()) != 0)
+            fail("cannot rename '%s' to '%s.rysa': %s", tmp.c_str(), prefix.c_str(), errno_message(errno).c_str());
+    } catch (...) {
+        std::remove(tmp.c_str());
+        throw;
+    }
+    log_info("wrote %s.rysa (%.1f MB, SA interval %u, %u-bit samples) in %.2f s (peak RSS %.1f MB)", prefix.c_str(),
+             megabytes(sa.bytes()), sa_interval, sa.bits, timer.seconds(), peak_rss_mb());
 }
 
 }  // namespace brewery

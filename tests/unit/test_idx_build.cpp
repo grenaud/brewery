@@ -3,9 +3,11 @@
 #include "idx_test_util.hpp"
 
 #include "index/reference.hpp"
+#include "index/ry_format.hpp"
 #include "index/ry_index.hpp"
 #include "util/error.hpp"
 
+#include <cstring>
 #include <filesystem>
 #include <random>
 #include <sys/stat.h>
@@ -317,9 +319,71 @@ TEST_CASE("index.build.errors_leave_no_files") {
 }
 
 TEST_CASE("index.build.auto_sa_interval") {
-    CHECK_EQ(auto_sa_interval(2 * 16569), 1u);             // rCRS: the full SA, 265 KB
-    CHECK_EQ(auto_sa_interval((uint64_t{8} << 20) - 1), 1u);  // n + 1 samples: 64 MiB exactly
-    CHECK_EQ(auto_sa_interval(uint64_t{8} << 20), 2u);
-    CHECK_EQ(auto_sa_interval(2 * 46709983), 16u);         // hg38 chr21
-    CHECK_EQ(auto_sa_interval(2 * uint64_t{3099750718}), 32u);  // hg38: bwa's interval
+    // The densest interval up to 8 whose packed samples (ryfmt::sa_bits(n) bits each, plus one
+    // zero word) fit in 64 MiB.
+    CHECK_EQ(auto_sa_interval(2 * 16569), 1u);       // rCRS: the full SA, 66 KB
+    CHECK_EQ(auto_sa_interval(21474832), 1u);        // 25-bit samples: 64 MiB exactly
+    CHECK_EQ(auto_sa_interval(21474833), 2u);
+    CHECK_EQ(auto_sa_interval(2 * 12157105), 2u);    // S. cerevisiae
+    CHECK_EQ(auto_sa_interval(2 * 46709983), 8u);    // hg38 chr21
+    CHECK_EQ(auto_sa_interval(2 * uint64_t{3099750718}), 8u);  // hg38: 3.2 GB of 33-bit samples
+    CHECK_EQ(kAutoSaMaxInterval, 8u);
+}
+
+TEST_CASE("index.build.packed_sa_samples") {
+    CHECK_EQ(ryfmt::sa_bits(1), 1u);
+    CHECK_EQ(ryfmt::sa_bits(2), 2u);
+    CHECK_EQ(ryfmt::sa_bits(uint64_t{1} << 32), 33u);
+    CHECK_EQ(ryfmt::sa_bits(2 * uint64_t{3099750718}), 33u);
+    std::mt19937_64 rng(7);
+    for (const uint32_t bits : {1u, 7u, 31u, 32u, 33u, 34u, 63u}) {
+        const uint64_t n = 1000;
+        std::vector<uint64_t> words(ryfmt::sa_packed_words(n, bits), 0), v(n);
+        for (uint64_t i = 0; i < n; ++i) {
+            v[i] = rng() & ((uint64_t{1} << bits) - 1);
+            ryfmt::sa_put(words.data(), bits, i, v[i]);
+        }
+        bool ok = words.back() == 0;
+        for (uint64_t i = 0; i < n; ++i) ok = ok && ryfmt::sa_sample(words.data(), bits, i) == v[i];
+        CHECK(ok);
+    }
+}
+
+TEST_CASE("index.build.resample_sa_equals_build") {
+    // --resample-sa S on an index built with -s T writes the .rysa and .rybwt of a build with -s S,
+    // and a version 1 (64-bit) .rysa still loads and locates the same rows.
+    std::mt19937_64 rng(20261113);
+    for (int round = 0; round < 6; ++round) {
+        TempDir dir;
+        const std::vector<Contig> contigs = random_reference(rng, 4, 400);
+        const Expected e = expected_reference(contigs);
+        const uint32_t from = round % 2 ? 32 : 1, to = 1u << (round % 4);
+        const std::string a = build(dir, "a", contigs, options("is", from));
+        const std::string b = build(dir, "b", contigs, options("is", to));
+        resample_sa(a, to);
+        CHECK(read_file(a + ".rysa") == read_file(b + ".rysa"));
+        CHECK(read_file(a + ".rybwt") == read_file(b + ".rybwt"));
+        CHECK_EQ(RyIndex(a).sa_interval(), to);
+        check_index(a, e, rng);
+
+        // version 1: header version 1, sa_bits 0, then n_sa uint64 samples
+        const RyIndex fm(b);
+        const uint64_t n = fm.seq_len(), n_sa = ryfmt::n_sa(n, to);
+        std::string sa = read_file(b + ".rysa");
+        ryfmt::SaHeader h{};
+        std::memcpy(&h, sa.data(), sizeof h);
+        std::vector<uint64_t> plain(n_sa);
+        for (uint64_t i = 0; i < n_sa; ++i)
+            plain[i] = ryfmt::sa_sample(reinterpret_cast<const uint64_t*>(sa.data() + sizeof h), h.sa_bits ? static_cast<uint32_t>(h.sa_bits) : 64, i);
+        h.version = ryfmt::kVersion;
+        h.sa_bits = 0;
+        std::string v1(reinterpret_cast<const char*>(&h), sizeof h);
+        v1.append(reinterpret_cast<const char*>(plain.data()), plain.size() * sizeof(uint64_t));
+        write_file(b + ".rysa", v1);
+        const RyIndex old(b);
+        CHECK_EQ(old.sa_sample_bits(), 64u);
+        bool same = true;
+        for (uint64_t row = 0; row <= n; ++row) same = same && old.sa(row) == fm.sa(row);
+        CHECK(same);
+    }
 }

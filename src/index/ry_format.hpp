@@ -11,8 +11,13 @@
 // Rows past n are 0. Keeping the $ row in place makes occ(k, 1) a plain prefix popcount;
 // occ(k, 0) then subtracts the $ row once k >= primary.
 //
-// .rysa: SA[0], SA[s], SA[2s], ... (s = sa_intv, a power of 2) as uint64. Unlike bwa's
-// in-memory array, SA[0] holds its true value n; lookups wrap modulo n+1 instead.
+// .rysa: SA[0], SA[s], SA[2s], ... (s = sa_intv, a power of 2). Unlike bwa's in-memory array,
+// SA[0] holds its true value n; lookups wrap modulo n+1 instead. Version 1 stores every sample
+// as a uint64; version 2 (kSaPackedVersion) packs them with sa_bits(n) bits each (the bits of n:
+// 33 for a human genome), little-endian within and across 64-bit words, sample i at bit
+// i * bits, followed by one zero word so that a sample is always read from two whole words.
+// The packing lets a denser sampling (a shorter LF walk per located row) fit in the memory
+// of a sparser 64-bit one: interval 8 at 33 bits takes 1.03x the bytes of interval 16 at 64.
 //
 // .ryhi (optional, docs/HIPLANE.md): the hi-plane, one bit per row. hi[row] is the high bit of
 // the 2-bit DNA code (A=0 C=1 G=2 T=3) of the BWT character at that row, i.e. of
@@ -31,7 +36,8 @@
 
 namespace brewery::ryfmt {
 
-constexpr uint32_t kVersion = 1;    ///< .rybwt and .rysa
+constexpr uint32_t kVersion = 1;          ///< .rybwt, and .rysa with 64-bit samples
+constexpr uint32_t kSaPackedVersion = 2;  ///< .rysa with sa_bits(n)-bit samples
 constexpr uint32_t kHiVersion = 2;  ///< .ryhi
 constexpr char kBwtMagic[8] = {'B', 'R', 'W', 'R', 'Y', 'B', 'W', 'T'};
 constexpr char kSaMagic[8] = {'B', 'R', 'W', 'R', 'Y', 'S', 'A', '\0'};
@@ -58,8 +64,9 @@ struct SaHeader {
     uint32_t sa_intv;
     uint64_t seq_len;
     uint64_t primary;
-    uint64_t n_sa;  // n / sa_intv + 1
-    uint64_t reserved[3];
+    uint64_t n_sa;     // n / sa_intv + 1
+    uint64_t sa_bits;  // version 2: bits per sample (sa_bits(seq_len)); version 1: 0
+    uint64_t reserved[2];
 };
 static_assert(sizeof(SaHeader) == 64, "the .rysa header is 64 bytes");
 
@@ -104,6 +111,29 @@ inline uint64_t pac_hash(const uint8_t* pac, uint64_t l_pac) {
 
 constexpr uint64_t n_blocks(uint64_t seq_len) { return (seq_len + 1 + kRowsPerBlock - 1) / kRowsPerBlock; }
 constexpr uint64_t n_sa(uint64_t seq_len, uint32_t sa_intv) { return seq_len / sa_intv + 1; }
+/// Bits per packed SA sample: enough for every value 0..n.
+constexpr uint32_t sa_bits(uint64_t seq_len) {
+    uint32_t b = 1;
+    while (b < 64 && (seq_len >> b) != 0) ++b;
+    return b;
+}
+/// 64-bit words of n_sa packed samples of `bits` bits, plus the zero word after them.
+constexpr uint64_t sa_packed_words(uint64_t n_sa, uint32_t bits) { return (n_sa * bits + 63) / 64 + 1; }
+/// Sample i of a packed array (bits <= 64; bits = 64 reads plain uint64 samples).
+inline uint64_t sa_sample(const uint64_t* words, uint32_t bits, uint64_t i) {
+    const uint64_t bit = i * bits, w = bit >> 6;
+    const unsigned sh = static_cast<unsigned>(bit & 63);
+    uint64_t v = words[w] >> sh;
+    if (sh + bits > 64) v |= words[w + 1] << (64 - sh);
+    return bits == 64 ? v : v & ((uint64_t{1} << bits) - 1);
+}
+/// Writes sample i (bits < 64) into a zero-initialised packed array.
+inline void sa_put(uint64_t* words, uint32_t bits, uint64_t i, uint64_t v) {
+    const uint64_t bit = i * bits, w = bit >> 6;
+    const unsigned sh = static_cast<unsigned>(bit & 63);
+    words[w] |= v << sh;
+    if (sh + bits > 64) words[w + 1] |= v >> (64 - sh);
+}
 constexpr uint64_t hi_words(uint64_t seq_len) { return (seq_len + 1 + 63) / 64; }
 constexpr bool is_power_of_2(uint64_t x) { return x != 0 && (x & (x - 1)) == 0; }
 

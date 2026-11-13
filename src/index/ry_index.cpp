@@ -59,7 +59,8 @@ bool file_exists(const std::string& path) {
 struct RyIndex::Impl {
     ryfmt::BwtHeader header{};
     std::unique_ptr<uint64_t, FreeDeleter> blocks;  // alloc_blocks()
-    std::vector<uint64_t> sa;
+    std::vector<uint64_t> sa;  // samples of sa_bits bits (ryfmt::sa_sample), then a zero word
+    uint32_t sa_bits = 64;
     std::vector<uint64_t> hi;  // empty without a hi-plane
     uint64_t pac_hash = 0;     // the .ryhi's ryfmt::pac_hash() of its .pac
 
@@ -139,16 +140,30 @@ RyIndex::RyIndex(const std::string& prefix, bool load_hi_plane) {
         ryfmt::SaHeader sh{};
         if (size < sizeof sh) fail("'%s' is not a BreWeRY .rysa file (too short)", sa_path.c_str());
         index_io::read_exact(f.get(), &sh, sizeof sh, sa_path);
-        check_magic(sh.magic, ryfmt::kSaMagic, sh.version, sa_path, ".rysa");
+        check_magic(sh.magic, ryfmt::kSaMagic, sa_path, ".rysa");
+        if (sh.version != ryfmt::kVersion && sh.version != ryfmt::kSaPackedVersion)
+            fail("'%s' has format version %u, but this brewery reads versions %u and %u (rebuild the index with "
+                 "'brewery index')",
+                 sa_path.c_str(), sh.version, ryfmt::kVersion, ryfmt::kSaPackedVersion);
+        // The .rybwt records the interval it was built with; `brewery index --resample-sa` changes both.
         if (sh.seq_len != h.seq_len || sh.primary != h.primary || sh.sa_intv != h.sa_intv)
             fail("'%s' does not belong to '%s' (rebuild the index)", sa_path.c_str(), bwt_path.c_str());
-        if (sh.n_sa != ryfmt::n_sa(sh.seq_len, sh.sa_intv) || size != sizeof sh + sh.n_sa * sizeof(uint64_t))
+        const bool packed = sh.version == ryfmt::kSaPackedVersion;
+        if (packed && sh.sa_bits != ryfmt::sa_bits(sh.seq_len))
+            fail("'%s' has %llu-bit samples, expected %u (corrupt file?)", sa_path.c_str(),
+                 static_cast<unsigned long long>(sh.sa_bits), ryfmt::sa_bits(sh.seq_len));
+        const uint32_t bits = packed ? static_cast<uint32_t>(sh.sa_bits) : 64;
+        // Version 1 holds n_sa words; the zero word after them is added in memory.
+        const uint64_t file_words = packed ? ryfmt::sa_packed_words(sh.n_sa, bits) : sh.n_sa;
+        const uint64_t expected_sa = sizeof sh + file_words * sizeof(uint64_t);
+        if (sh.n_sa != ryfmt::n_sa(sh.seq_len, sh.sa_intv) || size != expected_sa)
             fail("'%s' has %llu bytes, expected %llu (truncated or corrupt)", sa_path.c_str(),
-                 static_cast<unsigned long long>(size),
-                 static_cast<unsigned long long>(sizeof sh + ryfmt::n_sa(sh.seq_len, sh.sa_intv) * sizeof(uint64_t)));
-        impl->sa.resize(static_cast<size_t>(sh.n_sa));
-        index_io::read_exact(f.get(), impl->sa.data(), impl->sa.size() * sizeof(uint64_t), sa_path);
-        if (impl->sa[0] != h.seq_len) fail("'%s' is corrupt (SA[0] is not n)", sa_path.c_str());
+                 static_cast<unsigned long long>(size), static_cast<unsigned long long>(expected_sa));
+        impl->sa.assign(static_cast<size_t>(file_words + (packed ? 0 : 1)), 0);
+        index_io::read_exact(f.get(), impl->sa.data(), file_words * sizeof(uint64_t), sa_path);
+        impl->sa_bits = bits;
+        if (ryfmt::sa_sample(impl->sa.data(), bits, 0) != h.seq_len)
+            fail("'%s' is corrupt (SA[0] is not n)", sa_path.c_str());
     }
 
     const std::string hi_path = prefix + ".ryhi";
@@ -161,6 +176,7 @@ RyIndex::RyIndex(const std::string& prefix, bool load_hi_plane) {
         n_hi_words_ = impl->hi.size();
     }
     sa_samples_ = impl->sa.data();
+    sa_bits_ = impl->sa_bits;
     seq_len_ = h.seq_len;
     primary_ = h.primary;
     for (int c = 0; c < 3; ++c) l2_[c] = h.l2[c];
@@ -179,7 +195,7 @@ uint64_t RyIndex::sa(uint64_t row) const {
     uint64_t steps = 0;
     for (; row & mask; ++steps) row = ryfmt::lf(blocks_, primary_, l2_[1], row);
     // SA[LF(k)] = SA[k] - 1 modulo n + 1 (the walk may pass through the $ row).
-    const uint64_t v = sa_samples_[row / sa_intv_] + steps;
+    const uint64_t v = ryfmt::sa_sample(sa_samples_, sa_bits_, row / sa_intv_) + steps;
     return v > seq_len_ ? v - (seq_len_ + 1) : v;
 }
 
@@ -196,7 +212,7 @@ void RyIndex::sa_batch(const uint64_t* rows, size_t n, uint64_t* out) const {
     Lane lane[kLocateLanes];
     size_t n_live = 0, next = 0;
     const auto finish = [&](const Lane& l) {
-        const uint64_t v = sa_samples_[l.row / sa_intv_] + l.steps;
+        const uint64_t v = ryfmt::sa_sample(sa_samples_, sa_bits_, l.row / sa_intv_) + l.steps;
         out[l.slot] = v > seq_len_ ? v - (seq_len_ + 1) : v;
     };
     // A lane whose row is sampled finishes at once and takes the next row.

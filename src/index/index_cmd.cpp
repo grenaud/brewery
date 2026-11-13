@@ -21,6 +21,7 @@ std::string index_usage() {
     return strprintf(
         "Usage: brewery index [options] <ref.fa[.gz]>\n"
         "       brewery index [-v INT] --add-hi-plane <prefix>\n"
+        "       brewery index [-v INT] --resample-sa INT <prefix>\n"
         "\n"
         "Builds <prefix>.pac/.ann/.amb (identical to `bwa index`) and the RY FM-index\n"
         "<prefix>.rybwt/.rysa of the reference and its reverse complement, plus the hi-plane\n"
@@ -29,12 +30,15 @@ std::string index_usage() {
         "\n"
         "Options:\n"
         "  -a STR   BWT construction: is, bwtsw or auto [auto: is up to 25 Mbp, as bwa]\n"
-        "  -s INT   suffix array sampling interval, a power of 2 [auto: the densest up to 32\n"
-        "           whose samples fit in 64 MiB: 1 for mtDNA, 16 for chr21, 32 for hg38]\n"
+        "  -s INT   suffix array sampling interval, a power of 2; each located candidate walks\n"
+        "           about INT LF steps [auto: the densest up to 8 whose packed samples fit in\n"
+        "           64 MiB: 1 for mtDNA, 2 for yeast, 8 for chr21 and hg38 (3.2 GB)]\n"
         "  -b INT   block size of the bwtsw algorithm; K, M and G suffixes allowed [%lld]\n"
         "  -p STR   prefix of the index files [the FASTA path]\n"
         "  --no-hi-plane   do not write <prefix>.ryhi (2 bits per reference base)\n"
         "  --add-hi-plane  write <prefix>.ryhi for the existing index <prefix>, without rebuilding it\n"
+        "  --resample-sa INT  rewrite <prefix>.rysa of the existing index <prefix> with SA interval\n"
+        "                  INT (packed samples), without rebuilding the BWT\n"
         "  -v INT   verbosity: 0 quiet, 1 errors, 2 warnings, 3 info, 4 debug [3]\n"
         "  -h       print this help (also --help)\n",
         static_cast<long long>(d.block_size));
@@ -70,12 +74,14 @@ int index_main(int argc, char** argv) {
     std::string prefix;
     LogLevel verbosity = LogLevel::Info;
 
-    enum : int { kOptNoHiPlane = 256, kOptAddHiPlane };
+    enum : int { kOptNoHiPlane = 256, kOptAddHiPlane, kOptResampleSa };
     static const option kLongOptions[] = {{"help", no_argument, nullptr, 'h'},
                                           {"no-hi-plane", no_argument, nullptr, kOptNoHiPlane},
                                           {"add-hi-plane", no_argument, nullptr, kOptAddHiPlane},
+                                          {"resample-sa", required_argument, nullptr, kOptResampleSa},
                                           {nullptr, 0, nullptr, 0}};
     bool add_hi = false, build_option = false;
+    uint32_t resample = 0;
     optind = 0;  // GNU: full re-initialisation, so repeated calls work
     opterr = 0;
     int c;
@@ -86,6 +92,13 @@ int index_main(int argc, char** argv) {
                 build_option = true;
                 break;
             case kOptAddHiPlane: add_hi = true; break;
+            case kOptResampleSa: {
+                const long long s = parse_number(optarg, 's', false);
+                if (s <= 0 || s > (1LL << 20) || (s & (s - 1)) != 0)
+                    throw UsageError(strprintf("--resample-sa %s: the SA interval must be a power of 2 (1, 2, 4, ..., 2^20)", optarg));
+                resample = static_cast<uint32_t>(s);
+                break;
+            }
             case 'a':
                 build_option = true;
                 opt.algorithm = optarg;
@@ -126,8 +139,14 @@ int index_main(int argc, char** argv) {
     }
     if (argc - optind != 1)
         throw UsageError(argc > optind ? strprintf("too many arguments: '%s'", argv[optind + 1])
-                         : add_hi      ? "missing argument: expected <prefix>"
+                         : add_hi || resample ? "missing argument: expected <prefix>"
                                        : "missing argument: expected <ref.fa[.gz]>");
+    if (resample) {
+        if (build_option || add_hi) throw UsageError("--resample-sa takes only -v and the index prefix");
+        set_log_level(verbosity);
+        resample_sa(argv[optind], resample);
+        return 0;
+    }
     if (add_hi) {
         if (build_option) throw UsageError("--add-hi-plane takes only -v and the index prefix");
         set_log_level(verbosity);

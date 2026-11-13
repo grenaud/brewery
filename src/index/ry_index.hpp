@@ -62,6 +62,8 @@ public:
     static constexpr size_t kLocateLanes = 16;
 
     uint32_t sa_interval() const { return sa_intv_; }
+    /// Bits per SA sample in memory: ryfmt::sa_bits(n) (packed .rysa) or 64 (version 1).
+    uint32_t sa_sample_bits() const { return sa_bits_; }
 
     /// LF(row) (bwt_invPsi): SA[LF(row)] = SA[row] - 1 modulo n + 1; LF(primary) = 0.
     uint64_t lf(uint64_t row) const { return ryfmt::lf(blocks_, primary_, l2_[1], row); }
@@ -105,6 +107,7 @@ private:
     uint64_t primary_ = 0;
     uint64_t l2_[3] = {0, 0, 0};
     uint32_t sa_intv_ = 0;
+    uint32_t sa_bits_ = 64;  ///< bits per SA sample (64: a version 1 .rysa)
 };
 
 inline uint64_t RyIndex::occ(uint64_t k, int c) const {
@@ -180,9 +183,12 @@ struct IndexBuildOptions {
 };
 
 /// The default SA sampling interval for a text of n symbols: the smallest power of 2 up to
-/// bwa's 32 that keeps the samples within 64 MiB. Small references (mitochondria, bacteria)
-/// get a dense SA, which makes every locate, and so the search's text mode, much cheaper.
+/// kAutoSaMaxInterval that keeps the packed samples within 64 MiB. Small references
+/// (mitochondria, bacteria) get a dense SA; large genomes get kAutoSaMaxInterval.
 uint32_t auto_sa_interval(uint64_t n);
+/// The sparsest interval auto_sa_interval() picks: 8 since the packed samples (.rysa version 2);
+/// 64-bit samples used 32. Each located row walks about this many LF steps.
+constexpr uint32_t kAutoSaMaxInterval = 8;
 
 void build_index(const std::string& fasta, const std::string& prefix, const IndexBuildOptions& opt);
 
@@ -190,5 +196,10 @@ void build_index(const std::string& fasta, const std::string& prefix, const Inde
 /// the 1-bit BWT, without rebuilding it; replaces an existing .ryhi. The result is identical
 /// to the .ryhi that build_index writes.
 void add_hi_plane(const std::string& prefix);
+
+/// Rewrites <prefix>.rysa with the given SA sampling interval (a power of 2), packed, with one LF
+/// walk over the 1-bit BWT, and records the interval in the .rybwt header; the result is the
+/// .rysa that build_index writes with -s sa_interval.
+void resample_sa(const std::string& prefix, uint32_t sa_interval);
 
 }  // namespace brewery
