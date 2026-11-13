@@ -669,6 +669,10 @@ void Engine::Impl::on_hit(Worker& w, const RyHit& h, int len, int max_diff, int 
             w.batch_rows[b] = h.row_mask ? w.rows[idx] : h.k + idx;
         }
         index.sa_batch(w.batch_rows, nb, w.batch_pos);
+        // The candidates of a batch lie anywhere in the reference: their .pac words are fetched
+        // together before the comparisons, instead of one cache miss at a time.
+        const int64_t span = static_cast<int64_t>(len) + h.n_del - h.n_ins;
+        for (size_t b = 0; b < nb; ++b) ref.prefetch_candidate(w.batch_pos[b], span);
         for (size_t b = 0; b < nb; ++b) {
             const uint64_t sa_pos = w.batch_pos[b];
             if (!verifier.verify(w.read.data(), w.packed, len, sa_pos, h.n_ins, h.n_del, gapped, max_diff, ry_max_diff,

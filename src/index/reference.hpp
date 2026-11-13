@@ -59,6 +59,18 @@ public:
         return off ? x << off | static_cast<uint64_t>(p[8]) >> (8 - off) : x;
     }
 
+    /// Prefetches the .pac bytes a candidate at text position sa_pos covering ref_len bases will
+    /// read (the forward span sa_to_fwd() gives; nothing for a hit across the F|rc(F) junction).
+    void prefetch_candidate(uint64_t sa_pos, int64_t ref_len) const {
+        const uint64_t l_pac = static_cast<uint64_t>(l_pac_);
+        int64_t beg = sa_pos < l_pac ? static_cast<int64_t>(sa_pos) : static_cast<int64_t>(2 * l_pac - sa_pos) - ref_len;
+        if (beg < 0) beg = 0;
+        const uint8_t* p = pac_ + (beg >> 2);
+        const uint8_t* e = pac_ + ((beg + ref_len) >> 2) + 1;
+        for (; p < e; p += 64) __builtin_prefetch(p);
+        __builtin_prefetch(e);
+    }
+
     /// Number of bases of [beg, beg+len) that fall in N holes recorded in .amb.
     /// Exact count (bwa's bns_cnt_ambi stops at the first hole; see spec §1.6).
     int64_t count_ambiguous(int64_t beg, int64_t len) const;

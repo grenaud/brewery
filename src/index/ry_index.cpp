@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <new>
 #include <vector>
@@ -54,14 +55,36 @@ bool file_exists(const std::string& path) {
     return stat(path.c_str(), &st) == 0;
 }
 
+/// A word array read from an index file: allocated with alloc_blocks() (2 MB aligned and offered
+/// to huge pages when large, as the search reads it at random) and not zero-filled first.
+class WordBuf {
+public:
+    void allocate(size_t n_words) {
+        p_.reset(alloc_blocks(std::max<size_t>(n_words, 1) * sizeof(uint64_t)));
+        n_ = n_words;
+    }
+    uint64_t* data() { return p_.get(); }
+    const uint64_t* data() const { return p_.get(); }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    uint64_t back() const { return p_.get()[n_ - 1]; }
+    uint64_t operator[](size_t i) const { return p_.get()[i]; }
+    const uint64_t* begin() const { return p_.get(); }
+    const uint64_t* end() const { return p_.get() + n_; }
+
+private:
+    std::unique_ptr<uint64_t, FreeDeleter> p_;
+    size_t n_ = 0;
+};
+
 }  // namespace
 
 struct RyIndex::Impl {
     ryfmt::BwtHeader header{};
     std::unique_ptr<uint64_t, FreeDeleter> blocks;  // alloc_blocks()
-    std::vector<uint64_t> sa;  // samples of sa_bits bits (ryfmt::sa_sample), then a zero word
+    WordBuf sa;  // samples of sa_bits bits (ryfmt::sa_sample), then a zero word
     uint32_t sa_bits = 64;
-    std::vector<uint64_t> hi;  // empty without a hi-plane
+    WordBuf hi;  // empty without a hi-plane
     uint64_t pac_hash = 0;     // the .ryhi's ryfmt::pac_hash() of its .pac
 
     void load_hi_plane(const std::string& path, const std::string& bwt_path);
@@ -88,7 +111,7 @@ void RyIndex::Impl::load_hi_plane(const std::string& path, const std::string& bw
     if (size != sizeof h + n_words * sizeof(uint64_t))
         fail("'%s' has %llu bytes, expected %llu (truncated or corrupt)", path.c_str(),
              static_cast<unsigned long long>(size), static_cast<unsigned long long>(sizeof h + n_words * sizeof(uint64_t)));
-    hi.resize(static_cast<size_t>(n_words));
+    hi.allocate(static_cast<size_t>(n_words));
     index_io::read_exact(f.get(), hi.data(), hi.size() * sizeof(uint64_t), path);
     uint64_t ones = 0;
     for (const uint64_t w : hi) ones += ryfmt::popcount64(w);
@@ -159,8 +182,10 @@ RyIndex::RyIndex(const std::string& prefix, bool load_hi_plane) {
         if (sh.n_sa != ryfmt::n_sa(sh.seq_len, sh.sa_intv) || size != expected_sa)
             fail("'%s' has %llu bytes, expected %llu (truncated or corrupt)", sa_path.c_str(),
                  static_cast<unsigned long long>(size), static_cast<unsigned long long>(expected_sa));
-        impl->sa.assign(static_cast<size_t>(file_words + (packed ? 0 : 1)), 0);
+        impl->sa.allocate(static_cast<size_t>(file_words + (packed ? 0 : 1)));
         index_io::read_exact(f.get(), impl->sa.data(), file_words * sizeof(uint64_t), sa_path);
+        if (!packed) impl->sa.data()[file_words] = 0;  // the zero word after the samples
+        else if (impl->sa.back() != 0) fail("'%s' is corrupt (no zero word after the samples)", sa_path.c_str());
         impl->sa_bits = bits;
         if (ryfmt::sa_sample(impl->sa.data(), bits, 0) != h.seq_len)
             fail("'%s' is corrupt (SA[0] is not n)", sa_path.c_str());
