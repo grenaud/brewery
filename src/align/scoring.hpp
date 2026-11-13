@@ -59,6 +59,10 @@ struct DamageProfile {
 
     double delta(int i, uint8_t read_base) const;
     int cost(int i, uint8_t read_base) const;
+    /// The distance from the molecule end that delta(i, b) evaluates the rate at, or kFlat when the
+    /// site's curve is Flat (rate = floor). Used by --damage auto to bin sites (damage_auto.hpp).
+    int dist(int i, uint8_t read_base) const;
+    static constexpr int kFlat = -1;
 };
 
 class DamageModel {
@@ -89,6 +93,8 @@ public:
     /// mates (ds) C->T Five, G->A Flat; ss mate 1 C->T Five, G->A Flat; ss mate 2 (the copy of the
     /// molecule read from its 3' end) C->T Flat, G->A Five.
     DamageProfile profile(DamageEnds ends, int len) const;
+    /// The same curves without a model (model = nullptr: only DamageProfile::dist may be used).
+    static DamageProfile curves(DamageEnds ends, int len, bool ss_library);
 
 private:
     bool positional_ = false;
@@ -109,6 +115,17 @@ inline double DamageProfile::delta(int i, uint8_t read_base) const {
         case DamageCurve::Ends: return model->rate_at(std::min(i, len - 1 - i));
     }
     return model->floor_rate();
+}
+
+inline int DamageProfile::dist(int i, uint8_t read_base) const {
+    const DamageCurve c = (read_base & 1) ? ct : ga;
+    switch (c) {
+        case DamageCurve::Flat: return kFlat;
+        case DamageCurve::Five: return i;
+        case DamageCurve::Three: return len - 1 - i;
+        case DamageCurve::Ends: return std::min(i, len - 1 - i);
+    }
+    return kFlat;
 }
 
 inline int DamageProfile::cost(int i, uint8_t read_base) const {

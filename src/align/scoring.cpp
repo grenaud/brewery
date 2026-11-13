@@ -73,13 +73,18 @@ int DamageModel::cost_of_rate(double r) const {
 }
 
 DamageProfile DamageModel::profile(DamageEnds ends, int len) const {
-    DamageProfile p;
+    DamageProfile p = curves(ends, len, ss_);
     p.model = this;
+    return p;
+}
+
+DamageProfile DamageModel::curves(DamageEnds ends, int len, bool ss) {
+    DamageProfile p;
     p.len = len;
     if (ends == DamageEnds::Both) {
-        p.ct = ss_ ? DamageCurve::Ends : DamageCurve::Five;
-        p.ga = ss_ ? DamageCurve::Flat : DamageCurve::Three;
-    } else if (ss_ && ends == DamageEnds::Mate2) {
+        p.ct = ss ? DamageCurve::Ends : DamageCurve::Five;
+        p.ga = ss ? DamageCurve::Flat : DamageCurve::Three;
+    } else if (ss && ends == DamageEnds::Mate2) {
         p.ct = DamageCurve::Flat;
         p.ga = DamageCurve::Five;
     } else {

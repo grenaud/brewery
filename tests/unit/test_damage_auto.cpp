@@ -1,9 +1,13 @@
-// --damage auto (align/damage_auto.hpp): the informative-read filter, the iteration logic on a fake
-// aligner with a known fixed point (convergence, wrap-around over a small input, fallback, the
-// iteration cap, --damage-est-max), Engine::restart_with_damage against a fresh engine (singles and
-// pairs), and the estimate on synthetic reads with a known constant rate (both rules, threads).
+// --damage auto / auto-const (align/damage_auto.hpp): the informative-read filter, the iteration
+// logic on a fake aligner with a known fixed point (convergence, wrap-around over a small input,
+// fallback, the iteration cap, --damage-est-max), Engine::restart_with_damage against a fresh engine
+// (singles and pairs, constant and positional), the estimate on synthetic reads with a known
+// constant rate (both rules, threads), the per-distance site counts from CIGAR + MD (against an
+// independent count in read orientation), the maximum-likelihood fit of the positional curve on
+// synthetic counts, and the positional estimate on synthetic reads with a known curve.
 #include "test.hpp"
 
+#include "align/banded.hpp"
 #include "align/damage_auto.hpp"
 #include "align/engine.hpp"
 #include "index/ry_index.hpp"
@@ -17,6 +21,7 @@
 #include <cmath>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -24,6 +29,13 @@ using namespace brewery;
 using brewery_test::TempDir;
 
 namespace {
+
+/// The options of --damage auto-const.
+DamageAutoOptions constant_auto() {
+    DamageAutoOptions o;
+    o.model = DamageAutoOptions::Model::Constant;
+    return o;
+}
 
 AlnResult informative_hit(int d, int m) {
     AlnResult a;
@@ -54,7 +66,8 @@ public:
             if (units[i].paired) results[i].r2 = results[i].r1;
         }
     }
-    void restart_with_damage(double delta) override {
+    void restart_with_damage(double delta, double decay, double) override {
+        if (decay != 0.0) throw std::logic_error("FakeAligner: constant model only");
         rate_ = delta;
         rates.push_back(delta);
     }
@@ -101,18 +114,19 @@ void check_chain(const DamageEstimate& e, double target, double slope, double to
     double at = 0.3;
     for (size_t i = 0; i < e.iterations.size(); ++i) {
         const DamageIteration& it = e.iterations[i];
-        CHECK_EQ(it.aligned_at, at);
+        CHECK_EQ(it.aligned_at.end, at);
+        CHECK_EQ(it.aligned_at.decay, 0.0);
         const double f = target + slope * (at - target);
         DamageCounts c;
         c.events = static_cast<uint64_t>(std::lround(1000.0 * f));
         c.sites = 1000;
-        CHECK_EQ(it.estimate, c.rate());
+        CHECK_EQ(it.estimate.end, c.rate());
         const bool last = i + 1 == e.iterations.size();
-        if (!last) CHECK(std::fabs(it.estimate - at) >= tol);
-        if (last && e.converged) CHECK(std::fabs(it.estimate - at) < tol);
-        at = it.estimate;
+        if (!last) CHECK(std::fabs(it.estimate.end - at) >= tol);
+        if (last && e.converged) CHECK(std::fabs(it.estimate.end - at) < tol);
+        at = it.estimate.end;
     }
-    if (!e.iterations.empty()) CHECK_EQ(e.delta, e.iterations.back().estimate);
+    if (!e.iterations.empty()) CHECK(e.params == e.iterations.back().estimate);
 }
 
 uint64_t count_units(const std::vector<std::vector<ReadUnit>>& buffered) {
@@ -124,7 +138,7 @@ uint64_t count_units(const std::vector<std::vector<ReadUnit>>& buffered) {
 }  // namespace
 
 TEST_CASE("align.damage_auto.informative_reads") {
-    DamageAutoOptions o;
+    DamageAutoOptions o = constant_auto();
     CHECK(damage_informative(informative_hit(3, 30), o));
     AlnResult a = informative_hit(3, 30);
     a.mapped = false;
@@ -177,7 +191,7 @@ TEST_CASE("align.damage_auto.fixed_point_iteration") {
     // F(x) = 0.1 + 0.5 (x - 0.1): 0.3 -> 0.2 -> 0.15 -> 0.125 -> 0.1125 -> 0.1063 (change < 0.01).
     FakeAligner fa(0.1, 0.5);
     Input in(100000, 3000);
-    DamageAutoOptions o;
+    DamageAutoOptions o = constant_auto();
     o.min_reads = 2000;
     o.chunk_units = 1000;
     std::vector<std::vector<ReadUnit>> buffered;
@@ -187,13 +201,13 @@ TEST_CASE("align.damage_auto.fixed_point_iteration") {
     CHECK(!e.input_ended);
     REQUIRE_EQ(e.iterations.size(), size_t{5});
     check_chain(e, 0.1, 0.5, o.tol);
-    CHECK(std::fabs(e.iterations[0].estimate - 0.2) < 1e-9);
+    CHECK(std::fabs(e.iterations[0].estimate.end - 0.2) < 1e-9);
     for (const DamageIteration& it : e.iterations) CHECK_EQ(it.counts.reads, uint64_t{2000});
-    CHECK(std::fabs(e.delta - 0.1) < 0.01);
+    CHECK(std::fabs(e.params.end - 0.1) < 0.01);
     // Restarted at the start rate and after every iteration but the last.
     REQUIRE_EQ(fa.rates.size(), size_t{5});
     CHECK_EQ(fa.rates[0], 0.3);
-    CHECK_EQ(fa.rates[4], e.iterations[3].estimate);
+    CHECK_EQ(fa.rates[4], e.iterations[3].estimate.end);
     // 10,000 units aligned once each, in input order; 4 batches pulled (12,000 units kept).
     CHECK_EQ(e.set_units, uint64_t{10000});
     CHECK_EQ(e.units_aligned, uint64_t{10000});
@@ -227,7 +241,7 @@ TEST_CASE("align.damage_auto.independent_of_batch_size") {
             for (const size_t batch : {size_t{3000}, size_t{777}, size_t{1000}, size_t{1}, size_t{100000}}) {
                 FakeAligner fa(0.1, 0.5, n * 2 / 3);  // the last third is uninformative
                 Input in(n, batch);
-                DamageAutoOptions o;
+                DamageAutoOptions o = constant_auto();
                 o.min_reads = 700;
                 o.chunk_units = 256;
                 o.max_units = max_units;
@@ -236,13 +250,13 @@ TEST_CASE("align.damage_auto.independent_of_batch_size") {
                 CHECK(!e.fallback);
                 if (ref_delta < 0.0) {
                     ref_chunks = fa.chunks;
-                    ref_delta = e.delta;
+                    ref_delta = e.params.end;
                     for (size_t k = 0; k + 1 < fa.chunks.size(); ++k)
                         CHECK(fa.chunks[k].second == o.chunk_units ||
                               fa.chunks[k].first + fa.chunks[k].second == std::min(n, max_units));
                 } else {
                     CHECK(fa.chunks == ref_chunks);
-                    CHECK_EQ(e.delta, ref_delta);
+                    CHECK_EQ(e.params.end, ref_delta);
                 }
                 // Every pulled unit is kept once, in input order.
                 uint64_t id = 0;
@@ -259,7 +273,7 @@ TEST_CASE("align.damage_auto.small_input_wraps_around") {
     // start; no unit is counted twice within one iteration.
     FakeAligner fa(0.05, 0.5);
     Input in(700, 256);
-    DamageAutoOptions o;
+    DamageAutoOptions o = constant_auto();
     o.min_reads = 500;
     o.chunk_units = 100;
     std::vector<std::vector<ReadUnit>> buffered;
@@ -277,7 +291,7 @@ TEST_CASE("align.damage_auto.small_input_wraps_around") {
 }
 
 TEST_CASE("align.damage_auto.fallback_and_limits") {
-    DamageAutoOptions o;
+    DamageAutoOptions o = constant_auto();
     o.min_reads = 500;
     o.chunk_units = 64;
     {
@@ -289,11 +303,12 @@ TEST_CASE("align.damage_auto.fallback_and_limits") {
         CHECK(e.fallback);
         CHECK(!e.converged);
         CHECK(e.iterations.empty());
-        CHECK_EQ(e.delta, o.fallback);
+        CHECK_EQ(e.params.end, o.start);
+        CHECK_EQ(e.params.decay, 0.0);
         CHECK_EQ(e.partial.reads, uint64_t{300});
         CHECK_EQ(fa.aligned.size(), size_t{1000});  // one pass only
         CHECK_EQ(count_units(buffered), uint64_t{1000});
-        CHECK(e.summary().find("fallback rate 0.3000") != std::string::npos);
+        CHECK(e.summary().find("--damage auto-const: fallback rate 0.3000") != std::string::npos);
     }
     {
         // Empty input.
@@ -604,15 +619,13 @@ TEST_CASE("align.damage_auto.restart_equals_a_fresh_engine") {
     CHECK_EQ(warm.stats().mapped, fresh.stats().mapped);
     CHECK_EQ(warm.stats().isize_batches, fresh.stats().isize_batches);
 
-    // Not under the positional model or --bwa-compat.
-    AlnOptions pos = constant_options(0.3);
-    pos.damage_decay = 0.1;
-    Engine p(g.prefix, pos);
-    CHECK_THROWS_AS(p.restart_with_damage(0.1), Error);
+    // Not with --bwa-compat (no damage model), neither model. (Restarts from and to the positional
+    // model: restart_positional_equals_a_fresh_engine.)
     AlnOptions compat = constant_options(0.3);
     compat.bwa_compat = true;
     Engine c(g.prefix, compat);
     CHECK_THROWS_AS(c.restart_with_damage(0.1), Error);
+    CHECK_THROWS_AS(c.restart_with_damage(0.3, 0.1, 0.1), Error);
     CHECK_THROWS_AS(warm.restart_with_damage(1.0), Error);
     set_log_level(saved);
 }
@@ -623,7 +636,7 @@ TEST_CASE("align.damage_auto.estimates_a_known_rate") {
     // alone is biased low (it drops the most damaged reads).
     const SynthGenome& g = genome();
     for (const double truth : {0.05, 0.15}) {
-        DamageAutoOptions o;
+        DamageAutoOptions o = constant_auto();
         o.enabled = true;
         o.min_reads = 600;
         o.chunk_units = 500;
@@ -643,8 +656,8 @@ TEST_CASE("align.damage_auto.estimates_a_known_rate") {
                 buffered);
             CHECK(d.converged);
             CHECK(d.iterations.size() >= 2);
-            CHECK(std::fabs(d.delta - truth) < 0.005);  // 0.0502, 0.1507
-            est[threads == 4] = d.delta;
+            CHECK(std::fabs(d.params.end - truth) < 0.005);  // 0.0502, 0.1507
+            est[threads == 4] = d.params.end;
         }
         CHECK_EQ(est[0], est[1]);
 
@@ -661,7 +674,517 @@ TEST_CASE("align.damage_auto.estimates_a_known_rate") {
                 return true;
             },
             buffered);
-        CHECK(a.delta <= est[0]);
-        if (truth >= 0.15) CHECK(a.delta < truth - 0.03);  // 0.0488, 0.1063
+        CHECK(a.params.end <= est[0]);
+        if (truth >= 0.15) CHECK(a.params.end < truth - 0.03);  // 0.0488, 0.1063
     }
+}
+
+TEST_CASE("align.damage_auto.restart_positional_equals_a_fresh_engine") {
+    // Restarts between the constant and the positional model give the records of a fresh engine
+    // built with the same options (singles and pairs).
+    const SynthGenome& g = genome();
+    const LogLevel saved = log_level();
+    set_log_level(LogLevel::Warning);
+    const auto batches = split(synth_units(g, 900, 0.15, 21, 3), 300);
+    const auto positional = [](double end, double decay, double floor, int threads) {
+        AlnOptions o = constant_options(end, threads);
+        o.damage_decay = decay;
+        o.damage_floor = floor;
+        return o;
+    };
+    const auto same_records = [&](Engine& x_engine, Engine& y_engine) {
+        for (const auto& b : batches) {
+            std::vector<UnitResult> x, y;
+            x_engine.align_batch(b, x);
+            y_engine.align_batch(b, y);
+            REQUIRE_EQ(x.size(), y.size());
+            for (size_t i = 0; i < x.size(); ++i) {
+                check_same(x[i].r1, y[i].r1);
+                CHECK(x[i].r1.cigar == y[i].r1.cigar);
+                if (b[i].paired) check_same(x[i].r2, y[i].r2);
+                CHECK_EQ(x[i].pair.proper, y[i].pair.proper);
+            }
+        }
+    };
+    Engine warm(g.prefix, constant_options(0.3, 2));
+    std::vector<UnitResult> r;
+    for (const auto& b : batches) warm.align_batch(b, r);
+    warm.restart_with_damage(0.25, 0.3, 0.015);
+    Engine fresh(g.prefix, positional(0.25, 0.3, 0.015, 2));
+    same_records(warm, fresh);
+    CHECK_EQ(warm.stats().mapped, fresh.stats().mapped);
+    // Positional -> positional (another floor), and back to the constant model.
+    warm.restart_with_damage(0.4, 0.5, 0.002);
+    Engine fresh2(g.prefix, positional(0.4, 0.5, 0.002, 1));
+    same_records(warm, fresh2);
+    warm.restart_with_damage(0.08);
+    Engine fresh3(g.prefix, constant_options(0.08, 3));
+    same_records(warm, fresh3);
+    // The positional parameters matter: a different floor changes some records.
+    Engine other(g.prefix, positional(0.25, 0.3, 0.1, 2));
+    warm.restart_with_damage(0.25, 0.3, 0.015);
+    size_t differ = 0;
+    for (const auto& b : batches) {
+        std::vector<UnitResult> x, y;
+        warm.align_batch(b, x);
+        other.align_batch(b, y);
+        for (size_t i = 0; i < x.size(); ++i)
+            differ += x[i].r1.mapped != y[i].r1.mapped || x[i].r1.pos != y[i].r1.pos || x[i].r1.mapq != y[i].r1.mapq;
+    }
+    CHECK(differ > 0);
+    CHECK_THROWS_AS(warm.restart_with_damage(0.3, 1.5, 0.1), Error);
+    CHECK_THROWS_AS(warm.restart_with_damage(0.3, 0.1, 1.0), Error);
+    set_log_level(saved);
+}
+
+// ---- per-distance site counts ----------------------------------------------------------------------
+
+namespace {
+
+std::vector<uint8_t> codes(const std::string& s) {
+    std::vector<uint8_t> c(s.size());
+    for (size_t i = 0; i < s.size(); ++i) c[i] = dna::nt4(s[i]);
+    return c;
+}
+
+uint32_t op(uint32_t n, int code) { return bam_cigar_gen(n, code); }
+
+/// The alignment of `read` (as sequenced) to the forward-strand reference `ref` from its first base,
+/// CIGAR in reference order; MD written by compute_md_nm, as the engine writes it.
+AlnResult aln_of(const std::string& ref, const std::string& read, bool reverse, const std::vector<uint32_t>& cigar) {
+    AlnResult a = informative_hit(0, 1);
+    a.reverse = reverse;
+    a.cigar = cigar;
+    const std::vector<uint8_t> q = codes(reverse ? dna::reverse_complement_copy(read) : read), r = codes(ref);
+    compute_md_nm(cigar, q.data(), static_cast<int>(q.size()), r.data(), a.md, a.nm);
+    return a;
+}
+
+Read read_of(const std::string& seq, ReadKind kind, uint8_t lone_mate = 0) {
+    Read r;
+    r.name = "r";
+    r.seq = seq;
+    r.kind = kind;
+    r.lone_mate = lone_mate;
+    return r;
+}
+
+/// The bins counted independently, in read orientation: the reference and the CIGAR turned to the
+/// read's strand, sites classified there, distances from the table of DESIGN §5.6.
+DamageCounts expected_bins(const std::string& ref, const Read& read, bool reverse, std::vector<uint32_t> cigar, bool ss) {
+    const std::string r = reverse ? dna::reverse_complement_copy(ref) : ref;
+    if (reverse) std::reverse(cigar.begin(), cigar.end());
+    if (cigar.empty()) cigar.push_back(op(static_cast<uint32_t>(read.seq.size()), BAM_CMATCH));
+    const int len = static_cast<int>(read.seq.size());
+    const bool mate1 = read.kind == ReadKind::Mate1 || (read.kind == ReadKind::Single && read.lone_mate == 1);
+    const bool mate2 = read.kind == ReadKind::Mate2 || (read.kind == ReadKind::Single && read.lone_mate == 2);
+    DamageCounts c;
+    c.bin_sites.assign(DamageCounts::kBins, 0);
+    c.bin_events.assign(DamageCounts::kBins, 0);
+    constexpr int kFlat = -1;
+    int i = 0;
+    size_t j = 0;
+    for (const uint32_t o : cigar) {
+        const int n = static_cast<int>(bam_cigar_oplen(o));
+        switch (bam_cigar_op(o)) {
+            case BAM_CMATCH:
+                for (int k = 0; k < n; ++k, ++i, ++j) {
+                    const char rb = r[j], qb = read.seq[static_cast<size_t>(i)];
+                    const bool ct = rb == 'C' && (qb == 'C' || qb == 'T');
+                    const bool ga = rb == 'G' && (qb == 'G' || qb == 'A');
+                    if (!ct && !ga) continue;
+                    int dist;
+                    if (!mate1 && !mate2) dist = ct ? (ss ? std::min(i, len - 1 - i) : i) : (ss ? kFlat : len - 1 - i);
+                    else if (mate2 && ss) dist = ct ? kFlat : i;
+                    else dist = ct ? i : kFlat;
+                    const size_t bin = dist == kFlat ? DamageCounts::kFlatBin : static_cast<size_t>(dist);
+                    ++c.bin_sites[bin];
+                    c.bin_events[bin] += (ct && qb == 'T') || (ga && qb == 'A');
+                }
+                break;
+            case BAM_CINS:
+            case BAM_CSOFT_CLIP: i += n; break;
+            case BAM_CDEL: j += static_cast<size_t>(n); break;
+            default: break;
+        }
+    }
+    return c;
+}
+
+DamageCounts counted(const AlnResult& a, const Read& read, bool ss) {
+    DamageCounts c;
+    add_damage_sites(a, read, DamageModel::curves(damage_ends_of(read), static_cast<int>(read.seq.size()), ss), c);
+    return c;
+}
+
+using Bins = std::vector<std::tuple<size_t, uint64_t, uint64_t>>;
+constexpr size_t kFlatBin = DamageCounts::kFlatBin;
+
+/// (bin, events, sites) of the non-empty bins.
+Bins nonempty(const DamageCounts& c) {
+    Bins v;
+    for (size_t b = 0; b < c.bin_sites.size(); ++b)
+        if (c.bin_sites[b]) v.emplace_back(b, c.bin_events[b], c.bin_sites[b]);
+    return v;
+}
+
+}  // namespace
+
+TEST_CASE("align.damage_auto.counts_sites_by_distance") {
+    // Forward strand, merged read (ds): ref CGCGTA, read TACGTA: C->T at 0 (dist 0), G->A at 1
+    // (dist L-1-1 = 4), C at 2 (dist 2), G at 3 (dist L-1-3 = 2).
+    {
+        const AlnResult a = aln_of("CGCGTA", "TACGTA", false, {});
+        CHECK_EQ(a.md, "0C0G4");
+        CHECK(nonempty(counted(a, read_of("TACGTA", ReadKind::Merged), false)) == (Bins{{0, 1, 1}, {2, 0, 2}, {4, 1, 1}}));
+    }
+    // Reverse strand: ref ACGTTC, forward read ATGTTT, sequenced AAACAT. In read orientation the
+    // reference is GAACGT: G->A at 0 (dist 5), C at 3 (dist 3), G->A at 4 (dist 1).
+    {
+        const AlnResult a = aln_of("ACGTTC", "AAACAT", true, {op(6, BAM_CMATCH)});
+        CHECK(nonempty(counted(a, read_of("AAACAT", ReadKind::Merged), false)) == (Bins{{1, 1, 1}, {3, 0, 1}, {5, 1, 1}}));
+    }
+    // Soft clip, insertion, deletion: 2S3M1I2M1D3M on ref CGAGCTCAG, forward read ACTAAGGTCAA.
+    // Sites (read position: type, event): 2 C->T yes, 3 G->A yes, 6 G->A no, 7 C->T yes, 8 C->T no,
+    // 10 G->A yes; the clipped bases and the inserted G are not sites.
+    {
+        const std::vector<uint32_t> cig = {op(2, BAM_CSOFT_CLIP), op(3, BAM_CMATCH), op(1, BAM_CINS), op(2, BAM_CMATCH),
+                                           op(1, BAM_CDEL),       op(3, BAM_CMATCH)};
+        const std::string ref = "CGAGCTCAG", rd = "ACTAAGGTCAA";
+        const AlnResult a = aln_of(ref, rd, false, cig);
+        CHECK_EQ(a.md, "0C0G2C0^T2G0");
+        // merged ds: C->T at dist i, G->A at dist 10 - i.
+        CHECK(nonempty(counted(a, read_of(rd, ReadKind::Merged), false)) ==
+              (Bins{{0, 1, 1}, {2, 1, 1}, {4, 0, 1}, {7, 2, 2}, {8, 0, 1}}));
+        // merged ss: C->T at min(i, 10 - i), G->A flat.
+        CHECK(nonempty(counted(a, read_of(rd, ReadKind::Merged), true)) == (Bins{{2, 1, 2}, {3, 1, 1}, {kFlatBin, 2, 3}}));
+        // mate 1 (ds or ss), lone mate 1 and ds mate 2: C->T from the 5' end, G->A flat.
+        const Bins mate = {{2, 1, 1}, {7, 1, 1}, {8, 0, 1}, {kFlatBin, 2, 3}};
+        CHECK(nonempty(counted(a, read_of(rd, ReadKind::Mate1), false)) == mate);
+        CHECK(nonempty(counted(a, read_of(rd, ReadKind::Mate1), true)) == mate);
+        CHECK(nonempty(counted(a, read_of(rd, ReadKind::Single, 1), false)) == mate);
+        CHECK(nonempty(counted(a, read_of(rd, ReadKind::Mate2), false)) == mate);
+        // ss mate 2 (and lone mate 2): G->A from its 5' end, C->T flat.
+        const Bins ss2 = {{3, 1, 1}, {6, 0, 1}, {10, 1, 1}, {kFlatBin, 2, 3}};
+        CHECK(nonempty(counted(a, read_of(rd, ReadKind::Mate2), true)) == ss2);
+        CHECK(nonempty(counted(a, read_of(rd, ReadKind::Single, 2), true)) == ss2);
+        // A trimmed or plain single-end read is a both-ends read.
+        Read t = read_of(rd, ReadKind::Single);
+        t.trimmed = true;
+        CHECK(nonempty(counted(a, t, false)) == nonempty(counted(a, read_of(rd, ReadKind::Merged), false)));
+        // The same alignment on the reverse strand: read positions mirror, bases complement.
+        const std::string rrd = dna::reverse_complement_copy(rd);
+        const AlnResult ar = aln_of(ref, rrd, true, cig);
+        CHECK_EQ(ar.md, a.md);
+        CHECK(counted(ar, read_of(rrd, ReadKind::Merged), false).bin_sites ==
+              expected_bins(ref, read_of(rrd, ReadKind::Merged), true, cig, false).bin_sites);
+        // Malformed: MD longer or shorter than the CIGAR, a base where the CIGAR has a deletion,
+        // a CIGAR shorter than the read.
+        AlnResult bad = a;
+        bad.md = "0C0G2C0^T2G1";
+        CHECK_THROWS_AS(counted(bad, read_of(rd, ReadKind::Merged), false), std::logic_error);
+        bad.md = "0C0G2C0^T2";
+        CHECK_THROWS_AS(counted(bad, read_of(rd, ReadKind::Merged), false), std::logic_error);
+        bad.md = "0C0G2C1T2G0";
+        CHECK_THROWS_AS(counted(bad, read_of(rd, ReadKind::Merged), false), std::logic_error);
+        bad = a;
+        bad.cigar.back() = op(2, BAM_CMATCH);
+        CHECK_THROWS_AS(counted(bad, read_of(rd, ReadKind::Merged), false), std::logic_error);
+    }
+    // A read N and a reference N are not sites: ref CNGCCG, read TCGNCA: C->T at 0 (dist 0), ref N
+    // at 1, G at 2 (dist 3), read N at 3, C at 4 (dist 4), G->A at 5 (dist 0).
+    {
+        const AlnResult a = aln_of("CNGCCG", "TCGNCA", false, {});
+        CHECK(nonempty(counted(a, read_of("TCGNCA", ReadKind::Merged), false)) == (Bins{{0, 2, 2}, {3, 0, 1}, {4, 0, 1}}));
+    }
+
+    // Random gapped alignments on both strands, every read kind, ds and ss: the counts equal the
+    // independent count in read orientation.
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    const auto base = [&] { return "ACGT"[rng() & 3]; };
+    const auto other = [&](char b) {
+        char c;
+        do c = base();
+        while (c == b);
+        return c;
+    };
+    for (int t = 0; t < 400; ++t) {
+        std::vector<uint32_t> cig;
+        if (rng() % 3 == 0) cig.push_back(op(1 + rng() % 5, BAM_CSOFT_CLIP));
+        const int n_m = 1 + static_cast<int>(rng() % 4);
+        for (int k = 0; k < n_m; ++k) {
+            if (k > 0) cig.push_back(op(1 + rng() % 2, (rng() & 1) ? BAM_CINS : BAM_CDEL));
+            cig.push_back(op(3 + rng() % 15, BAM_CMATCH));
+        }
+        if (rng() % 3 == 0) cig.push_back(op(1 + rng() % 5, BAM_CSOFT_CLIP));
+        std::string ref, fwd;
+        for (const uint32_t o : cig) {
+            const uint32_t n = bam_cigar_oplen(o);
+            for (uint32_t k = 0; k < n; ++k) {
+                if (bam_cigar_op(o) == BAM_CMATCH) {
+                    const char b = rng() % 50 == 0 ? 'N' : base();
+                    const double x = u(rng);
+                    char q = b == 'N' ? base() : b;
+                    if (b == 'C' && x < 0.3) q = 'T';
+                    else if (b == 'G' && x < 0.3) q = 'A';
+                    else if (x > 0.94 && b != 'N') q = other(b);
+                    else if (x > 0.92) q = 'N';
+                    ref += b;
+                    fwd += q;
+                } else if (bam_cigar_op(o) == BAM_CDEL) {
+                    ref += base();
+                } else {
+                    fwd += base();
+                }
+            }
+        }
+        const bool reverse = rng() & 1;
+        const std::string rd = reverse ? dna::reverse_complement_copy(fwd) : fwd;
+        const AlnResult a = aln_of(ref, rd, reverse, cig);
+        for (const bool ss : {false, true})
+            for (const auto& [kind, lone] : {std::pair<ReadKind, uint8_t>{ReadKind::Merged, 0}, {ReadKind::Single, 0},
+                                             {ReadKind::Single, 1}, {ReadKind::Single, 2}, {ReadKind::Mate1, 0},
+                                             {ReadKind::Mate2, 0}}) {
+                const Read r = read_of(rd, kind, lone);
+                const DamageCounts got = counted(a, r, ss), want = expected_bins(ref, r, reverse, cig, ss);
+                CHECK(got.bin_sites == want.bin_sites);
+                CHECK(got.bin_events == want.bin_events);
+            }
+    }
+}
+
+// ---- the fit -------------------------------------------------------------------------------------------
+
+namespace {
+
+/// Binned counts of `n_reads` merged reads of 35-90 bp drawn from the curve p (each base C or G with
+/// probability 1/4). ds: C->T at dist i, G->A at dist L-1-i; ss: C->T at min(i, L-1-i), G->A sites
+/// flat at the floor.
+DamageCounts simulate_bins(const DamageParams& p, int n_reads, bool ss, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    DamageCounts c;
+    c.bin_sites.assign(DamageCounts::kBins, 0);
+    c.bin_events.assign(DamageCounts::kBins, 0);
+    for (int r = 0; r < n_reads; ++r) {
+        const int len = 35 + static_cast<int>(rng() % 56);
+        for (int i = 0; i < len; ++i) {
+            const unsigned b = rng() & 3;
+            if (b == 1) {  // C
+                const int d = ss ? std::min(i, len - 1 - i) : i;
+                ++c.bin_sites[static_cast<size_t>(d)];
+                c.bin_events[static_cast<size_t>(d)] += u(rng) < p.rate(d);
+            } else if (b == 2) {  // G
+                if (ss) {
+                    ++c.bin_sites[DamageCounts::kFlatBin];
+                    c.bin_events[DamageCounts::kFlatBin] += u(rng) < p.floor;
+                } else {
+                    const int d = len - 1 - i;
+                    ++c.bin_sites[static_cast<size_t>(d)];
+                    c.bin_events[static_cast<size_t>(d)] += u(rng) < p.rate(d);
+                }
+            }
+        }
+    }
+    return c;
+}
+
+}  // namespace
+
+TEST_CASE("align.damage_auto.fit_recovers_the_curve") {
+    // Expected counts (no sampling noise): the fit recovers the parameters to the four decimals
+    // of its result, the decay exactly (on the grid).
+    for (const DamageParams& truth : {DamageParams{0.30, 0.35, 0.01}, DamageParams{0.45, 0.2, 0.03},
+                                      DamageParams{0.1, 0.6, 0.002}, DamageParams{0.2, 0.05, 0.0},
+                                      DamageParams{0.6, 0.9, 0.005}}) {
+        std::vector<uint64_t> sites(DamageCounts::kBins, 0), events(DamageCounts::kBins, 0);
+        for (int d = 0; d < 150; ++d) {
+            sites[static_cast<size_t>(d)] = 1000000;
+            events[static_cast<size_t>(d)] = static_cast<uint64_t>(std::llround(1e6 * truth.rate(d)));
+        }
+        sites[DamageCounts::kFlatBin] = 3000000;
+        events[DamageCounts::kFlatBin] = static_cast<uint64_t>(std::llround(3e6 * truth.floor));
+        DamageParams p;
+        REQUIRE(fit_damage_curve(sites, events, p));
+        CHECK(std::fabs(p.end - truth.end) <= 1e-4 + 1e-12);
+        CHECK(std::fabs(p.floor - truth.floor) <= 1e-4 + 1e-12);
+        CHECK(std::fabs(p.decay - truth.decay) < 1e-12);
+        // Results are on the four-decimal grid (what the log prints).
+        CHECK_EQ(p.end, std::round(p.end * 1e4) / 1e4);
+        CHECK_EQ(p.floor, std::round(p.floor * 1e4) / 1e4);
+        CHECK_EQ(p.decay, std::round(p.decay * 1e4) / 1e4);
+    }
+    // Sampled reads (ds and ss), 5,000 and 20,000 reads.
+    for (const bool ss : {false, true}) {
+        const DamageParams truth{0.3, 0.35, 0.01};
+        for (const int n : {5000, 20000}) {
+            const DamageCounts c = simulate_bins(truth, n, ss, 7 + static_cast<uint32_t>(n));
+            DamageParams p;
+            REQUIRE(fit_damage_curve(c.bin_sites, c.bin_events, p));
+            const double k = n == 5000 ? 2.0 : 1.0;  // the error shrinks with sqrt(n)
+            CHECK(std::fabs(p.end - truth.end) < 0.03 * k);
+            CHECK(std::fabs(p.decay - truth.decay) < 0.06 * k);
+            CHECK(std::fabs(p.floor - truth.floor) < 0.0015 * k);
+        }
+    }
+    // A flat curve: end = floor.
+    {
+        const DamageCounts c = simulate_bins(DamageParams{0.02, 0.3, 0.02}, 5000, false, 3);
+        DamageParams p;
+        REQUIRE(fit_damage_curve(c.bin_sites, c.bin_events, p));
+        CHECK(std::fabs(p.floor - 0.02) < 0.002);
+        CHECK(std::fabs(p.end - 0.02) < 0.005);
+        CHECK(p.end >= p.floor);
+    }
+    // No events at all: zero rates. No sites: no fit.
+    {
+        std::vector<uint64_t> sites(DamageCounts::kBins, 10), events(DamageCounts::kBins, 0);
+        DamageParams p{0.5, 0.5, 0.5};
+        REQUIRE(fit_damage_curve(sites, events, p));
+        CHECK_EQ(p.end, 0.0);
+        CHECK_EQ(p.floor, 0.0);
+        CHECK(p.decay > 0.0);
+        std::fill(sites.begin(), sites.end(), 0);
+        CHECK(!fit_damage_curve(sites, events, p));
+        CHECK_EQ(p.end, 0.0);
+    }
+    // Only flat sites (e.g. every read a mate and G->A only): the floor; the end is not below it.
+    {
+        std::vector<uint64_t> sites(DamageCounts::kBins, 0), events(DamageCounts::kBins, 0);
+        sites[DamageCounts::kFlatBin] = 10000;
+        events[DamageCounts::kFlatBin] = 123;
+        DamageParams p;
+        REQUIRE(fit_damage_curve(sites, events, p));
+        CHECK_EQ(p.floor, 0.0123);
+        CHECK(p.end >= p.floor);
+    }
+    // Convergence: the curve within tol everywhere, the floor within tol / 10.
+    DamageAutoOptions o;
+    CHECK(o.converged(DamageParams{0.3, 0.3, 0.01}, DamageParams{0.305, 0.3, 0.0105}));
+    CHECK(!o.converged(DamageParams{0.3, 0.3, 0.01}, DamageParams{0.315, 0.3, 0.01}));  // end
+    CHECK(!o.converged(DamageParams{0.3, 0.3, 0.01}, DamageParams{0.3, 0.3, 0.0115}));  // floor
+    CHECK(!o.converged(DamageParams{0.3, 0.3, 0.01}, DamageParams{0.3, 0.15, 0.01}));   // decay: f(2) moves 0.06
+    CHECK(o.converged(DamageParams{0.3, 0.3, 0.01}, DamageParams{0.3, 0.31, 0.01}));    // f moves < 0.002
+    o.model = DamageAutoOptions::Model::Constant;
+    CHECK(o.converged(DamageParams{0.3, 0.0, 0.0}, DamageParams{0.309, 0.0, 0.0}));
+    CHECK(!o.converged(DamageParams{0.3, 0.0, 0.0}, DamageParams{0.311, 0.0, 0.0}));
+}
+
+// ---- the positional estimate on the engine ------------------------------------------------------------
+
+namespace {
+
+/// Positional damage in read orientation (ds: C->T at f(i), G->A at f(L-1-i)), plus an occasional
+/// other substitution.
+std::string damage_positional(std::string s, const DamageParams& p, std::mt19937& rng) {
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    const int len = static_cast<int>(s.size());
+    for (int i = 0; i < len; ++i) {
+        char& c = s[static_cast<size_t>(i)];
+        const double x = u(rng);
+        if (c == 'C' && x < p.rate(i)) c = 'T';
+        else if (c == 'G' && x < p.rate(len - 1 - i)) c = 'A';
+        else if (u(rng) < 0.002) c = c == 'A' ? 'C' : 'A';
+    }
+    return s;
+}
+
+/// n merged reads of 35-90 bp (both strands, one in 10 random) with positional damage `p`.
+std::vector<ReadUnit> synth_positional_units(const SynthGenome& g, size_t n, const DamageParams& p, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<ReadUnit> units;
+    for (size_t i = 0; i < n; ++i) {
+        ReadUnit u;
+        u.id = i;
+        const size_t len = 35 + rng() % 56;
+        std::string s;
+        if (i % 10 == 9) {
+            s = random_dna(rng, len);
+        } else {
+            s = g.seq.substr(rng() % (g.seq.size() - len), len);
+            if (rng() & 1) s = dna::reverse_complement_copy(s);
+            s = damage_positional(s, p, rng);
+        }
+        u.r1 = synth_read("p" + std::to_string(seed) + "_" + std::to_string(i), s, ReadKind::Merged);
+        units.push_back(std::move(u));
+    }
+    return units;
+}
+
+}  // namespace
+
+TEST_CASE("align.damage_auto.estimates_a_positional_model") {
+    // Synthetic merged reads with the positional damage of bench/sim_adna.py's defaults (0.3 at the
+    // end, decay 0.35, floor 0.01): --damage auto converges near the truth from the default model,
+    // with the same estimate on 1 and 4 threads. The site counts of the engine's alignments (CIGAR +
+    // MD of the printed primaries) agree with their YD and damageable-site counts.
+    const SynthGenome& g = genome();
+    const DamageParams truth{0.3, 0.35, 0.01};
+    const LogLevel saved = log_level();
+    set_log_level(LogLevel::Warning);
+    DamageParams est[2];
+    for (const int threads : {1, 4}) {
+        std::vector<std::vector<ReadUnit>> src = split(synth_positional_units(g, 12000, truth, 31), 1500);
+        size_t next = 0;
+        AlnOptions opt = constant_options(0.3, threads);
+        opt.damage_decay = 0.1;
+        opt.damage_floor = 0.1;
+        Engine e(g.prefix, opt);
+        DamageAutoOptions o;
+        o.enabled = true;
+        o.min_reads = 3000;
+        o.chunk_units = 1000;
+        std::vector<std::vector<ReadUnit>> buffered;
+        const DamageEstimate d = estimate_damage(
+            e, o,
+            [&](std::vector<ReadUnit>& b) {
+                if (next == src.size()) return false;
+                b = std::move(src[next++]);
+                return true;
+            },
+            buffered);
+        CHECK(!d.fallback);
+        CHECK(d.converged);
+        CHECK(d.iterations.size() >= 2);
+        CHECK(d.iterations[0].aligned_at == (DamageParams{0.3, 0.1, 0.1}));
+        CHECK(std::fabs(d.params.end - truth.end) < 0.04);
+        CHECK(std::fabs(d.params.decay - truth.decay) < 0.1);
+        CHECK(std::fabs(d.params.floor - truth.floor) < 0.003);
+        CHECK(d.summary().find("--damage auto: " + damage_params_string(d.params) + " (converged after") !=
+              std::string::npos);
+        est[threads == 4] = d.params;  // 0.2992 / 0.3400 / 0.0106 in 2 iterations
+    }
+    CHECK(est[0] == est[1]);
+
+    // The binned counts of every informative primary equal its YD and damageable sites.
+    {
+        const std::vector<ReadUnit> units = synth_positional_units(g, 3000, truth, 32);
+        AlnOptions opt = constant_options(0.3, 2);
+        opt.damage_decay = 0.35;
+        opt.damage_floor = 0.01;
+        Engine e(g.prefix, opt);
+        std::vector<UnitResult> res;
+        e.align_batch(units, res);
+        DamageAutoOptions o;
+        size_t n_checked = 0;
+        for (size_t i = 0; i < units.size(); ++i) {
+            const AlnResult& a = res[i].r1;
+            if (!damage_informative(a, o)) continue;
+            CHECK(!a.md.empty());
+            DamageCounts c;
+            REQUIRE(c.add(a, units[i].r1, o));
+            uint64_t s = 0, ev = 0;
+            for (size_t b = 0; b < DamageCounts::kBins; ++b) {
+                s += c.bin_sites[b];
+                ev += c.bin_events[b];
+            }
+            CHECK_EQ(s, static_cast<uint64_t>(a.n_damageable));
+            CHECK_EQ(ev, static_cast<uint64_t>(a.n_damage));
+            CHECK_EQ(c.sites, s);
+            ++n_checked;
+        }
+        CHECK(n_checked > 2000);
+    }
+    set_log_level(saved);
 }

@@ -108,18 +108,26 @@ bwa aln's generic settings (`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
   Damage events are scored by position and rule (b) uses the Poisson-binomial tail of the aligned C/G
   sites. The defaults were calibrated on simulated data with high interior damage (docs/CALIBRATION.md
   §7); `--damage-decay 0` gives the constant model (one rate `--damage` everywhere, the default before
-  2026-11-11). `--damage auto` estimates that constant rate from the input (docs/DESIGN.md §5.7): reads
-  are aligned at a provisional 0.3, the rate is set to the damage events per aligned C/G site of unique
-  reads with MAPQ ≥ 25, and this is repeated on the next reads until it changes by less than
-  `--damage-tol` (0.01); then every read, including the first ones (kept in memory, so stdin works), is
-  aligned with that one rate. The estimate is logged and written to `@PG DS`; with too few informative
-  reads (`--damage-est-min`, 2000 per iteration) the rate stays 0.3 with a warning. Not with `--bwa-compat`
-  or `--damage-decay > 0`.
-  Measured on simulated chr1/hg38 (docs/STATUS.md §6.11): the estimate is within 0.008 of the true mean
-  rate after 3 iterations; on undamaged data it maps far fewer decoys than the default (hg38 vi_none
-  MAPQ ≥ 25: 586 vs 2,402), on damaged data it places fewer reads than the positional default (hg38
-  -675 of 186,011, more wrong at MAPQ ≥ 25: 78 vs 29) since one mean rate underweights terminal damage;
-  0.73x bwa's CPU on hg38 (default 0.62x).
+  2026-11-11).
+  **`--damage auto`** estimates the positional model (`--damage`, `--damage-decay`, `--damage-floor`)
+  from the input (docs/DESIGN.md §5.7): reads are aligned with the default model, the C→T/G→A events of
+  unique reads with MAPQ ≥ 25 are counted by distance from the molecule end (from CIGAR + MD, with the
+  read type's curves and `--ss-library`), the curve is fitted by maximum likelihood, and this is repeated
+  on the next reads until the curve changes by less than `--damage-tol` (0.01) and the floor by less than
+  a tenth of it; then every read, including the first ones (kept in memory, so stdin works), is aligned
+  with the estimate. The estimate is logged and written to `@PG DS` as options (`--damage E
+  --damage-decay D --damage-floor F`; a run with them gives the same records); with too few informative
+  reads (`--damage-est-min`, 10,000 per iteration) the default model is kept with a warning. On simulated
+  chr21 sets it recovers the true curve (e.g. 0.3011 / 0.345 / 0.0109 for a simulated 0.30 / 0.35 / 0.01,
+  0.011 with sequencing errors) in 2-3
+  iterations and places the most reads at MAPQ ≥ 25, with 2.6-11x fewer contaminants than the default.
+  **`--damage auto-const`** (what `--damage auto` was until 2026-11-13) estimates one constant rate
+  instead (events per aligned C/G site, `--damage-est-min` 2,000). Measured on simulated chr1/hg38
+  (docs/STATUS.md §6.11): within 0.008 of the true mean rate after 3 iterations; on undamaged data it maps
+  far fewer decoys than the default (hg38 vi_none MAPQ ≥ 25: 586 vs 2,402), on damaged data it places
+  fewer reads than the positional default (hg38 -675 of 186,011, more wrong at MAPQ ≥ 25: 78 vs 29) since
+  one mean rate underweights terminal damage; 0.73x bwa's CPU on hg38 (default 0.62x). Neither works with
+  `--bwa-compat`; `--damage auto` cannot be combined with `--damage-decay` / `--damage-floor`.
   `--bwa-compat` scores damage like any mismatch, to reproduce bwa's hits. The `YD:i` tag counts the
   substitutions explained by damage. `--dmg-fnr`, `--dmg-min-len`, `--dmg-min-info`, `--dmg-alpha` and
   `--dmg-mapq` calibrate the damage acceptance rule; they are off by default, and docs/CALIBRATION.md

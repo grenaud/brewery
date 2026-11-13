@@ -1,5 +1,6 @@
 #include "align/engine.hpp"
 
+#include "align/damage_auto.hpp"
 #include "align/banded.hpp"
 #include "align/refine.hpp"
 #include "align/ry_search.hpp"
@@ -539,10 +540,7 @@ void Engine::Impl::align_read(Worker& w, const Read& read, AlnResult& out, MateS
     w.rng = Rng(read_seed(read));
     // The molecule ends the read covers (DESIGN §5.6): merged, trimmed and plain single-end reads
     // both, mates and lone mates only their own 5' end.
-    DamageEnds ends = DamageEnds::Both;
-    if (read.kind == ReadKind::Mate1 || (read.kind == ReadKind::Single && read.lone_mate == 1)) ends = DamageEnds::Mate1;
-    if (read.kind == ReadKind::Mate2 || (read.kind == ReadKind::Single && read.lone_mate == 2)) ends = DamageEnds::Mate2;
-    const DamageRule damage = damage_rule(w, len, full_len, ends);
+    const DamageRule damage = damage_rule(w, len, full_len, damage_ends_of(read));
     if (mate) mate->damage = damage;
 
     SearchControl ctl;
@@ -1258,20 +1256,23 @@ void Engine::log_summary() const {
     }
 }
 
-void Engine::restart_with_damage(double delta) {
+void Engine::restart_with_damage(double delta_end, double decay, double floor) {
     Impl& im = *impl_;
     if (im.opt.bwa_compat) fail("--damage auto cannot be combined with --bwa-compat");
-    if (im.damage_model.positional() || im.opt.damage_decay > 0.0)
-        fail("a damage rate can only be re-set under the constant model (--damage-decay 0)");
-    if (!(delta >= 0.0 && delta < 1.0)) fail("damage rate %g is not in [0, 1)", delta);
-    // Everything Impl's constructor derives from opt.damage, in the same order.
-    im.opt.damage = delta;
+    if (!(delta_end >= 0.0 && delta_end < 1.0)) fail("damage rate %g is not in [0, 1)", delta_end);
+    if (!(decay >= 0.0 && decay <= 1.0)) fail("damage decay %g is not in [0, 1]", decay);
+    if (decay > 0.0 && !(floor >= 0.0 && floor < 1.0)) fail("damage floor %g is not in [0, 1)", floor);
+    // Everything Impl's constructor derives from opt.damage, opt.damage_decay and opt.damage_floor,
+    // in the same order. The constant model leaves the floor as it is (it does not use it).
+    im.opt.damage = delta_end;
+    im.opt.damage_decay = decay;
+    if (decay > 0.0) im.opt.damage_floor = floor;
     im.scoring = ScoringParams::from_options(im.opt);
     im.verifier.set_params(verify_params(im.opt, im.scoring));
     im.budget = DamageBudget(im.opt.damage, rule_b_fnr(im.opt), 512);
     im.damage_model = DamageModel::from_options(im.opt, im.scoring);
     im.sw_matrix = rescue_score_matrix(static_cast<int>(std::lround(3.0 * im.scoring.s_dmg / std::max(1, im.scoring.s_mm))));
-    // The search parameters do not depend on the damage rate (search_params), so the workers'
+    // The search parameters do not depend on the damage model (search_params), so the workers'
     // searchers stay valid; their statistics and the pair state start over.
     for (auto& w : im.workers) w->stats = EngineStats{};
     im.isize_last = InsertSizeEstimate{};
@@ -1279,7 +1280,9 @@ void Engine::restart_with_damage(double delta) {
     im.isize_prev = InsertSizeModel{};
 }
 
-void Aligner::restart_with_damage(double) { throw std::logic_error("this aligner cannot change its damage rate"); }
+void Aligner::restart_with_damage(double, double, double) {
+    throw std::logic_error("this aligner cannot change its damage model");
+}
 
 std::unique_ptr<Aligner> make_aligner(const std::string& prefix, const AlnOptions& opt) {
     return std::make_unique<Engine>(prefix, opt);

@@ -341,17 +341,69 @@ above (the same code path and output as before the positional model existed). Wi
   `--damage-floor` without `--damage-decay`, and the three options with `--bwa-compat`, log a
   warning that they are ignored; the two cheap rejection bounds above. Speed is in STATUS.md.
 
-### 5.7 Estimated constant rate (`--damage auto`, 2026-11-12)
+### 5.7 Estimated damage model (`--damage auto`, `--damage auto-const`; 2026-11-12, positional 2026-11-13)
 
-`--damage auto` aligns with the constant model (§5, `--damage-decay 0`) at a rate δ estimated from the
-input itself (`src/align/damage_auto.{hpp,cpp}`; the driver is `cli/aln_cmd.cpp`).
+`--damage auto` aligns with the positional model (§5.6) at parameters (δ_end, λ, floor) estimated from
+the input itself; `--damage auto-const` aligns with the constant model (§5, `--damage-decay 0`) at a rate
+δ estimated from the input (this was `--damage auto` until 2026-11-13). Code:
+`src/align/damage_auto.{hpp,cpp}`; the driver is `cli/aln_cmd.cpp`. Why the positional estimate: on
+real libraries the C→T/G→A rate is 0.2-0.4 at the molecule ends and 0.005-0.03 inside, so one constant
+rate underweights the ends, while the positional default (0.3 / 0.1 / 0.1) has an interior rate far above
+that of most libraries and lets contaminant reads align through interior C→T/G→A.
 
-* **Estimator.** δ̂ = Σd / Σm over the primaries of *informative* reads: mapped, unique (XT:U, X0 = 1),
-  MAPQ ≥ `--damage-est-mapq` (25), not placed by the mate rescue (XT:M); d = damage events (YD), m =
-  damageable sites (ref C read as C/T, ref G read as G/A; `AlnResult::n_damageable`). Both mates of a
+* **Informative alignments** (both modes). The primaries of reads that are mapped, unique (XT:U,
+  X0 = 1), MAPQ ≥ `--damage-est-mapq` (25) and not placed by the mate rescue (XT:M). Both mates of a
   pair count. `--damage-est-rule ab` (default) takes alignments accepted by rule (a) or (b);
-  `--damage-est-rule a` only rule (a). Rule (a) truncates d at D − n_other and is biased low when δ is
-  high (synthetic constant-rate reads, `align.damage_auto.estimates_a_known_rate`: truth 0.15 →
+  `--damage-est-rule a` only rule (a). A damageable site is an aligned reference C read as C/T or G
+  read as G/A; a damage event is one whose read base differs (T, A).
+* **Positional estimator (`--damage auto`).** Every damageable site of an informative alignment is
+  counted, in read orientation, in the bin of its distance x from the molecule end where its
+  substitution type is raised, exactly as the read's `DamageProfile` evaluates its rate
+  (`DamageProfile::dist`: a site whose read base is C/T is a C→T site, A/G a G→A site; merged and
+  single reads ds: C→T x = i, G→A x = L−1−i; `--ss-library`: C→T x = min(i, L−1−i), G→A flat; mates:
+  C→T x = i, G→A flat; ss mate 2: G→A x = i, C→T flat; the table of §5.6). Bins x = 0 .. 1023 (longer
+  distances in the last) and one flat bin (rate = floor). The reference base of each aligned read base
+  comes from the primary's CIGAR and MD (forward reference orientation: a reverse-strand alignment's
+  forward query position q is read position L−1−q, both bases complemented), the read bases from the
+  read; positions are on the read as sequenced (the CIGAR includes the `-q` clip, so a trimmed read
+  keeps the curves of its full length, as in §5.6). Sites at a reference or read N are skipped. MD is
+  filled for every printed primary (`Engine::Impl::report()` and `moved_alignment()` call
+  `Verifier::fill_md` before `set_alignment`), which is the path the estimation reads; the unit test
+  `align.damage_auto.estimates_a_positional_model` checks, for every informative engine alignment, that
+  the binned sites and events add up to its damageable sites and YD. The fit maximises the binomial
+  log-likelihood
+
+      ℓ(δ_end, λ, floor) = Σ_bins e_b log f(x_b) + (n_b − e_b) log(1 − f(x_b)),
+      f(x) = floor + (δ_end − floor)(1 − λ)^x  (floor for the flat bin),
+
+  with 0 ≤ floor ≤ δ_end ≤ 0.95 and λ on the grid 0.005, 0.010, ..., 0.950 (`fit_damage_curve`). For a
+  fixed λ, f is linear in (δ_end, floor) and the binomial log-likelihood is concave in f, so ℓ is concave
+  in (δ_end, floor) and coordinate ascent finds its maximum: the floor starts at the event rate of the
+  interior sites (x ≥ 25 or flat; all sites if there are fewer than 500 of them); then, alternately, the
+  best (λ, δ_end) for that floor (every grid λ, δ_end by golden-section search) and the best floor for
+  that (λ, δ_end) (golden-section search), in the coordinates (floor, δ_end − floor) so that a floor that
+  starts too high can come down without first lowering δ_end, until the floor moves by less than 1e-9.
+  δ_end and floor are rounded to four decimals, λ is on the grid; the result is the double that
+  `--damage E --damage-decay D --damage-floor F` with the printed values gives. Every site enters the
+  likelihood at its own x (not only bins x < 25 plus an interior bin), so the floor is not biased by the
+  tail of a slowly decaying curve. A fit takes about 0.13 s.
+  * Recovery (`align.damage_auto.fit_recovers_the_curve`): expected counts from (0.30, 0.35, 0.01),
+    (0.45, 0.2, 0.03), (0.1, 0.6, 0.002), (0.2, 0.05, 0) and (0.6, 0.9, 0.005) give the parameters back to
+    1e-4 (λ exactly); counts sampled from 5,000 / 20,000 reads (ds and ss) are within the test's
+    tolerances; a flat curve gives δ_end = floor; no events gives 0 / 0.
+  * Sampling error (merged reads of the chr21 length distribution, 40 replicates; truth 0.30 / 0.35 /
+    0.01): RMSE of δ_end 0.0188 / 0.0127 / 0.0095 / 0.0044 / 0.0040, λ 0.021 / 0.012 / 0.009 / 0.006 /
+    0.004, floor 0.0006 / 0.0005 / 0.0003 / 0.0003 / 0.0002 at 1,000 / 2,000 / 5,000 / 10,000 / 20,000
+    reads; two independent fits pass the convergence test below in 8% / 33% / 54% / 95% / 95% of the
+    pairs (truth 0.25 / 0.5 / 0.02: 10% / 28% / 49% / 77% / 87%). Hence the larger default
+    `--damage-est-min` of `--damage auto` (10,000; `--damage auto-const`: 2,000).
+  * **Single-stranded libraries.** The model gives G→A sites of ss reads the floor, the same rate as
+    interior C→T. A library without any G→A excess (as `bench/sim_adna.py --library ss` simulates: no
+    G→A at all, interior C→T 0.01) therefore gets the site-weighted compromise: on the chr21 ss set the
+    fit of the true bins is 0.2753 / 0.29 / 0.0039 for a simulated 0.30 / 0.35 / 0.01 (C→T only).
+* **Constant estimator (`--damage auto-const`).** δ̂ = Σd / Σm over the informative alignments (d = YD,
+  m = damageable sites, `AlnResult::n_damageable`). Rule (a) truncates d at D − n_other and is biased low
+  when δ is high (synthetic constant-rate reads, `align.damage_auto.estimates_a_known_rate`: truth 0.15 →
   0.1063 with (a), 0.1507 with (a)+(b); truth 0.05 → 0.0488 / 0.0502). With (b) the acceptance itself
   depends on δ (d ≤ d_max(m) at the current rate), which is why the estimate is iterated to a fixed point.
   Gargammel check (review 2026-11-12, chr1_m15000, truth = Σ(CT+GA events) / Σ(C+G sites) of the
@@ -359,43 +411,100 @@ input itself (`src/align/damage_auto.{hpp,cpp}`; the driver is `cli/aln_cmd.cpp`
   0.0811 / 0.0725; vi_extreme 0.1366 → 0.1392 / 0.1097; vi_ssextreme 0.1357 (C→T 0.271, G→A 0) →
   0.1363 / 0.1074. (a)+(b) is within +0.003 of the truth (sequencing errors add a little); (a) alone is
   biased low by up to 0.027, so `ab` stays the default.
-* **Iteration.** Start at 0.3; align the next sub-chunks (4096 units) of the input at the current rate
-  until ≥ `--damage-est-min` (2000) informative reads have been seen at it; their δ̂ (rounded to four
-  decimals, capped at 0.95) is the new rate (`Aligner::restart_with_damage`). Converged when
-  |δ̂ − rate it was aligned at| < `--damage-tol` (0.01). The units used are the first
-  `--damage-est-max` (1,000,000) of the input; if an iteration needs more, they are walked again from the
-  start (a small input converges on all of its reads), never counting a unit twice in one iteration.
-  At most 20 iterations (then the last estimate, with a warning). If a whole pass at one rate has too few
-  informative reads before any iteration completed, the rate falls back to 0.3 with a warning.
-* **One rate for every read.** The input may be a stream (stdin, fd), so every batch read during the
-  estimation is kept in memory; then the engine is restarted with the final rate (scoring, verifier
-  scores, damage budget, rescue matrix; the insert-size model and the statistics are reset) and all
-  batches are aligned from the first, with their original boundaries. The output therefore equals a
-  plain run with `--damage <estimate> --damage-decay 0` (cli.damage_auto checks this for single reads,
-  pairs, stdin, `--batch-size`). The estimate depends only on the input and the options (sub-chunks
-  at fixed positions of the estimation set, which may span input batches; integer sums), not on `-t`
-  nor on `--batch-size`. (Before the review fix the sub-chunks stopped at every batch end, so the
-  iteration boundaries and the estimate changed with `--batch-size`: vi_dhigh 0.0811 / 0.0806 / 0.0779
-  at 262144 / 5000 / 1000; now 0.0811 at all of them; `align.damage_auto.independent_of_batch_size`.)
-* **Reporting.** Each iteration is logged (rate aligned at, informative reads, events / sites, estimate),
-  then the result (converged or not, units, informative reads); the same summary goes to `@PG DS`.
-* **Restrictions.** `--bwa-compat` (no damage model) and `--damage-decay > 0` are errors;
-  `--damage-floor` / `--ss-library` are ignored with a warning, as under `--damage-decay 0`.
+* **Iteration.** Start from the default model (`--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`;
+  auto-const: 0.3); align the next sub-chunks (4096 units) of the input at the current parameters until
+  ≥ `--damage-est-min` informative reads (default 10,000 for auto, 2,000 for auto-const) have been seen at
+  them; their estimate is the new setting (`Aligner::restart_with_damage(δ_end, λ, floor)`, λ = 0 for
+  the constant model). Converged when the estimate is within the tolerance of the parameters its reads
+  were aligned with (`DamageAutoOptions::converged`): auto-const |δ̂ − δ| < `--damage-tol` (0.01); auto
+  max_x |f̂(x) − f(x)| < `--damage-tol` over x = 0 .. 1023 (x = 0 is the end rate, large x the floor; the
+  curve, not the parameters, since different (δ_end, λ) can give nearly the same curve) **and**
+  |floor̂ − floor| < `--damage-tol` / 10. The floor gets the tighter tolerance because it applies to most
+  sites (every site past the first few bases) and its typical values (0.005-0.03) are of the order of
+  `--damage-tol` itself: a 0.01 change at floor 0.01 doubles the rate and moves the cost of an interior
+  event by 3 phred units. With 10,000 informative reads its sampling error is about 0.0003 (above), so
+  0.001 is reachable. The units used are the first `--damage-est-max` (1,000,000) of the input; if an
+  iteration needs more, they are walked again from the start (a small input converges on all of its
+  reads), never counting a unit twice in one iteration. At most 20 iterations (then the last estimate,
+  with a warning). If a whole pass at one setting has too few informative reads before any iteration
+  completed, the provisional parameters are kept, with a warning.
+* **One model for every read.** The input may be a stream (stdin, fd), so every batch read during the
+  estimation is kept in memory; then the engine is restarted with the final parameters (scoring,
+  verifier scores, damage budget, damage model, rescue matrix; the insert-size model and the statistics
+  are reset) and all batches are aligned from the first, with their original boundaries. The output
+  therefore equals a plain run with `--damage E --damage-decay D --damage-floor F` (auto-const:
+  `--damage E --damage-decay 0`) at the printed estimate (`cli.damage_auto` checks this for merged
+  reads, pairs, ss reads, stdin, `--batch-size`, both modes; `align.damage_auto.restart_*` checks the
+  restarted engine against fresh engines for both models and between them). The estimate depends only on
+  the input and the options (sub-chunks at fixed positions of the estimation set, which may span input
+  batches; integer counts; a deterministic fit), not on `-t` nor on `--batch-size`. (Before the review fix
+  of 2026-11-12 the sub-chunks stopped at every batch end, so the iteration boundaries and the estimate
+  changed with `--batch-size`: vi_dhigh 0.0811 / 0.0806 / 0.0779 at 262144 / 5000 / 1000; now 0.0811 at
+  all of them; `align.damage_auto.independent_of_batch_size`.)
+* **Reporting.** Each iteration is logged (parameters aligned at, informative reads, events / sites, for
+  auto also the interior events / sites, the estimate); `-v 4` adds the events / sites of bins x < 25.
+  Then the result (converged or not, units, informative reads) is logged and written to `@PG DS`, the
+  parameters as options: `--damage auto: --damage E --damage-decay D --damage-floor F (converged after
+  ...)`, `--damage auto-const: rate E (...)`.
+* **Restrictions.** `--bwa-compat` (no damage model) is an error for both. `--damage auto` estimates
+  `--damage-decay` and `--damage-floor`, so giving either is an error; `--ss-library` selects the ss
+  curves. `--damage auto-const` with `--damage-decay > 0` is an error; `--damage-floor` / `--ss-library`
+  are ignored with a warning, as under `--damage-decay 0`.
 * **Cost.** The estimation aligns about iterations × (min reads / informative fraction) extra units
-  (chr1_m15000 sets: 3 iterations, 23k extra units for 15k reads); for real libraries of millions of
-  reads this is a few percent. Lower rates also align more slowly (chr1_m15000 vi_dhigh, -t 8:
-  32.6 s CPU at 0.0811 vs 20.5 s at 0.3). Fallback (no informative reads) costs a whole extra pass over
-  the estimation set (chr1 vi_dhigh 300k units, forced fallback: 767 s vs 375 s CPU; peak RSS 928 vs
-  871 MB with all 300k units buffered). Quick accuracy on chr1_m15000 (6,855 endogenous reads, start
-  ±5 bp; default positional / auto / constant 0.3): correct q25 vi_none 5,622 / 5,688 / 5,582, vi_dhigh
-  5,585 / 5,578 / 5,526, vi_extreme 5,532 / 5,498 / 5,479; wrong q25 0-1 / 0-5 / 0; decoys q25 vi_none
-  230 / 33 / 399, vi_extreme 229 / 228 / 438. Full chr1/hg38 comparison: STATUS.md §6.11 (row S4-auto
-  of STEPS.md).
-* **Decoy bias (hg38, 2026-11-12).** On a library with 55% bacterial/random molecules, roughly 5% of the
-  informative reads are decoys whose C/T, G/A mismatches count as damage: mixed-input estimates
-  0.0832 / 0.1448 (dhigh / extreme) against 0.0772 / 0.1343 from the endogenous reads alone and a truth
-  of 0.0790 / 0.1371. Within `--damage-tol`; a cap on the non-damage mismatches of an informative read
-  would remove it (not done).
+  (auto-const on the chr1_m15000 sets: 3 iterations, 23k extra units for 15k reads); for real libraries of
+  millions of reads this is a few percent. Lower rates also align more slowly (chr1_m15000 vi_dhigh,
+  -t 8: 32.6 s CPU at 0.0811 vs 20.5 s at 0.3). Fallback (no informative reads) costs a whole extra pass
+  over the estimation set (chr1 vi_dhigh 300k units, forced fallback: 767 s vs 375 s CPU; peak RSS 928
+  vs 871 MB with all 300k units buffered).
+* **chr21 check (2026-11-13).** The first 50,000 reads of each of three `bench/sim_adna.py` chr21 sets of
+  `bench/run_baseline.sh` (`work/baseline/chr21_n200000*`: 34,975 endogenous merged reads, 15,025
+  bacterial or random; index built with this binary, `-t 4`, `bench/eval_sam.py`, start ±10 bp). The
+  "truth fit" is `fit_damage_curve` on the true damage bins of the endogenous reads without indels (read
+  against the reference at the simulated locus, so sequencing errors and SNPs are included):
+
+  | set (simulated curve) | truth fit | `--damage auto` | iterations | auto-const |
+  |---|---|---|---:|---:|
+  | ds (0.30, decay factor 0.65 = λ 0.35, floor 0.01) | 0.3038 / 0.35 / 0.0108 | 0.3011 / 0.345 / 0.0109 | 2 | 0.0272 |
+  | heavydmg ds (not recorded) | 0.5024 / 0.25 / 0.0310 | 0.5048 / 0.25 / 0.0310 | 3 | 0.0667 |
+  | ss (C→T 0.30 / 0.35 / 0.01 from both ends, no G→A) | 0.2753 / 0.29 / 0.0039 | 0.2790 / 0.295 / 0.0043 | 2 | 0.0229 |
+
+  In all three the records of `--damage auto` equal those of a plain run with the printed parameters.
+  Speed and accuracy (CPU s = user + sys of the whole run; endogenous correct, wrong and contaminants
+  mapped at MAPQ ≥ 25; default = 0.3 / 0.1 / 0.1; "estimate" = the plain run at the auto estimate, i.e.
+  the alignment without the estimation's cost):
+
+  | set | mode | CPU s | correct (all) | correct q25 | wrong q25 | contaminants q25 |
+  |---|---|---:|---:|---:|---:|---:|
+  | ds | default | 11.1 | 31,153 | 28,148 | 9 | 160 |
+  | | auto-const | 13.2 | 31,106 | 28,357 | 6 | 7 |
+  | | auto | 20.1 | 31,142 | **28,375** | 5 | 15 |
+  | | estimate | 11.7 | 31,142 | 28,375 | 5 | 15 |
+  | heavydmg | default | 12.5 | 31,030 | 28,060 | 9 | 175 |
+  | | auto-const | 27.5 | 30,909 | 28,004 | 22 | 39 |
+  | | auto | 32.8 | 30,993 | **28,119** | 11 | 68 |
+  | | estimate | 15.0 | 30,993 | 28,119 | 11 | 68 |
+  | ss | default | 12.1 | 31,177 | 28,167 | 8 | 136 |
+  | | auto-const | 16.1 | 31,128 | 28,381 | 6 | 8 |
+  | | auto | 19.7 | 31,182 | **28,422** | 7 | 12 |
+  | | estimate | 11.3 | 31,182 | 28,422 | 7 | 12 |
+
+  `--damage auto` places the most endogenous reads at MAPQ ≥ 25 on every set, with 2.6-11x fewer
+  contaminants than the default (whose floor 0.1 is 3-10x the simulated interior rate) and fewer wrong reads
+  than auto-const on heavy damage. auto-const maps the fewest contaminants (its one low rate makes every
+  terminal C→T expensive) but loses damaged reads (heavydmg: 115 fewer correct, twice the wrong ones).
+  On these small inputs the estimation is a large share of the CPU (8-18 s for 41,000-62,000 units
+  aligned at intermediate parameters: 2-3 iterations of 10,000 informative reads); on a library of
+  millions of reads it is a few percent. Wall times on the shared machine were too noisy to report.
+* **auto-const on chr1 / hg38 (2026-11-12).** Quick accuracy on chr1_m15000 (6,855 endogenous reads,
+  start ±5 bp; default positional / auto-const / constant 0.3): correct q25 vi_none 5,622 / 5,688 /
+  5,582, vi_dhigh 5,585 / 5,578 / 5,526, vi_extreme 5,532 / 5,498 / 5,479; wrong q25 0-1 / 0-5 / 0; decoys
+  q25 vi_none 230 / 33 / 399, vi_extreme 229 / 228 / 438. Full chr1/hg38 comparison: STATUS.md §6.11
+  (row S4-auto of STEPS.md, measured as `--damage auto` before the rename).
+* **Decoy bias (auto-const, hg38, 2026-11-12).** On a library with 55% bacterial/random molecules,
+  roughly 5% of the informative reads are decoys whose C/T, G/A mismatches count as damage: mixed-input
+  estimates 0.0832 / 0.1448 (dhigh / extreme) against 0.0772 / 0.1343 from the endogenous reads alone and
+  a truth of 0.0790 / 0.1371. Within `--damage-tol`; a cap on the non-damage mismatches of an informative
+  read would remove it (not done). The positional estimate has the same exposure, mostly in its floor.
 
 ## 6. Hit selection, MAPQ and tags
 
