@@ -1,31 +1,62 @@
-// --damage auto: a constant damage rate estimated from the input itself (DESIGN §5.7).
+// --damage auto and --damage auto-const: damage parameters estimated from the input itself
+// (DESIGN §5.7).
 //
-// The rate delta of the constant model (P(ref C reads as T), equally G as A) is estimated as
+// Informative alignments. The primaries of informative reads: mapped, unique (XT:U, X0 = 1),
+// MAPQ >= min_mapq, not placed by the mate rescue, and (with Rule::A) accepted by bwa's rule (a).
+// A damageable site is an aligned reference C read as C/T or G read as G/A (in read orientation:
+// a C->T site if the read base is C/T, a G->A site if it is G/A); a damage event is such a site
+// whose read base differs (T, A).
+//
+// --damage auto-const (Model::Constant) estimates the rate delta of the constant model,
 //     delta_hat = sum(d) / sum(m)
-// over the primaries of informative reads: mapped, unique (XT:U, X0 = 1), MAPQ >= min_mapq, not
-// placed by the mate rescue, and (with Rule::A) accepted by bwa's rule (a); d = damage events
-// (YD), m = damageable sites (aligned reference C read as C/T, G read as G/A).
+// over the informative alignments (d = damage events, YD; m = damageable sites).
 //
-// The alignments themselves depend on delta (rule (b) accepts more damage at a higher rate, and
-// damage costs -10 log10 delta), so the estimate is a fixed point: starting from `start`, the
-// next units are aligned at the current rate until at least `min_reads` informative reads have
-// been seen at it; their delta_hat becomes the new rate (rounded to kResolution). The estimation
-// has converged when a new rate differs from the one its reads were aligned with by less than
-// `tol`. The units used are the estimation set, the first min(max_units, input) units: when an
-// iteration needs more, the set is walked again from its start (so a small input still converges,
-// on all of its reads). Without convergence after max_iterations, the last rate is used; when a
-// whole pass over the set at one rate has fewer than min_reads informative reads and no iteration
-// has completed, the rate falls back to `fallback`.
+// --damage auto (Model::Positional) estimates the positional model of DESIGN §5.6,
+//     f(dist) = floor + (end - floor) * (1 - decay)^dist,
+// dist being the distance from the molecule end where the site's substitution type is raised,
+// as the read's DamageProfile defines it (merged reads ds: C->T from the 5' end, G->A from the
+// 3' end; --ss-library: C->T from both ends, G->A flat; mates: C->T from their own 5' end, G->A
+// flat; ss mate 2: G->A from its 5' end, C->T flat). Every damageable site of an informative
+// alignment is counted in the bin of its dist (0 .. kMaxDist-1; longer distances in the last
+// bin) or, on a flat curve, in the flat bin (rate floor). The read's reference bases come from the
+// alignment's CIGAR and MD (forward reference orientation; reverse-strand alignments are mapped
+// to read position L-1-q and complemented), the read bases from the read itself (DamageProfile
+// positions are on the read as sequenced: -q trimming clips bases, not the molecule).
+// (end, decay, floor) is the maximum of the binomial log-likelihood
+//     sum over bins b of  e_b log f_b + (n_b - e_b) log(1 - f_b)
+// (n_b sites, e_b events; f_b = f(dist_b), floor for the flat bin), with 0 <= floor <= end <= 0.95
+// and decay on the grid 0.005, 0.010, ..., 0.950 (fit_damage_curve). For a fixed decay the
+// log-likelihood is concave in (end, floor) (f is linear in them, the binomial log-likelihood is
+// concave in f), so it is maximised by coordinate ascent: floor starts from the interior sites
+// (dist >= kInteriorDist or flat; all sites if there are fewer than kMinInteriorSites of them),
+// then, alternately, the best (decay, end) for that floor (every grid decay, end by golden-section
+// search) and the best floor for that (decay, end) (golden-section search), until the floor stops
+// changing. end and floor are rounded to four decimals, as the constant estimate.
+//
+// The alignments themselves depend on the parameters (rule (b) accepts more damage at a higher
+// rate, damage costs -10 log10 rate), so the estimate is a fixed point: starting from the
+// provisional parameters (the default positional model 0.3 / 0.1 / 0.1; constant: 0.3), the next
+// units are aligned at the current parameters until at least reads() informative reads have
+// been seen at them; their estimate becomes the new parameters. Converged when the estimate is
+// within the tolerance of the parameters its reads were aligned with (constant: |delta change| <
+// tol; positional: the largest change of f(dist) over all dist < tol and |floor change| < tol/10;
+// DamageAutoOptions::converged). The units used are the estimation set, the first min(max_units,
+// input) units: when an iteration needs more, the set is walked again from its start (so a small
+// input still converges, on all of its reads). Without convergence after max_iterations, the last
+// estimate is used; when a whole pass over the set at one setting has fewer than reads()
+// informative reads and no iteration has completed, the provisional parameters are used.
 //
 // Units are pulled from the input in its own batches, which are all kept (the input may be a
-// stream): the caller re-aligns them with the final rate, after Aligner::restart_with_damage, so
-// that every read of the output is aligned with that one rate and the output equals a run with
-// --damage <rate> --damage-decay 0 (same batches). The estimate depends only on the input and the
-// options (sub-chunks at fixed positions of the estimation set, which may span input batches;
-// integer sums), not on the number of threads nor on the batch size.
+// stream): the caller re-aligns them with the final parameters, after Aligner::restart_with_damage,
+// so that every read of the output is aligned with them and the output equals a run with
+// --damage E --damage-decay D --damage-floor F (constant: --damage E --damage-decay 0), same
+// batches. The estimate depends only on the input and the options (sub-chunks at fixed positions
+// of the estimation set, which may span input batches; integer counts; a deterministic fit), not
+// on the number of threads nor on the batch size.
 #pragma once
 
 #include "align/aligner.hpp"
+#include "align/scoring.hpp"
 #include "align/types.hpp"
 #include "io/read.hpp"
 
@@ -36,19 +67,41 @@
 
 namespace brewery {
 
+/// Parameters of the damage model: the constant model (decay 0; `end` everywhere, floor unused) or
+/// the positional model f(dist) = floor + (end - floor) (1 - decay)^dist.
+struct DamageParams {
+    double end = 0.3;
+    double decay = 0.0;
+    double floor = 0.0;
+
+    bool positional() const { return decay > 0.0; }
+    /// f(dist) as DamageModel::rate computes it (end everywhere under the constant model).
+    double rate(int dist) const;
+    bool operator==(const DamageParams& o) const { return end == o.end && decay == o.decay && floor == o.floor; }
+};
+
 struct DamageAutoOptions {
     /// Which alignments are informative: A = only those bwa's rule (a) accepts (d + other
     /// differences within bwa's budget), AB = also those only the damage rule (b) accepts.
     enum class Rule { A, AB };
+    /// What is estimated: the constant rate (--damage auto-const) or the positional model (--damage auto).
+    enum class Model { Constant, Positional };
 
-    bool enabled = false;               ///< --damage auto
+    bool enabled = false;               ///< --damage auto or auto-const
+    Model model = Model::Positional;
+    bool ss_library = false;            ///< --ss-library: the curves of the positional model
     double tol = 0.01;                  ///< --damage-tol
     uint64_t max_units = 1000000;       ///< --damage-est-max: read units used for the estimate at most
-    uint64_t min_reads = 2000;          ///< --damage-est-min: informative reads per iteration
+    /// --damage-est-min: informative reads per iteration; 0 = the model's default (reads()).
+    uint64_t min_reads = 0;
     int min_mapq = 25;                  ///< --damage-est-mapq
     Rule rule = Rule::AB;               ///< --damage-est-rule
-    double start = 0.3;                 ///< provisional rate of the first iteration
-    double fallback = 0.3;              ///< rate used when no iteration completes
+    /// Provisional parameters of the first iteration, also used when no iteration completes:
+    /// the default model of `brewery aln` (AlnOptions: --damage 0.3 --damage-decay 0.1
+    /// --damage-floor 0.1; the constant model: 0.3).
+    double start = 0.3;
+    double start_decay = 0.1;
+    double start_floor = 0.1;
     /// Units aligned at a time between checks (at fixed positions of the estimation set, across
     /// input batches; fixed so that the estimate depends on neither the thread count nor the
     /// batch size).
@@ -59,35 +112,86 @@ struct DamageAutoOptions {
     static constexpr double kScale = 10000.0;    ///< estimates are rounded to 1 / kScale (four decimals)
     static constexpr double kResolution = 1e-4;  ///< = 1 / kScale
     static constexpr double kMaxRate = 0.95;     ///< ... and capped here
+    /// The floor's tolerance is tol * kFloorTolFactor (DESIGN §5.7: the floor applies to most sites).
+    static constexpr double kFloorTolFactor = 0.1;
+
+    /// The default of min_reads: the positional fit needs more reads than the constant rate for the
+    /// same tolerance (DESIGN §5.7: with 2,000 reads its sampling error is about the default tol).
+    static constexpr uint64_t kMinReadsConstant = 2000;
+    static constexpr uint64_t kMinReadsPositional = 10000;
+
+    bool positional() const { return model == Model::Positional; }
+    /// Informative reads per iteration: min_reads, or the model's default.
+    uint64_t reads() const { return min_reads ? min_reads : positional() ? kMinReadsPositional : kMinReadsConstant; }
+    /// The provisional parameters (start*, decay 0 under the constant model).
+    DamageParams initial() const;
+    /// Whether `estimate`, from reads aligned with `aligned_at`, ends the iteration (file comment).
+    bool converged(const DamageParams& aligned_at, const DamageParams& estimate) const;
 };
 
-/// Event and site sums of informative alignments.
+/// Event and site counts of informative alignments.
 struct DamageCounts {
-    uint64_t reads = 0;   ///< informative alignments (a pair contributes up to two)
-    uint64_t events = 0;  ///< sum of d
-    uint64_t sites = 0;   ///< sum of m
+    /// Distance bins of the positional estimate: dist 0 .. kMaxDist-1 (larger distances in the
+    /// last), then the flat bin.
+    static constexpr int kMaxDist = 1024;
+    static constexpr size_t kFlatBin = kMaxDist;
+    static constexpr size_t kBins = kMaxDist + 1;
+    /// The interior sites (logging, the fit's first floor): dist >= kInteriorDist or flat.
+    static constexpr int kInteriorDist = 25;
 
-    /// Adds `a` if it is informative under `o`; returns whether it was.
+    uint64_t reads = 0;   ///< informative alignments (a pair contributes up to two)
+    uint64_t events = 0;  ///< sum of d (YD)
+    uint64_t sites = 0;   ///< sum of m
+    /// Per-bin damageable sites and damage events (positional estimate only; empty otherwise).
+    /// Sites at a reference N are not counted, so their sums can fall short of `sites`/`events`.
+    std::vector<uint64_t> bin_sites, bin_events;
+
+    /// Adds `a` if it is informative under `o` (totals only); returns whether it was.
     bool add(const AlnResult& a, const DamageAutoOptions& o);
+    /// Adds `a`, the alignment of `read`, if it is informative under `o`: the totals, and with
+    /// Model::Positional the sites binned by distance (add_sites). Returns whether it was.
+    bool add(const AlnResult& a, const Read& read, const DamageAutoOptions& o);
+    /// Both mates of a paired unit.
+    void add(const UnitResult& r, const ReadUnit& u, const DamageAutoOptions& o);
+    /// Totals only, from the results alone (the constant estimate).
     void add(const UnitResult& r, bool paired, const DamageAutoOptions& o);
     /// sum(d) / sum(m), rounded to kResolution and capped at kMaxRate; -1 without sites.
     double rate() const;
+    /// Sites and events with dist >= kInteriorDist or on a flat curve.
+    uint64_t interior_sites() const;
+    uint64_t interior_events() const;
 };
 
 /// Whether an alignment is informative for the estimate (see the file comment).
 bool damage_informative(const AlnResult& a, const DamageAutoOptions& o);
 
+/// The molecule ends a read covers (DESIGN §5.6): merged, adapter-trimmed and plain single-end
+/// reads both, mates and lone mates only their own 5' end.
+DamageEnds damage_ends_of(const Read& read);
+
+/// Adds the damageable sites of the mapped alignment `a` of `read` (as sequenced; its CIGAR spans
+/// the whole read, -q clips included, and MD is filled) to the bins of `c` (sized on first use),
+/// each at prof.dist(i, b) for read position i and read base b in read orientation. Sites at a
+/// reference or read N are skipped. Throws std::logic_error if CIGAR, MD and the read disagree.
+void add_damage_sites(const AlnResult& a, const Read& read, const DamageProfile& prof, DamageCounts& c);
+
+/// The maximum-likelihood positional parameters for the binned counts (file comment); false
+/// (out unchanged) without sites.
+bool fit_damage_curve(const std::vector<uint64_t>& bin_sites, const std::vector<uint64_t>& bin_events,
+                      DamageParams& out);
+
 struct DamageIteration {
-    double aligned_at = 0.0;  ///< the rate its reads were aligned with
-    double estimate = 0.0;    ///< their delta_hat
+    DamageParams aligned_at;  ///< the parameters its reads were aligned with
+    DamageParams estimate;    ///< their estimate
     DamageCounts counts;
     uint64_t units = 0;       ///< units aligned in this iteration
 };
 
 struct DamageEstimate {
-    double delta = 0.0;       ///< the rate to align every read with
+    DamageAutoOptions::Model model = DamageAutoOptions::Model::Positional;
+    DamageParams params;      ///< the parameters to align every read with
     bool converged = false;
-    bool fallback = false;    ///< no iteration completed: delta = fallback
+    bool fallback = false;    ///< no iteration completed: params = the provisional ones
     uint64_t set_units = 0;       ///< units of the estimation set (the first min(max_units, input))
     uint64_t units_aligned = 0;   ///< units aligned for the estimate (> set_units after wrapping around)
     uint64_t buffered_units = 0;  ///< units kept in the buffered batches (>= set_units)
@@ -99,12 +203,16 @@ struct DamageEstimate {
     std::string summary() const;
 };
 
+/// The parameters as options: "--damage E" (constant) or "--damage E --damage-decay D
+/// --damage-floor F" (four decimals, the values the estimate holds exactly).
+std::string damage_params_string(const DamageParams& p);
+
 /// Pulls the next input batch into `batch`; returns false (batch empty) at the end of the input.
 using BatchSource = std::function<bool(std::vector<ReadUnit>& batch)>;
 
 /// Runs the estimation (file comment). Every batch pulled from `next` is appended to `buffered`;
-/// the aligner is left at the last rate it aligned with (the caller restarts it with the result).
-/// Throws brewery::Error for invalid options.
+/// the aligner is left at the last parameters it aligned with (the caller restarts it with the
+/// result). Throws brewery::Error for invalid options.
 DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, const BatchSource& next,
                                std::vector<std::vector<ReadUnit>>& buffered);
 

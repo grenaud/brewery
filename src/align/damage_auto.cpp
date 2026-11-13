@@ -1,10 +1,14 @@
 #include "align/damage_auto.hpp"
 
+#include "util/dna.hpp"
 #include "util/error.hpp"
 #include "util/log.hpp"
 
+#include <htslib/sam.h>
+
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace brewery {
@@ -34,12 +38,226 @@ double round_rate(double x) {
     return std::clamp(r, 0.0, DamageAutoOptions::kMaxRate);
 }
 
+// ---- the positional fit ---------------------------------------------------------------------
+
+/// Decay grid of the fit: kDecayStep * k for k = 1 .. kDecaySteps, in units of 1e-4 so that each
+/// value is the double nearest to its decimal (as printed with four decimals).
+constexpr int kDecayStepUnits = 50;  // 0.005
+constexpr int kDecaySteps = 190;     // .. 0.95
+/// The first floor of the fit comes from the interior sites if there are at least this many.
+constexpr uint64_t kMinInteriorSites = 500;
+/// Golden-section searches stop below this interval width; coordinate ascent stops when the floor
+/// moves by less (both far below the four decimals of the result).
+constexpr double kFitTol = 1e-9;
+constexpr int kMaxFitRounds = 100;
+
+/// The binomial log-likelihood of binned counts under f(dist) = floor + amp (1 - decay)^dist.
+class CurveLikelihood {
+public:
+    CurveLikelihood(const std::vector<uint64_t>& sites, const std::vector<uint64_t>& events) {
+        for (size_t b = 0; b < sites.size(); ++b) {
+            if (sites[b] == 0) continue;
+            const double n = static_cast<double>(sites[b]), e = static_cast<double>(events[b]);
+            if (b == DamageCounts::kFlatBin) {
+                flat_n_ += n;
+                flat_e_ += e;
+            } else {
+                dist_.push_back(static_cast<int>(b));
+                n_.push_back(n);
+                e_.push_back(e);
+            }
+        }
+        w_.assign(dist_.size(), 1.0);
+    }
+
+    /// Sets the decay: w = (1 - decay)^dist per bin, as DamageModel::rate computes it.
+    void set_decay(double decay) {
+        for (size_t i = 0; i < dist_.size(); ++i) w_[i] = std::pow(1.0 - decay, static_cast<double>(dist_[i]));
+    }
+
+    double operator()(double floor, double amp) const {
+        double s = term(flat_n_, flat_e_, floor);
+        for (size_t i = 0; i < dist_.size(); ++i) s += term(n_[i], e_[i], floor + amp * w_[i]);
+        return s;
+    }
+
+private:
+    static double term(double n, double e, double r) {
+        double s = 0.0;
+        if (e > 0.0) s += e * std::log(r);  // -inf at r = 0: no maximum there
+        if (n > e) s += (n - e) * std::log1p(-r);
+        return s;
+    }
+
+    std::vector<int> dist_;
+    std::vector<double> n_, e_, w_;
+    double flat_n_ = 0.0, flat_e_ = 0.0;
+};
+
+/// The maximum of the concave function f on [lo, hi] by golden-section search.
+template <class F>
+double golden_max(double lo, double hi, const F& f) {
+    if (!(hi > lo)) return lo;
+    const double g = (std::sqrt(5.0) - 1.0) / 2.0;
+    double a = lo, b = hi;
+    double x1 = b - g * (b - a), x2 = a + g * (b - a);
+    double f1 = f(x1), f2 = f(x2);
+    while (b - a > kFitTol) {
+        if (f1 < f2) {
+            a = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = a + g * (b - a);
+            f2 = f(x2);
+        } else {
+            b = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = b - g * (b - a);
+            f1 = f(x1);
+        }
+    }
+    return (a + b) / 2.0;
+}
+
 }  // namespace
+
+double DamageParams::rate(int dist) const {
+    if (!positional()) return end;
+    return floor + (end - floor) * std::pow(1.0 - decay, static_cast<double>(dist));
+}
+
+DamageParams DamageAutoOptions::initial() const {
+    if (!positional()) return DamageParams{start, 0.0, 0.0};
+    return DamageParams{start, start_decay, start_floor};
+}
+
+bool DamageAutoOptions::converged(const DamageParams& aligned_at, const DamageParams& estimate) const {
+    if (!positional()) return std::fabs(estimate.end - aligned_at.end) < tol;
+    // The whole curve within tol (dist 0 is the end rate; the rates of large dist approach the
+    // floors, which kMaxDist covers for any grid decay to well below 1e-4), and the floor within
+    // tol / 10 (DESIGN §5.7).
+    if (!(std::fabs(estimate.floor - aligned_at.floor) < tol * kFloorTolFactor)) return false;
+    for (int d = 0; d < DamageCounts::kMaxDist; ++d)
+        if (!(std::fabs(estimate.rate(d) - aligned_at.rate(d)) < tol)) return false;
+    return true;
+}
 
 bool damage_informative(const AlnResult& a, const DamageAutoOptions& o) {
     if (!a.mapped || a.xt != 'U' || a.x0 != 1 || static_cast<int>(a.mapq) < o.min_mapq) return false;
     if (o.rule == DamageAutoOptions::Rule::A && a.rule_b_only) return false;
     return a.n_damageable > 0 || a.n_damage > 0;
+}
+
+DamageEnds damage_ends_of(const Read& read) {
+    if (read.kind == ReadKind::Mate1 || (read.kind == ReadKind::Single && read.lone_mate == 1)) return DamageEnds::Mate1;
+    if (read.kind == ReadKind::Mate2 || (read.kind == ReadKind::Single && read.lone_mate == 2)) return DamageEnds::Mate2;
+    return DamageEnds::Both;
+}
+
+namespace {
+
+/// Walks an MD string (SAM: [0-9]+(([A-Z]|\^[A-Z]+)[0-9]+)*) along the CIGAR.
+class MdCursor {
+public:
+    explicit MdCursor(const std::string& md) : md_(md) {}
+
+    /// The reference base of the next aligned base, whose read base (forward strand) is `read`.
+    uint8_t aligned(uint8_t read) {
+        if (run_ < 0) number();
+        if (run_ > 0) {
+            --run_;
+            return read;
+        }
+        if (p_ >= md_.size() || !is_base(md_[p_])) bad("a mismatched base");
+        run_ = -1;
+        return dna::nt4(md_[p_++]);
+    }
+    void deletion(uint32_t n) {
+        if (run_ < 0) number();
+        if (run_ != 0 || p_ >= md_.size() || md_[p_] != '^') bad("a deletion");
+        ++p_;
+        for (uint32_t k = 0; k < n; ++k, ++p_)
+            if (p_ >= md_.size() || !is_base(md_[p_])) bad("a deleted base");
+        run_ = -1;
+    }
+    void finish() {
+        if (run_ < 0) number();
+        if (run_ != 0 || p_ != md_.size()) bad("its end");
+    }
+
+private:
+    static bool is_base(char c) { return c >= 'A' && c <= 'Z'; }
+    void number() {
+        if (p_ >= md_.size() || md_[p_] < '0' || md_[p_] > '9') bad("a number");
+        long v = 0;
+        while (p_ < md_.size() && md_[p_] >= '0' && md_[p_] <= '9') v = v * 10 + (md_[p_++] - '0');
+        run_ = v;
+    }
+    [[noreturn]] void bad(const char* what) const {
+        throw std::logic_error("add_damage_sites: MD '" + md_ + "' does not match the CIGAR at " + what);
+    }
+
+    const std::string& md_;
+    size_t p_ = 0;
+    long run_ = -1;  ///< matches left before the next MD event; -1: a number comes next
+};
+
+}  // namespace
+
+void add_damage_sites(const AlnResult& a, const Read& read, const DamageProfile& prof, DamageCounts& c) {
+    if (!a.mapped) return;
+    const int len = static_cast<int>(read.seq.size());
+    if (c.bin_sites.empty()) {
+        c.bin_sites.assign(DamageCounts::kBins, 0);
+        c.bin_events.assign(DamageCounts::kBins, 0);
+    }
+    // Read base at forward-strand query position q (the CIGAR's order).
+    const auto fwd_base = [&](int q) -> uint8_t {
+        if (!a.reverse) return dna::nt4(read.seq[static_cast<size_t>(q)]);
+        const uint8_t b = dna::nt4(read.seq[static_cast<size_t>(len - 1 - q)]);
+        return b > 3 ? dna::kN4 : static_cast<uint8_t>(3 - b);
+    };
+    MdCursor md(a.md);
+    const auto site = [&](int q, uint8_t ref, uint8_t rd) {
+        if (ref > 3 || rd > 3) return;
+        const bool ct = ref == 1 && (rd == 1 || rd == 3);  // forward strand: ref C read as C/T
+        const bool ga = ref == 2 && (rd == 2 || rd == 0);  //                 ref G read as G/A
+        if (!ct && !ga) return;
+        // Read orientation: a reverse-strand alignment's forward position q is read position
+        // L-1-q, its bases complemented (a forward C->T site is a G->A site of the read).
+        const int i = a.reverse ? len - 1 - q : q;
+        const uint8_t b = a.reverse ? static_cast<uint8_t>(3 - rd) : rd;
+        const int dist = prof.dist(i, b);
+        const size_t bin = dist == DamageProfile::kFlat ? DamageCounts::kFlatBin
+                                                         : static_cast<size_t>(std::min(dist, DamageCounts::kMaxDist - 1));
+        ++c.bin_sites[bin];
+        c.bin_events[bin] += rd != ref;
+    };
+    int q = 0;
+    const auto match = [&](uint32_t n) {
+        if (q + static_cast<int64_t>(n) > len) throw std::logic_error("add_damage_sites: CIGAR longer than the read");
+        for (uint32_t k = 0; k < n; ++k, ++q) {
+            const uint8_t rd = fwd_base(q);
+            site(q, md.aligned(rd), rd);
+        }
+    };
+    if (a.cigar.empty()) {
+        match(static_cast<uint32_t>(len));
+    } else {
+        for (const uint32_t op : a.cigar) {
+            const uint32_t n = bam_cigar_oplen(op);
+            switch (bam_cigar_op(op)) {
+                case BAM_CMATCH: match(n); break;
+                case BAM_CINS:
+                case BAM_CSOFT_CLIP: q += static_cast<int>(n); break;
+                case BAM_CDEL: md.deletion(n); break;
+                default: throw std::logic_error("add_damage_sites: CIGAR operation other than M/I/D/S");
+            }
+        }
+    }
+    if (q != len) throw std::logic_error("add_damage_sites: the CIGAR's query length is not the read length");
+    md.finish();
 }
 
 bool DamageCounts::add(const AlnResult& a, const DamageAutoOptions& o) {
@@ -48,6 +266,19 @@ bool DamageCounts::add(const AlnResult& a, const DamageAutoOptions& o) {
     events += static_cast<uint64_t>(std::max(a.n_damage, 0));
     sites += static_cast<uint64_t>(std::max(a.n_damageable, 0));
     return true;
+}
+
+bool DamageCounts::add(const AlnResult& a, const Read& read, const DamageAutoOptions& o) {
+    if (!add(a, o)) return false;
+    if (o.positional())
+        add_damage_sites(a, read,
+                         DamageModel::curves(damage_ends_of(read), static_cast<int>(read.seq.size()), o.ss_library), *this);
+    return true;
+}
+
+void DamageCounts::add(const UnitResult& r, const ReadUnit& u, const DamageAutoOptions& o) {
+    add(r.r1, u.r1, o);
+    if (u.paired) add(r.r2, u.r2, o);
 }
 
 void DamageCounts::add(const UnitResult& r, bool paired, const DamageAutoOptions& o) {
@@ -60,33 +291,111 @@ double DamageCounts::rate() const {
     return round_rate(static_cast<double>(events) / static_cast<double>(sites));
 }
 
+uint64_t DamageCounts::interior_sites() const {
+    uint64_t n = 0;
+    for (size_t b = kInteriorDist; b < bin_sites.size(); ++b) n += bin_sites[b];
+    return n;
+}
+
+uint64_t DamageCounts::interior_events() const {
+    uint64_t n = 0;
+    for (size_t b = kInteriorDist; b < bin_events.size(); ++b) n += bin_events[b];
+    return n;
+}
+
+bool fit_damage_curve(const std::vector<uint64_t>& bin_sites, const std::vector<uint64_t>& bin_events,
+                      DamageParams& out) {
+    if (bin_sites.size() != DamageCounts::kBins || bin_events.size() != DamageCounts::kBins)
+        throw std::logic_error("fit_damage_curve: wrong number of bins");
+    uint64_t n_all = 0, e_all = 0, n_in = 0, e_in = 0;
+    for (size_t b = 0; b < DamageCounts::kBins; ++b) {
+        if (bin_events[b] > bin_sites[b]) throw std::logic_error("fit_damage_curve: more events than sites");
+        n_all += bin_sites[b];
+        e_all += bin_events[b];
+        if (b >= static_cast<size_t>(DamageCounts::kInteriorDist)) {
+            n_in += bin_sites[b];
+            e_in += bin_events[b];
+        }
+    }
+    if (n_all == 0) return false;
+    constexpr double kMax = DamageAutoOptions::kMaxRate;
+    CurveLikelihood ll(bin_sites, bin_events);
+    // Coordinate ascent (file comment of damage_auto.hpp) in (floor, amp = end - floor): for a
+    // fixed decay the log-likelihood is concave in both, and in these coordinates a floor that
+    // starts too high can come down without first lowering the end.
+    double floor = n_in >= kMinInteriorSites ? static_cast<double>(e_in) / static_cast<double>(n_in)
+                                             : static_cast<double>(e_all) / static_cast<double>(n_all);
+    floor = std::clamp(floor, 0.0, kMax);
+    double best_decay = 0.0, best_amp = 0.0;
+    for (int round = 0; round < kMaxFitRounds; ++round) {
+        double best = -std::numeric_limits<double>::infinity();
+        for (int k = 1; k <= kDecaySteps; ++k) {
+            const double decay = static_cast<double>(k * kDecayStepUnits) / DamageAutoOptions::kScale;
+            ll.set_decay(decay);
+            const double amp = golden_max(0.0, kMax - floor, [&](double x) { return ll(floor, x); });
+            const double v = ll(floor, amp);
+            if (v > best || best_decay == 0.0) {
+                best = v;
+                best_decay = decay;
+                best_amp = amp;
+            }
+        }
+        ll.set_decay(best_decay);
+        const double f = golden_max(0.0, kMax - best_amp, [&](double x) { return ll(x, best_amp); });
+        const bool done = std::fabs(f - floor) < kFitTol;
+        floor = f;
+        if (done) break;
+    }
+    out.decay = best_decay;
+    out.floor = round_rate(floor);
+    out.end = round_rate(floor + best_amp);
+    return true;
+}
+
+std::string damage_params_string(const DamageParams& p) {
+    if (!p.positional()) return strprintf("--damage %.4f", p.end);
+    return strprintf("--damage %.4f --damage-decay %.4f --damage-floor %.4f", p.end, p.decay, p.floor);
+}
+
 std::string DamageEstimate::summary() const {
     const auto ull = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    const bool pos = model == DamageAutoOptions::Model::Positional;
+    const char* name = pos ? "--damage auto" : "--damage auto-const";
     uint64_t reads = 0;
     for (const DamageIteration& it : iterations) reads += it.counts.reads;
     if (fallback)
-        return strprintf("--damage auto: fallback rate %.4f (too few informative reads: %llu in %llu read units)",
-                         delta, ull(partial.reads), ull(set_units));
+        return strprintf("%s: fallback %s %s (too few informative reads: %llu in %llu read units)", name,
+                         pos ? "model" : "rate", pos ? damage_params_string(params).c_str() : strprintf("%.4f", params.end).c_str(),
+                         ull(partial.reads), ull(set_units));
     const DamageIteration& last = iterations.back();
-    return strprintf("--damage auto: rate %.4f (%s after %zu iterations over %llu read units, %llu informative reads; "
-                     "last %llu events / %llu sites)",
-                     delta, converged ? "converged" : "not converged", iterations.size(), ull(set_units), ull(reads),
-                     ull(last.counts.events), ull(last.counts.sites));
+    if (!pos)
+        return strprintf("%s: rate %.4f (%s after %zu iterations over %llu read units, %llu informative reads; "
+                         "last %llu events / %llu sites)",
+                         name, params.end, converged ? "converged" : "not converged", iterations.size(), ull(set_units),
+                         ull(reads), ull(last.counts.events), ull(last.counts.sites));
+    return strprintf("%s: %s (%s after %zu iterations over %llu read units, %llu informative reads; last %llu events / "
+                     "%llu sites, interior %llu / %llu)",
+                     name, damage_params_string(params).c_str(), converged ? "converged" : "not converged",
+                     iterations.size(), ull(set_units), ull(reads), ull(last.counts.events), ull(last.counts.sites),
+                     ull(last.counts.interior_events()), ull(last.counts.interior_sites()));
 }
 
 DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, const BatchSource& next,
                                std::vector<std::vector<ReadUnit>>& buffered) {
     if (!(o.tol >= DamageAutoOptions::kResolution && o.tol < 1.0))
         fail("--damage-tol must be in [%g, 1)", DamageAutoOptions::kResolution);
-    if (o.max_units == 0 || o.min_reads == 0 || o.chunk_units == 0 || o.max_iterations <= 0)
+    if (o.max_units == 0 || o.chunk_units == 0 || o.max_iterations <= 0)
         fail("--damage-est-max and --damage-est-min must be positive");
-    if (!(o.start >= 0.0 && o.start < 1.0) || !(o.fallback >= 0.0 && o.fallback < 1.0))
-        throw std::logic_error("estimate_damage: start/fallback rate out of range");
+    const DamageParams initial = o.initial();
+    if (!(initial.end >= 0.0 && initial.end < 1.0) || !(initial.decay >= 0.0 && initial.decay <= 1.0) ||
+        !(initial.floor >= 0.0 && initial.floor < 1.0) || initial.positional() != o.positional())
+        throw std::logic_error("estimate_damage: provisional parameters out of range");
 
     DamageEstimate est;
+    est.model = o.model;
     QuietInfo quiet;
-    double rate = o.start;
-    aligner.restart_with_damage(rate);
+    DamageParams params = initial;
+    aligner.restart_with_damage(params.end, params.decay, params.floor);
     DamageCounts acc;
     uint64_t acc_units = 0;
     std::vector<ReadUnit> chunk;
@@ -138,7 +447,7 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
             }
             n64 = std::min<uint64_t>(o.chunk_units, avail - pos);
         } else {
-            // Later passes stop at the end of the set, and where the units aligned at this rate
+            // Later passes stop at the end of the set, and where the units aligned at this setting
             // would cover the set twice (no unit counts twice in one iteration).
             n64 = std::min<uint64_t>({static_cast<uint64_t>(o.chunk_units), est.set_units - pos, est.set_units - acc_units});
         }
@@ -151,36 +460,51 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
         for_units(pos, n, [&](ReadUnit& u) { u = std::move(chunk[i++]); });
         if (results.size() != n) throw std::logic_error("estimate_damage: aligner returned too few results");
         i = 0;
-        for_units(pos, n, [&](ReadUnit& u) { acc.add(results[i++], u.paired, o); });
+        for_units(pos, n, [&](ReadUnit& u) { acc.add(results[i++], u, o); });
         pos += n;
         if (first_pass) est.set_units = pos;
         est.units_aligned += n;
         acc_units += n;
 
-        if (acc.reads >= o.min_reads && acc.sites > 0) {
+        if (acc.reads >= o.reads() && acc.sites > 0) {
             DamageIteration it;
-            it.aligned_at = rate;
-            it.estimate = acc.rate();
+            it.aligned_at = params;
+            if (o.positional()) {
+                if (!fit_damage_curve(acc.bin_sites, acc.bin_events, it.estimate))
+                    throw std::logic_error("estimate_damage: informative reads without binned sites");
+            } else {
+                it.estimate = DamageParams{acc.rate(), 0.0, 0.0};
+            }
             it.counts = acc;
             it.units = acc_units;
             est.iterations.push_back(it);
-            log_debug("--damage auto: iteration %zu: aligned at %.4f, %llu informative reads in %llu units: "
-                      "%llu events / %llu sites = %.4f",
-                      est.iterations.size(), rate, static_cast<unsigned long long>(acc.reads),
-                      static_cast<unsigned long long>(acc_units), static_cast<unsigned long long>(acc.events),
-                      static_cast<unsigned long long>(acc.sites), it.estimate);
+            log_debug("--damage auto: iteration %zu: aligned at %s, %llu informative reads in %llu units: "
+                      "%llu events / %llu sites (interior %llu / %llu) -> %s",
+                      est.iterations.size(), damage_params_string(params).c_str(),
+                      static_cast<unsigned long long>(acc.reads), static_cast<unsigned long long>(acc_units),
+                      static_cast<unsigned long long>(acc.events), static_cast<unsigned long long>(acc.sites),
+                      static_cast<unsigned long long>(acc.interior_events()),
+                      static_cast<unsigned long long>(acc.interior_sites()), damage_params_string(it.estimate).c_str());
+            if (o.positional() && log_level() >= LogLevel::Debug) {
+                std::string bins;
+                for (int d = 0; d < DamageCounts::kInteriorDist; ++d)
+                    bins += strprintf(" %d:%llu/%llu", d, static_cast<unsigned long long>(acc.bin_events[static_cast<size_t>(d)]),
+                                      static_cast<unsigned long long>(acc.bin_sites[static_cast<size_t>(d)]));
+                log_debug("--damage auto: iteration %zu: events/sites by distance from the molecule end:%s", est.iterations.size(),
+                          bins.c_str());
+            }
             acc = DamageCounts{};
             acc_units = 0;
-            const bool converged = std::fabs(it.estimate - rate) < o.tol;
-            rate = it.estimate;
+            const bool converged = o.converged(params, it.estimate);
+            params = it.estimate;
             if (converged) {
                 est.converged = true;
                 break;
             }
             if (static_cast<int>(est.iterations.size()) >= o.max_iterations) break;
-            aligner.restart_with_damage(rate);
+            aligner.restart_with_damage(params.end, params.decay, params.floor);
         } else if (!first_pass && acc_units >= est.set_units) {
-            break;  // a whole pass over the set at this rate has too few informative reads
+            break;  // a whole pass over the set at this setting has too few informative reads
         }
         if (!first_pass && pos == est.set_units) pos = 0;  // end of a later pass: wrap around
     }
@@ -188,9 +512,9 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
     est.partial = acc;
     if (est.iterations.empty()) {
         est.fallback = true;
-        est.delta = o.fallback;
+        est.params = initial;
     } else {
-        est.delta = est.iterations.back().estimate;
+        est.params = est.iterations.back().estimate;
     }
     return est;
 }

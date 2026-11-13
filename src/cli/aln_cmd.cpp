@@ -59,12 +59,19 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
                  n.c_str(), a.max_gapo, a.seed_len, a.n_threads,
                  a.seed_min_len > 0 ? strprintf(" --seed-%s %d", a.seed_fixed ? "fixed" : "min-len", a.seed_min_len).c_str() : "",
                  a.bwa_compat ? " --bwa-compat" : "");
-        if (cl.damage_auto.enabled)
-            log_info("--damage auto: constant damage model, provisional rate %.2f, tolerance %g, at most %llu read "
-                     "units, %llu informative reads (MAPQ >= %d, rule %s) per iteration",
-                     cl.damage_auto.start, cl.damage_auto.tol, static_cast<unsigned long long>(cl.damage_auto.max_units),
-                     static_cast<unsigned long long>(cl.damage_auto.min_reads), cl.damage_auto.min_mapq,
-                     cl.damage_auto.rule == DamageAutoOptions::Rule::A ? "(a) only" : "(a) or (b)");
+        if (cl.damage_auto.enabled) {
+            const DamageAutoOptions& da = cl.damage_auto;
+            log_info("%s: %s, provisional %s, tolerance %g%s, at most %llu read units, %llu informative reads "
+                     "(MAPQ >= %d, rule %s) per iteration",
+                     da.positional() ? "--damage auto" : "--damage auto-const",
+                     da.positional() ? (da.ss_library ? "positional damage model (single-stranded library)"
+                                                      : "positional damage model (double-stranded library)")
+                                     : "constant damage model",
+                     damage_params_string(da.initial()).c_str(), da.tol,
+                     da.positional() ? strprintf(" (floor %g)", da.tol * DamageAutoOptions::kFloorTolFactor).c_str() : "",
+                     static_cast<unsigned long long>(da.max_units), static_cast<unsigned long long>(da.reads()),
+                     da.min_mapq, da.rule == DamageAutoOptions::Rule::A ? "(a) only" : "(a) or (b)");
+        }
     }
 
     // Open the input first so that a bad input path fails before the index is loaded.
@@ -78,36 +85,43 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
     wopt.program_version = BREWERY_VERSION;
     wopt.command_line = command_line;
 
-    // --damage auto (damage_auto.hpp): estimate the rate on the first batches, which are kept and
-    // aligned again below with the final rate, before the header (its @PG DS names the rate).
+    // --damage auto / auto-const (damage_auto.hpp): estimate the damage model on the first batches,
+    // which are kept and aligned again below with the final model, before the header (its @PG DS
+    // names the parameters).
     std::vector<std::vector<ReadUnit>> buffered;
     if (cl.damage_auto.enabled) {
         WallTimer est_timer;
         const DamageEstimate est = estimate_damage(
             *aligner, cl.damage_auto,
             [&](std::vector<ReadUnit>& b) { return source.next_batch(b, cl.batch_size) > 0; }, buffered);
+        const char* name = est.model == DamageAutoOptions::Model::Positional ? "--damage auto" : "--damage auto-const";
         for (size_t i = 0; i < est.iterations.size(); ++i) {
             const DamageIteration& it = est.iterations[i];
-            log_info("--damage auto iteration %zu: aligned at %.4f: %llu informative reads in %llu units, "
-                     "%llu events / %llu sites = %.4f",
-                     i + 1, it.aligned_at, static_cast<unsigned long long>(it.counts.reads),
-                     static_cast<unsigned long long>(it.units), static_cast<unsigned long long>(it.counts.events),
-                     static_cast<unsigned long long>(it.counts.sites), it.estimate);
+            log_info("%s iteration %zu: aligned at %s: %llu informative reads in %llu units, %llu events / %llu sites%s "
+                     "-> %s",
+                     name, i + 1, damage_params_string(it.aligned_at).c_str(),
+                     static_cast<unsigned long long>(it.counts.reads), static_cast<unsigned long long>(it.units),
+                     static_cast<unsigned long long>(it.counts.events), static_cast<unsigned long long>(it.counts.sites),
+                     it.estimate.positional()
+                         ? strprintf(" (interior %llu / %llu)", static_cast<unsigned long long>(it.counts.interior_events()),
+                                     static_cast<unsigned long long>(it.counts.interior_sites()))
+                               .c_str()
+                         : "",
+                     damage_params_string(it.estimate).c_str());
         }
         if (est.fallback)
-            log_warning("--damage auto: too few informative reads (%llu, at least --damage-est-min %llu needed) in "
-                        "%llu read units; using the constant rate %.4f",
-                        static_cast<unsigned long long>(est.partial.reads),
-                        static_cast<unsigned long long>(cl.damage_auto.min_reads),
-                        static_cast<unsigned long long>(est.set_units), est.delta);
+            log_warning("%s: too few informative reads (%llu, at least --damage-est-min %llu needed) in %llu read "
+                        "units; using the provisional %s",
+                        name, static_cast<unsigned long long>(est.partial.reads),
+                        static_cast<unsigned long long>(cl.damage_auto.reads()),
+                        static_cast<unsigned long long>(est.set_units), damage_params_string(est.params).c_str());
         else if (!est.converged)
-            log_warning("--damage auto: the estimate did not converge to within %g in %zu iterations; using the last "
-                        "estimate %.4f",
-                        cl.damage_auto.tol, est.iterations.size(), est.delta);
+            log_warning("%s: the estimate did not converge to within %g in %zu iterations; using the last estimate %s",
+                        name, cl.damage_auto.tol, est.iterations.size(), damage_params_string(est.params).c_str());
         log_info("%s; %llu read units aligned in %.2f s; re-aligning the %llu buffered read units with it",
                  est.summary().c_str(), static_cast<unsigned long long>(est.units_aligned), est_timer.seconds(),
                  static_cast<unsigned long long>(est.buffered_units));
-        aligner->restart_with_damage(est.delta);
+        aligner->restart_with_damage(est.params.end, est.params.decay, est.params.floor);
         wopt.description = est.summary();
     }
 

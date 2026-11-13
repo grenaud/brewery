@@ -79,9 +79,11 @@ public:
 
     void log_summary() const override;
 
-    /// Aligner::restart_with_damage: the constant model with rate `delta` (opt.damage_decay must be
-    /// 0 and opt.bwa_compat false; throws brewery::Error otherwise or if delta is not in [0, 1)).
-    void restart_with_damage(double delta) override;
+    /// Aligner::restart_with_damage: the constant model (decay 0) or the positional model with
+    /// these parameters (opt.bwa_compat must be false; throws brewery::Error otherwise or if
+    /// delta_end or floor is not in [0, 1) or decay not in [0, 1]).
+    void restart_with_damage(double delta_end, double decay, double floor) override;
+    using Aligner::restart_with_damage;
 
     /// Aligns one read single-end on the calling thread (worker 0's state: do not call
     /// concurrently with itself or with align_batch).

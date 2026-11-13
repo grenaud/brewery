@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# --damage auto end to end (DESIGN §5.7) on synthetic reads with a known constant damage rate
-# (C->T and G->A in reference orientation at 0.12 on a random 200 kb genome; written by the Python
-# below): the estimate converges near 0.12, is logged and written to @PG DS; the output equals a
-# plain run with --damage <estimate> --damage-decay 0 (every read, also the buffered first ones,
-# aligned with the one rate); -t 1 = -t 4; standard input = file; interleaved pairs; the fallback
-# when the input has too few informative reads; option errors.
+# --damage auto and --damage auto-const end to end (DESIGN §5.7) on synthetic reads from a random
+# 200 kb genome (written by the Python below):
+#   * auto (the positional model): merged reads with positional damage f(x) = 0.01 + 0.29 * 0.65^x
+#     (end 0.30, decay 0.35, floor 0.01; ds: C->T from the 5' end, G->A from the 3' end), pairs of
+#     the same molecules, and a single-stranded set (C->T from both ends, G->A at the floor);
+#   * auto-const (the constant model): reads with a constant rate 0.12 in reference orientation.
+# The estimates converge near the truth, are logged and written to @PG DS; the output equals a plain
+# run with the printed parameters (--damage E --damage-decay D --damage-floor F, resp. --damage E
+# --damage-decay 0; every read, also the buffered first ones, aligned with them); -t 1 = -t 4;
+# standard input = file; the same estimate with --batch-size 300; the fallback when the input has
+# too few informative reads; option errors.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 SIM=$TMP/sim.py
@@ -20,7 +25,10 @@ with open(out + "/g.fa", "w") as f:
 comp = str.maketrans("ACGT", "TGCA")
 def rc(s):
     return s.translate(comp)[::-1]
+def other(c):
+    return "C" if c == "A" else "A"
 def damage(s, delta):
+    """constant rate in reference orientation"""
     o = []
     for c in s:
         if c == "C" and rng.random() < delta:
@@ -28,103 +36,217 @@ def damage(s, delta):
         elif c == "G" and rng.random() < delta:
             c = "A"
         elif rng.random() < 0.003:
-            c = "C" if c == "A" else "A"
+            c = other(c)
         o.append(c)
     return "".join(o)
+def f(x):
+    return 0.01 + (0.30 - 0.01) * 0.65 ** x
+def damage_pos(m, ss=False):
+    """positional damage of a molecule in its 5'->3' orientation"""
+    o = []
+    n = len(m)
+    for i, c in enumerate(m):
+        u = rng.random()
+        if c == "C" and u < (f(min(i, n - 1 - i)) if ss else f(i)):
+            c = "T"
+        elif c == "G" and u < (0.01 if ss else f(n - 1 - i)):  # ss: the model's flat G->A at the floor
+            c = "A"
+        elif rng.random() < 0.002:
+            c = other(c)
+        o.append(c)
+    return "".join(o)
+def molecule(lo, hi):
+    n = rng.randint(lo, hi)
+    p = rng.randrange(len(g) - n)
+    m = g[p:p + n]
+    return rc(m) if rng.random() < 0.5 else m
 def fq(f, name, s):
     f.write("@%s\n%s\n+\n%s\n" % (name, s, "I" * len(s)))
-with open(out + "/reads.fq", "w") as f:
+def random_read():
+    return "".join(rng.choice("ACGT") for _ in range(rng.randint(35, 90)))
+with open(out + "/reads.fq", "w") as fo:
     for i in range(4000):
-        n = rng.randint(35, 90)
         if i % 10 == 9:
-            s = "".join(rng.choice("ACGT") for _ in range(n))
+            s = random_read()
         else:
+            n = rng.randint(35, 90)
             p = rng.randrange(len(g) - n)
             s = damage(g[p:p + n], 0.12)
             if rng.random() < 0.5:
                 s = rc(s)
-        fq(f, "r%d" % i, s)
-with open(out + "/pairs.fq", "w") as f:
+        fq(fo, "r%d" % i, s)
+with open(out + "/pairs.fq", "w") as fo:
     for i in range(1500):
         n = rng.randint(120, 220)
         p = rng.randrange(len(g) - n)
         frag = damage(g[p:p + n], 0.12)
         if rng.random() < 0.5:
             frag = rc(frag)
-        fq(f, "p%d/1" % i, frag[:45])
-        fq(f, "p%d/2" % i, rc(frag)[:45])
+        fq(fo, "p%d/1" % i, frag[:45])
+        fq(fo, "p%d/2" % i, rc(frag)[:45])
+for name, ss in (("pos", False), ("posss", True)):
+    with open(out + "/%s.fq" % name, "w") as fo:
+        for i in range(5000):
+            fq(fo, "%s%d" % (name, i), random_read() if i % 10 == 9 else damage_pos(molecule(35, 90), ss))
+with open(out + "/pospairs.fq", "w") as fo:
+    for i in range(2500):
+        m = damage_pos(molecule(120, 220))
+        fq(fo, "q%d/1" % i, m[:45])
+        fq(fo, "q%d/2" % i, rc(m)[:45])
 EOF
 "$PYTHON" -I "$SIM" "$TMP" || die "simulation"
 G=$TMP/g
 "$BREWERY" index -v 1 -p "$G" "$TMP/g.fa" || die "brewery index g.fa"
 
-# rate_of SAM: the estimate written to @PG DS.
+# rate_of SAM: the --damage auto-const estimate written to @PG DS.
 rate_of() {
-    grep '^@PG' "$1" | grep -o 'DS:--damage auto: [a-z]* *rate [0-9.]*' | grep -o '[0-9.]*$'
+    grep '^@PG' "$1" | grep -o 'DS:--damage auto-const: [a-z]* *rate [0-9.]*' | grep -o '[0-9.]*$'
+}
+# model_of SAM: the --damage auto estimate in @PG DS, as options ("--damage E --damage-decay D --damage-floor F").
+model_of() {
+    grep '^@PG' "$1" | grep -o 'DS:--damage auto: [a-z ]*--damage [0-9.]* --damage-decay [0-9.]* --damage-floor [0-9.]*' |
+        grep -o -- '--damage [0-9.].*$'
 }
 records() { grep -v '^@PG' "$1"; }
+# near VALUE TRUTH TOL: |VALUE - TRUTH| < TOL
+near() {
+    "$PYTHON" -I -c "import sys; sys.exit(0 if abs(float(sys.argv[1]) - float(sys.argv[2])) < float(sys.argv[3]) else 1)" "$@"
+}
+# check_model "OPTIONS" END DECAY FLOOR: the estimate is near the simulated curve.
+check_model() {
+    local -a m
+    read -r -a m <<< "$1"
+    near "${m[1]}" "$2" 0.05 && near "${m[3]}" "$3" 0.12 && near "${m[5]}" "$4" 0.004 ||
+        die "estimate '$1' is not near --damage $2 --damage-decay $3 --damage-floor $4"
+}
 
-# 1. Single reads: convergence near the true rate, log, @PG DS.
-aln "$TMP/auto1.sam" -t 1 --damage auto --damage-est-min 500 "$G" "$TMP/reads.fq"
+# ---- --damage auto: the positional model ----------------------------------------------------------------
+
+# 1. Merged reads: convergence near the true curve, log, @PG DS.
+aln "$TMP/pos1.sam" -t 1 --damage auto --damage-est-min 1500 "$G" "$TMP/pos.fq"
+cp "$TMP/stderr" "$TMP/pos1.err"
+grep -q 'DS:--damage auto: --damage [0-9.]* --damage-decay [0-9.]* --damage-floor [0-9.]* (converged after [0-9]* iterations' \
+    "$TMP/pos1.sam" || die "@PG DS of --damage auto"
+grep -q -- '--damage auto iteration 1: aligned at --damage 0.3000 --damage-decay 0.1000 --damage-floor 0.1000' "$TMP/pos1.err" ||
+    die "iteration log"
+grep -q -- '--damage auto: positional damage model (double-stranded library), provisional' "$TMP/pos1.err" || die "start log"
+MODEL=$(model_of "$TMP/pos1.sam")
+check_model "$MODEL" 0.30 0.35 0.01
+pass "--damage auto converges to $MODEL (truth 0.30 / 0.35 / 0.01); logged and in @PG DS"
+
+# 2. Every read is aligned with the estimate: the records equal a plain run with the printed parameters.
+# shellcheck disable=SC2086
+aln "$TMP/pos_plain.sam" -t 1 $MODEL "$G" "$TMP/pos.fq"
+diff <(records "$TMP/pos1.sam") <(records "$TMP/pos_plain.sam") > /dev/null || die "auto records != $MODEL"
+# ... and differ from the default model's (the estimate matters).
+aln "$TMP/pos_default.sam" -t 1 "$G" "$TMP/pos.fq"
+! diff <(records "$TMP/pos1.sam") <(records "$TMP/pos_default.sam") > /dev/null || die "auto records = default records"
+pass "records = $MODEL (and differ from the default model's)"
+
+# 3. Threads, standard input, small batches.
+aln "$TMP/pos4.sam" -t 4 --damage auto --damage-est-min 1500 "$G" "$TMP/pos.fq"
+diff <(records "$TMP/pos1.sam") <(records "$TMP/pos4.sam") > /dev/null || die "auto: -t 4 != -t 1"
+[[ $(model_of "$TMP/pos4.sam") == "$MODEL" ]] || die "auto: -t 4 estimate"
+aln "$TMP/posin.sam" -t 3 --damage auto --damage-est-min 1500 "$G" - < "$TMP/pos.fq"
+diff <(records "$TMP/pos1.sam") <(records "$TMP/posin.sam") > /dev/null || die "auto: stdin != file"
+aln "$TMP/possmall.sam" -t 2 --batch-size 300 --damage auto --damage-est-min 1500 "$G" "$TMP/pos.fq"
+[[ $(model_of "$TMP/possmall.sam") == "$MODEL" ]] || die "auto: --batch-size 300 gives another estimate"
+# shellcheck disable=SC2086
+aln "$TMP/possmall_plain.sam" -t 2 --batch-size 300 $MODEL "$G" "$TMP/pos.fq"
+diff <(records "$TMP/possmall.sam") <(records "$TMP/possmall_plain.sam") > /dev/null || die "auto: --batch-size 300 records"
+pass "auto: -t 1 = -t 4 = standard input; --batch-size 300: same estimate, = $MODEL"
+
+# 4. Pairs (interleaved): each mate's C->T from its own 5' end, G->A flat.
+aln "$TMP/pospairs.sam" -t 4 -p --damage auto --damage-est-min 1500 "$G" "$TMP/pospairs.fq"
+MP=$(model_of "$TMP/pospairs.sam")
+check_model "$MP" 0.30 0.35 0.01
+# shellcheck disable=SC2086
+aln "$TMP/pospairs_plain.sam" -t 2 -p $MP "$G" "$TMP/pospairs.fq"
+diff <(records "$TMP/pospairs.sam") <(records "$TMP/pospairs_plain.sam") > /dev/null || die "auto: pairs records"
+pass "auto pairs: $MP, records = the plain run"
+
+# 5. Single-stranded library: C->T from both ends.
+aln "$TMP/posss.sam" -t 4 --ss-library --damage auto --damage-est-min 1500 "$G" "$TMP/posss.fq"
+grep -q -- '--damage auto: positional damage model (single-stranded library)' "$TMP/stderr" || die "ss log"
+MS=$(model_of "$TMP/posss.sam")
+check_model "$MS" 0.30 0.35 0.01
+# shellcheck disable=SC2086
+aln "$TMP/posss_plain.sam" -t 2 --ss-library $MS "$G" "$TMP/posss.fq"
+diff <(records "$TMP/posss.sam") <(records "$TMP/posss_plain.sam") > /dev/null || die "auto: ss records"
+pass "auto --ss-library: $MS, records = the plain run"
+
+# 6. Too few informative reads: warning, the default model, DS says so.
+head -n 400 "$TMP/pos.fq" > "$TMP/posfew.fq"
+aln "$TMP/posfew.sam" --damage auto --damage-est-min 500 "$G" "$TMP/posfew.fq"
+grep -q 'warning: --damage auto: too few informative reads' "$TMP/stderr" || die "auto: fallback warning"
+grep -q 'DS:--damage auto: fallback model --damage 0.3000 --damage-decay 0.1000 --damage-floor 0.1000' "$TMP/posfew.sam" ||
+    die "auto: fallback DS"
+aln "$TMP/posfew_plain.sam" "$G" "$TMP/posfew.fq"
+diff <(records "$TMP/posfew.sam") <(records "$TMP/posfew_plain.sam") > /dev/null || die "auto: fallback records"
+pass "auto: fallback to the default model with a warning when too few informative reads"
+
+# ---- --damage auto-const: the constant model --------------------------------------------------------
+
+# 7. Single reads: convergence near the true rate, log, @PG DS; records = the plain constant run.
+aln "$TMP/auto1.sam" -t 1 --damage auto-const --damage-est-min 500 "$G" "$TMP/reads.fq"
 cp "$TMP/stderr" "$TMP/auto1.err"
-grep -q 'DS:--damage auto: rate [0-9.]* (converged after [0-9]* iterations' "$TMP/auto1.sam" || die "@PG DS of --damage auto"
-grep -q -- '--damage auto iteration 1: aligned at 0.3000' "$TMP/auto1.err" || die "iteration log"
+grep -q 'DS:--damage auto-const: rate [0-9.]* (converged after [0-9]* iterations' "$TMP/auto1.sam" ||
+    die "@PG DS of --damage auto-const"
+grep -q -- '--damage auto-const iteration 1: aligned at --damage 0.3000:' "$TMP/auto1.err" || die "auto-const iteration log"
 RATE=$(rate_of "$TMP/auto1.sam")
-"$PYTHON" -I -c "import sys; r = float(sys.argv[1]); sys.exit(0 if abs(r - 0.12) < 0.01 else 1)" "$RATE" \
-    || die "estimate $RATE is not within 0.01 of the true rate 0.12"
-pass "--damage auto converges to $RATE (true rate 0.12); logged and in @PG DS"
-
-# 2. Every read is aligned with the final rate: the records equal a plain constant-model run.
+near "$RATE" 0.12 0.01 || die "estimate $RATE is not within 0.01 of the true rate 0.12"
 aln "$TMP/plain.sam" -t 1 --damage "$RATE" --damage-decay 0 "$G" "$TMP/reads.fq"
-diff <(records "$TMP/auto1.sam") <(records "$TMP/plain.sam") > /dev/null || die "auto records != --damage $RATE"
-pass "records = --damage $RATE --damage-decay 0"
+diff <(records "$TMP/auto1.sam") <(records "$TMP/plain.sam") > /dev/null || die "auto-const records != --damage $RATE"
+pass "--damage auto-const converges to $RATE (true rate 0.12); records = --damage $RATE --damage-decay 0"
 
-# 3. Threads, small batches (the estimation walks several batches) and standard input.
-aln "$TMP/auto4.sam" -t 4 --damage auto --damage-est-min 500 "$G" "$TMP/reads.fq"
+# 8. Threads, small batches and standard input.
+aln "$TMP/auto4.sam" -t 4 --damage auto-const --damage-est-min 500 "$G" "$TMP/reads.fq"
 diff <(records "$TMP/auto1.sam") <(records "$TMP/auto4.sam") > /dev/null || die "-t 4 != -t 1"
 [[ $(rate_of "$TMP/auto4.sam") == "$RATE" ]] || die "-t 4 rate"
-aln "$TMP/stdin.sam" -t 3 --damage auto --damage-est-min 500 "$G" - < "$TMP/reads.fq"
+aln "$TMP/stdin.sam" -t 3 --damage auto-const --damage-est-min 500 "$G" - < "$TMP/reads.fq"
 diff <(records "$TMP/auto1.sam") <(records "$TMP/stdin.sam") > /dev/null || die "stdin != file"
-aln "$TMP/small.sam" -t 2 --batch-size 300 --damage auto --damage-est-min 500 "$G" "$TMP/reads.fq"
+aln "$TMP/small.sam" -t 2 --batch-size 300 --damage auto-const --damage-est-min 500 "$G" "$TMP/reads.fq"
 RS=$(rate_of "$TMP/small.sam")
 [[ "$RS" == "$RATE" ]] || die "--batch-size 300: rate $RS != $RATE (the estimate must not depend on the batch size)"
 aln "$TMP/small_plain.sam" -t 2 --batch-size 300 --damage "$RS" --damage-decay 0 "$G" "$TMP/reads.fq"
 diff <(records "$TMP/small.sam") <(records "$TMP/small_plain.sam") > /dev/null || die "--batch-size 300 records"
-pass "-t 1 = -t 4 = standard input; --batch-size 300: same rate, = --damage $RS"
+pass "auto-const: -t 1 = -t 4 = standard input; --batch-size 300: same rate, = --damage $RS"
 
-# 4. Interleaved pairs: both mates count; same records as the plain run with the estimate.
-aln "$TMP/pairs.sam" -t 4 -p --damage auto --damage-est-min 500 "$G" "$TMP/pairs.fq"
+# 9. Interleaved pairs: both mates count; same records as the plain run with the estimate.
+aln "$TMP/pairs.sam" -t 4 -p --damage auto-const --damage-est-min 500 "$G" "$TMP/pairs.fq"
 RP=$(rate_of "$TMP/pairs.sam")
-"$PYTHON" -I -c "import sys; r = float(sys.argv[1]); sys.exit(0 if abs(r - 0.12) < 0.015 else 1)" "$RP" \
-    || die "pairs: estimate $RP is not within 0.015 of 0.12"
+near "$RP" 0.12 0.015 || die "pairs: estimate $RP is not within 0.015 of 0.12"
 aln "$TMP/pairs_plain.sam" -t 2 -p --damage "$RP" --damage-decay 0 "$G" "$TMP/pairs.fq"
 diff <(records "$TMP/pairs.sam") <(records "$TMP/pairs_plain.sam") > /dev/null || die "pairs records"
 [[ $(grep -vc '^@' "$TMP/pairs.sam") -eq 3000 ]] || die "pairs: record count"
-pass "pairs: estimate $RP, records = --damage $RP --damage-decay 0"
+pass "auto-const pairs: estimate $RP, records = --damage $RP --damage-decay 0"
 
-# 5. Too few informative reads: warning, the provisional rate (0.3), DS says so.
+# 10. Too few informative reads: warning, the provisional rate (0.3), DS says so.
 head -n 400 "$TMP/reads.fq" > "$TMP/few.fq"
-aln "$TMP/few.sam" --damage auto --damage-est-min 500 "$G" "$TMP/few.fq"
-grep -q 'warning: --damage auto: too few informative reads' "$TMP/stderr" || die "fallback warning"
-grep -q 'DS:--damage auto: fallback rate 0.3000' "$TMP/few.sam" || die "fallback DS"
+aln "$TMP/few.sam" --damage auto-const --damage-est-min 500 "$G" "$TMP/few.fq"
+grep -q 'warning: --damage auto-const: too few informative reads' "$TMP/stderr" || die "fallback warning"
+grep -q 'DS:--damage auto-const: fallback rate 0.3000' "$TMP/few.sam" || die "fallback DS"
 aln "$TMP/few_plain.sam" --damage 0.3 --damage-decay 0 "$G" "$TMP/few.fq"
 diff <(records "$TMP/few.sam") <(records "$TMP/few_plain.sam") > /dev/null || die "fallback records"
 # A small input that has enough reads converges on repeated passes over it.
-aln "$TMP/few2.sam" --damage auto --damage-est-min 50 "$G" "$TMP/few.fq"
-grep -q 'DS:--damage auto: rate [0-9.]* (converged' "$TMP/few2.sam" || die "small input convergence"
-pass "fallback with a warning when too few informative reads; small inputs converge over repeated passes"
+aln "$TMP/few2.sam" --damage auto-const --damage-est-min 50 "$G" "$TMP/few.fq"
+grep -q 'DS:--damage auto-const: rate [0-9.]* (converged' "$TMP/few2.sam" || die "small input convergence"
+pass "auto-const: fallback with a warning when too few informative reads; small inputs converge over repeated passes"
 
-# 6. Option errors and warnings.
+# 11. Option errors and warnings.
 expect_failure 'cannot be combined with --bwa-compat' "$BREWERY" aln --damage auto --bwa-compat "$G" "$TMP/few.fq"
-expect_failure 'cannot be combined with --damage-decay' "$BREWERY" aln --damage auto --damage-decay 0.1 "$G" "$TMP/few.fq"
+expect_failure 'cannot be combined with --bwa-compat' "$BREWERY" aln --damage auto-const --bwa-compat "$G" "$TMP/few.fq"
+expect_failure 'estimates --damage-decay and --damage-floor' "$BREWERY" aln --damage auto --damage-decay 0.1 "$G" "$TMP/few.fq"
+expect_failure 'estimates --damage-decay and --damage-floor' "$BREWERY" aln --damage auto --damage-floor 0.01 "$G" "$TMP/few.fq"
+expect_failure 'cannot be combined with --damage-decay > 0' "$BREWERY" aln --damage auto-const --damage-decay 0.1 "$G" "$TMP/few.fq"
 expect_failure 'must be in \[0.0001, 1\)' "$BREWERY" aln --damage auto --damage-tol 0 "$G" "$TMP/few.fq"
 expect_failure 'expected a or ab' "$BREWERY" aln --damage auto --damage-est-rule b "$G" "$TMP/few.fq"
-expect_failure "must be a number in \[0, 1\) or 'auto'" "$BREWERY" aln --damage automatic "$G" "$TMP/few.fq"
+expect_failure "must be a number in \[0, 1\), 'auto' or 'auto-const'" "$BREWERY" aln --damage automatic "$G" "$TMP/few.fq"
 aln "$TMP/tol.sam" --damage-tol 0.02 --damage 0.2 "$G" "$TMP/few.fq"
-grep -q 'warning: --damage-tol ignored: they apply to --damage auto only' "$TMP/stderr" || die "ignored-option warning"
-aln "$TMP/dec0.sam" --damage auto --damage-decay 0 --damage-est-rule a --damage-est-mapq 30 --damage-tol 0.005 \
+grep -q 'warning: --damage-tol ignored: they apply to --damage auto / auto-const only' "$TMP/stderr" || die "ignored-option warning"
+aln "$TMP/dec0.sam" --damage auto-const --damage-decay 0 --damage-est-rule a --damage-est-mapq 30 --damage-tol 0.005 \
     --damage-est-min 50 --damage-est-max 200 "$G" "$TMP/few.fq"
 grep -q 'informative reads (MAPQ >= 30, rule (a) only)' "$TMP/stderr" || die "--damage-est-* options in the log"
-pass "errors: --bwa-compat, --damage-decay > 0, bad --damage-tol/--damage-est-rule/--damage; warning without auto"
+pass "errors: --bwa-compat, --damage-decay/--damage-floor with auto, --damage-decay > 0 with auto-const, bad values"
 
 finish
