@@ -334,7 +334,7 @@ bool fit_damage_curve(const std::vector<uint64_t>& bin_sites, const std::vector<
             ll.set_decay(decay);
             const double amp = golden_max(0.0, kMax - floor, [&](double x) { return ll(floor, x); });
             const double v = ll(floor, amp);
-            if (v > best || best_decay == 0.0) {
+            if (k == 1 || v > best) {  // ties: the smallest decay
                 best = v;
                 best_decay = decay;
                 best_amp = amp;

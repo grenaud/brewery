@@ -43,7 +43,8 @@ src/
     ry_search.hpp       RySearcher: bwa's bwt_match_gap on the RY index (+ ry_search_impl.hpp, template)
     row_set.{hpp,cpp}   row mode's row sets: PEXT split kernels (row_set_kernel.inc, BMI2 + portable), arena
     scoring.{hpp,cpp}   score units, bwa_cal_maxdiff, the damage budget d_max(m), accept(), approx_mapq
-    damage_auto.{hpp,cpp} --damage auto: the iterated estimate of a constant damage rate (DESIGN §5.7)
+    damage_auto.{hpp,cpp} --damage auto / auto-const: the iterated estimate of the positional damage model
+                        (per-distance site counts from CIGAR + MD, ML fit) or of a constant rate (DESIGN §5.7)
     verify.{hpp,cpp}    Verifier: DNA verification of an RY hit, accept-aware
     banded.{hpp,cpp}    base classes, counts, MD/NM, the banded gapped DP (incl. exact rule (b))
     refine.{hpp,cpp}    bwa_refine_gapped's ksw_global and fix-ups (--bwa-compat CIGARs)
