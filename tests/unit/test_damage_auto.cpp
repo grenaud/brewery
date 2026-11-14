@@ -394,34 +394,46 @@ TEST_CASE("align.damage_auto.coarse_first_iteration") {
         CHECK_EQ(e.units_aligned, uint64_t{500 + 4 * 2000});
     }
     {
-        // The iteration cap after the coarse iteration: its estimate, not converged, no reuse.
+        // The iteration cap at the coarse iteration: never its estimate (fallback), no reuse.
         DamageAutoOptions m = o;
         m.max_iterations = 1;
-        FakeAligner fa(0.3, 0.5);
+        FakeAligner fa(0.1, 0.5);
         Input in(100000, 3000);
         std::vector<std::vector<ReadUnit>> buffered;
         const DamageEstimate e = estimate_damage(fa, m, in.source(), buffered);
         CHECK(!e.converged);
-        CHECK(!e.fallback);
+        CHECK(e.fallback);
         REQUIRE_EQ(e.iterations.size(), size_t{1});
-        CHECK(e.params == e.iterations[0].estimate);
+        CHECK_EQ(e.params.end, o.start);
         CHECK(e.reuse.empty());
+        // ... and at the first full iteration: its estimate, not converged.
+        m.max_iterations = 2;
+        FakeAligner fb(0.1, 0.5);
+        Input in2(100000, 3000);
+        std::vector<std::vector<ReadUnit>> b2;
+        const DamageEstimate f = estimate_damage(fb, m, in2.source(), b2);
+        CHECK(!f.converged);
+        CHECK(!f.fallback);
+        REQUIRE_EQ(f.iterations.size(), size_t{2});
+        CHECK(f.params == f.iterations[1].estimate);
+        CHECK(f.reuse.empty());
     }
     {
         // 1,200 informative reads: the coarse iteration completes, the full one cannot (a whole pass
-        // too few): the coarse estimate, not converged, too_few.
+        // too few): the provisional rate (fallback), as without the coarse iteration.
         FakeAligner fa(0.1, 0.5, 1200);
         Input in(1500, 256);
         std::vector<std::vector<ReadUnit>> buffered;
         const DamageEstimate e = estimate_damage(fa, o, in.source(), buffered);
         CHECK(!e.converged);
-        CHECK(!e.fallback);
-        CHECK(e.too_few);
+        CHECK(e.fallback);
+        CHECK(!e.too_few);
         REQUIRE_EQ(e.iterations.size(), size_t{1});
         CHECK(e.iterations[0].coarse);
-        CHECK(e.params == e.iterations[0].estimate);
+        CHECK_EQ(e.params.end, o.start);
         CHECK(e.reuse.empty());
         CHECK_EQ(e.partial.reads, uint64_t{1200});
+        CHECK(e.summary().find("fallback rate 0.3000") != std::string::npos);
     }
     {
         // 300 informative reads: not even the coarse iteration, the fallback.

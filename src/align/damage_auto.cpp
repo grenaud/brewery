@@ -468,7 +468,7 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
             if (avail <= pos) {  // the set is complete: wrap around (or stop)
                 first_pass = false;
                 if (est.set_units == 0 || acc_units >= est.set_units) {  // empty, or a whole pass too few
-                    est.too_few = !est.iterations.empty();
+                    est.too_few = true;
                     break;
                 }
                 pos = 0;
@@ -593,15 +593,19 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
             if (static_cast<int>(est.iterations.size()) >= o.max_iterations) break;
             aligner.restart_with_damage(params.end, params.decay, params.floor);
         } else if (!first_pass && acc_units >= est.set_units) {
-            est.too_few = !est.iterations.empty();
+            est.too_few = true;
             break;  // a whole pass over the set at this setting has too few informative reads
         }
         if (!first_pass && pos == est.set_units) pos = 0;  // end of a later pass: wrap around
     }
     est.input_ended = input_done && pulled < o.max_units;
     est.partial = acc;
-    if (est.iterations.empty()) {
+    // No full iteration completed (the coarse one is only a starting point): the provisional
+    // parameters, as before the coarse iteration existed.
+    const bool full = std::any_of(est.iterations.begin(), est.iterations.end(), [](const DamageIteration& it) { return !it.coarse; });
+    if (!full) {
         est.fallback = true;
+        est.too_few = false;
         est.params = initial;
     } else {
         // Converged: the parameters the last iteration was aligned with (its results are those of

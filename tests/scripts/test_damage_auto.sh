@@ -259,7 +259,14 @@ grep -q 'DS:--damage auto: fallback model --damage 0.3000 --damage-decay 0.1000 
     die "auto: fallback DS"
 aln "$TMP/posfew_plain.sam" "$G" "$TMP/posfew.fq"
 diff <(records "$TMP/posfew.sam") <(records "$TMP/posfew_plain.sam") > /dev/null || die "auto: fallback records"
-pass "auto: fallback to the default model with a warning when too few informative reads"
+# Only the coarse first iteration completes: still the fallback (the coarse estimate is never used).
+head -n 2000 "$TMP/pos.fq" > "$TMP/posfew2.fq"
+aln "$TMP/posfew2.sam" --damage auto --damage-est-min 1000 --damage-est-first 200 "$G" "$TMP/posfew2.fq"
+grep -q -- '--damage auto iteration 1 (coarse)' "$TMP/stderr" || die "auto: coarse iteration of the small input"
+grep -q 'warning: --damage auto: too few informative reads' "$TMP/stderr" || die "auto: coarse-only fallback warning"
+aln "$TMP/posfew2_plain.sam" "$G" "$TMP/posfew2.fq"
+diff <(records "$TMP/posfew2.sam") <(records "$TMP/posfew2_plain.sam") > /dev/null || die "auto: coarse-only fallback records"
+pass "auto: fallback to the default model with a warning when too few informative reads (also after a coarse iteration)"
 
 # ---- --damage auto-const: the constant model --------------------------------------------------------
 

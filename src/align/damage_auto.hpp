@@ -49,7 +49,9 @@
 // the set is walked again from its start (so a small input still converges, on all of its reads).
 // Without convergence after max_iterations, the last estimate is used; when a whole pass over the
 // set at one setting has fewer informative reads than the iteration needs, the last estimate is
-// used if an iteration (the coarse one included) has completed, else the provisional parameters.
+// used if a full iteration has completed, else the provisional parameters (fallback; also when
+// only the coarse iteration completed, or max_iterations is 1 with a coarse first iteration: the
+// coarse estimate is never the result).
 //
 // The final parameters. On convergence they are the parameters the last iteration's reads were
 // ALIGNED with (DamageIteration::aligned_at; its estimate is within the tolerance of them by the
@@ -246,9 +248,9 @@ struct DamageEstimate {
     /// estimate (fallback: the provisional parameters).
     DamageParams params;
     bool converged = false;
-    bool fallback = false;    ///< no iteration completed: params = the provisional ones
+    bool fallback = false;    ///< no full iteration completed: params = the provisional ones
     /// The last iteration ended on a whole pass over the set with too few informative reads (an
-    /// earlier iteration completed: params = its estimate, not converged).
+    /// earlier full iteration completed: params = its estimate, not converged).
     bool too_few = false;
     uint64_t set_units = 0;       ///< units of the estimation set (the first min(max_units, input))
     uint64_t units_aligned = 0;   ///< units aligned for the estimate (> set_units after wrapping around)
