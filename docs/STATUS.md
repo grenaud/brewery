@@ -21,7 +21,9 @@ with a seed) awaits a decision (§7). Three problems remain open:
    reads explained by many C→T/G→A events (§6.9). **Since S4 (2026-11-11, §6.10) the default is the
    positional damage model** (`--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`): hg38 9,435 decoys at
    MAPQ ≥ 25 (-36%) with 345 more endogenous reads placed, chr1 913 (-46%) with 22 more, at 1.3-1.8x the
-   constant model's CPU (hg38 0.62x bwa). Still 2.6x bwa's decoys on hg38.
+   constant model's CPU (hg38 0.62x bwa). Still 2.6x bwa's decoys on hg38. **Since 2026-11-14 the default
+   estimates the positional model from the input** (`--damage auto`, DESIGN §5.7); the figures in this
+   document were measured with fixed models, and `--damage 0.3` gives the fixed default model of S4.
 2. *(Solved by the speed plan, STEPS.md.)* CPU time was 2.4-10x bwa's on rCRS and up to 160x on
    contaminants against chr21. After Steps 1-3 the default uses 0.38x bwa's CPU on the hg38 chr1 sets,
    0.34x on rCRS and 0.52x on chr21 (`--fast`: 0.25x / 0.32x / 0.33x). On the whole of hg38 primary (§6.9):
@@ -38,7 +40,7 @@ with a seed) awaits a decision (§7). Three problems remain open:
 | DNA verification | ungapped and banded gapped DP pinned to the RY hit's locus, after a Myers bit-vector lower bound; returns the lowest-score alignment that `accept()` takes, exactly for rule (a) and rule (b); bwa's ksw refinement for `--bwa-compat` CIGARs. |
 | single-end engine | `-q` trimming (XC), N rejection, D = `bwa_cal_maxdiff`, locus merging, bwa's reporting window with d* = max, top2b, c1/c2, MAPQ, random primary among equal best hits (seeded by read name: output independent of threads and batches), XT/X0/X1/XM/XO/XG/NM/MD/YD/XN/XA, threads. Every candidate row is verified by default (`--max-verify 0`). |
 | paired-end engine | bwa sampe (`pairing.hpp`): insert size per batch (`infer_isize`), FR pairing with sampe's pair score and MAPQ rules, proper flag, RNEXT/PNEXT/TLEN, SM/AM, XA as sampe, unmapped mate placed at its mate, Smith-Waterman mate rescue (`bwa_paired_sw` with bwa's ksw; damage-aware scores by default). |
-| `--damage auto` | (2026-11-13, DESIGN §5.7) the positional model estimated from the input: per-distance C→T/G→A events / damageable sites of unique MAPQ ≥ 25 primaries (from CIGAR + MD, the read type's curves), binomial ML fit of (end, decay, floor), iterated until the curve moves by < `--damage-tol` and the floor by < `--damage-tol`/10 (10,000 informative reads per iteration); equals a plain `--damage E --damage-decay D --damage-floor F` run; logged and in `@PG DS`. Tested on synthetic curves (`unit.damage_auto`, `cli.damage_auto`). chr21 sim sets (50k reads, DESIGN §5.7): estimates within 0.004 (end), 0.005 (decay), 0.0004 (floor) of the fit of the true damage, 2-3 iterations; most endogenous reads at MAPQ ≥ 25 of all modes, 2.6-11x fewer contaminants than the default. Not yet on chr1/hg38. |
+| `--damage auto` | (2026-11-13, DESIGN §5.7; the default since 2026-11-14, `--damage 0.3` for the fixed model) the positional model estimated from the input: per-distance C→T/G→A events / damageable sites of unique MAPQ ≥ 25 primaries (from CIGAR + MD, the read type's curves), binomial ML fit of (end, decay, floor), iterated until the curve moves by < `--damage-tol` and the floor by < `--damage-tol`/10 (10,000 informative reads per iteration); equals a plain `--damage E --damage-decay D --damage-floor F` run; logged and in `@PG DS`. Tested on synthetic curves (`unit.damage_auto`, `cli.damage_auto`). chr21 sim sets (50k reads, DESIGN §5.7): estimates within 0.004 (end), 0.005 (decay), 0.0004 (floor) of the fit of the true damage, 2-3 iterations; most endogenous reads at MAPQ ≥ 25 of all modes, 2.6-11x fewer contaminants than the default. Not yet on chr1/hg38. |
 | `--damage auto-const` | (2026-11-12 as `--damage auto`, DESIGN §5.7) the constant model at a rate estimated from the input: iterated δ̂ = Σ events / Σ damageable sites of unique MAPQ ≥ 25 primaries until it moves by < `--damage-tol`, then every read (the buffered first batches again) aligned with it; equals a plain `--damage <estimate> --damage-decay 0` run; logged and in `@PG DS`; fallback 0.3 with a warning. Tested on synthetic known rates (`unit.damage_auto`, `cli.damage_auto`). chr1/hg38 (§6.11, row S4-auto): estimates within +0.0005..+0.008 of the gargammel mean rate (hg38 decoys bias it up), 3 iterations; against the positional default hg38 -675 endogenous correct, wrong q25 29 → 78, but vi_none decoys q25 2,402 → 586; 0.73x bwa CPU (S4 0.62x). Default unchanged. |
 | I/O | BAM/SAM/CRAM/FASTQ(.gz) from files, `-`, `/dev/fd/N`, FIFOs; merged + paired reads in one BAM; two-file and interleaved FASTQ pairs; aux passthrough; input order kept. |
 
@@ -847,14 +849,21 @@ so the estimation (23,192 units for 15,000 reads) is 41-50 s of the 69-88 s.
   final pass (the estimate needs ~9,000 informative reads whatever the input size).
 * **Shipped default unchanged** (positional). `--damage auto` is the mode for libraries believed to be
   weakly damaged or of unknown damage when decoy suppression matters more than the last damaged reads.
+  (2026-11-14: the positional estimate, `--damage auto` since 2026-11-13, is now the default; the
+  constant estimate measured here is `--damage auto-const`, the "default" here is `--damage 0.3`.)
 
 ## 7. Known gaps and open decisions
 
-* **`--damage auto` (§6.11).** The constant rate at the library mean loses damaged reads against the
+* **`--damage auto-const` (§6.11; `--damage auto` at the time).** The constant rate at the library mean loses damaged reads against the
   positional default (hg38 -675 correct, wrong q25 29 → 78); decoys bias the estimate up by ≤ 0.008 on
   hg38; the estimation sub-chunks (4,096 units, one barrier each) leave threads idle on slow reads
   (hg38 vi_extreme: 170 s wall for 417 s CPU at -t 6). A positional *estimated* model (end + interior
-  rates from the same counts) is the natural next step if auto is to compete on damaged data.
+  rates from the same counts) is the natural next step if auto is to compete on damaged data (done:
+  `--damage auto`, 2026-11-13, the default since 2026-11-14).
+* **The estimate as the default (2026-11-14, DESIGN §5.7).** Every default run keeps the first 1,000,000
+  read units in memory, and an input with fewer than 10,000 informative reads is aligned twice (the
+  failed estimate, then the fixed default model; chr1_m15000: about 2x the CPU of `--damage 0.3`). The
+  provisional / fixed default values (0.3 / 0.1 / 0.1) are to be re-chosen separately.
 * **Short decoys on the whole genome (hg38, §6.9, §6.10).** With the constant model 14,745 of 228,134
   decoy reads map at MAPQ ≥ 25 (bwa 3,699), 80% of them 30-39 bp reads aligned through 4-17 C→T/G→A
   events. The positional model (default since S4) brings this to 9,435 (30-39 bp: 6,493). The rest have

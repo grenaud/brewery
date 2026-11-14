@@ -3,8 +3,9 @@
 BreWeRY is a `bwa aln`-style short-read aligner for ancient DNA. Its FM-index is built over the two-letter
 RY alphabet: A,G → R and C,T → Y, which is the low bit of the 2-bit code. Under this alphabet, C→T and G→A
 deamination is invisible to the backward search. Candidate hits are then verified in DNA space against the
-2-bit reference. Substitutions that damage can explain are scored with a constant C→T / G→A damage
-probability; all other substitutions are scored as ordinary mismatches.
+2-bit reference. Substitutions that damage can explain are scored with a C→T / G→A damage probability
+that depends on the distance from the molecule end, estimated from the input by default; all other
+substitutions are scored as ordinary mismatches.
 
 Goals:
 
@@ -24,9 +25,12 @@ reads bwa misses and is faster than bwa: on simulated hg38 chr1 sets it places 8
 reads correctly against bwa's 75.1% at 0.48x bwa's CPU time (constant damage model: 0.38x, `--fast`: 0.25x),
 on rCRS 0.93x (constant model 0.36x) and on chr21 0.62x ([docs/STEPS.md](docs/STEPS.md)). Its own RY difference budget gives up a few bwa hits with several
 transversions or indels (0-0.1% of bwa's correctly placed reads). On the whole of hg38 primary (simulated,
-414k reads) the default places 155,282 endogenous reads correctly against bwa's 136,814 at 0.62x bwa's CPU.
-The default damage model is positional (since 2026-11-11): the C→T/G→A rate decays from the molecule
-ends towards a floor (docs/CALIBRATION.md §7). Open issues: BreWeRY still maps more decoy reads than bwa
+414k reads) `--adna` with the fixed default damage model places 155,282 endogenous reads correctly against
+bwa's 136,814 at 0.62x bwa's CPU. (These figures were measured with the fixed damage model, before the
+estimate became the default.)
+The damage model is positional (since 2026-11-11): the C→T/G→A rate decays from the molecule
+ends towards a floor (docs/CALIBRATION.md §7). Since 2026-11-14 its parameters are estimated from the
+input by default (`--damage auto`); `--damage 0.3` gives the fixed default model used before. Open issues: BreWeRY still maps more decoy reads than bwa
 (hg38: 9,435 bacterial/random reads at MAPQ ≥ 25 against bwa's 3,699; chr1: 913 against 388), and mtDNA reads
 across the origin stay unmapped. Details: [docs/STATUS.md](docs/STATUS.md).
 
@@ -82,8 +86,9 @@ brewery aln --bwa-compat -n 0.01 -o 2 -l 16500 ref.fa in.bam > out.sam        # 
 | `--fast --seed-min-len 16 --damage-decay 0` | | 0.19x | 24,204 | 485 |
 
 (15,000-molecule subsample of each of four damage levels, 62,137 reads; docs/STEPS.md, rows S4 and Step 3;
-`--fast` was measured with the constant model only. On the whole of hg38 the default uses 0.62x bwa's CPU
-and `--sensitive` 1.16x.)
+measured with fixed damage models (rows without `--damage-decay 0`: the fixed default 0.3 / 0.1 / 0.1),
+before the estimate became the default; `--fast` was measured with the constant model only. On the whole
+of hg38 `--adna` with the fixed default model uses 0.62x bwa's CPU and `--sensitive` 1.16x.)
 Without a mode, BreWeRY uses `--adna` (`-n 0.01 -o 2 -l 16500`) on every core (`-t 0`). `--bwa-defaults` gives
 bwa aln's generic settings (`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
 
@@ -101,16 +106,24 @@ bwa aln's generic settings (`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
   options are long options here: `--max-insert` (`-a`), `--max-pair-occ` (`-o`), `--ap-prior` (`-c`),
   `--xa-hits` (`-n`), `--xa-hits-disc` (`-N`), `--no-mate-sw` (`-s`), `--force-isize` (`-A`).
 - **Read group:** `-r '@RG\tID:..'`.
-- **Damage:** the default is the positional model (docs/DESIGN.md §5.6): the C→T / G→A rate is
-  `--damage` (0.3) at the molecule ends and decays by `--damage-decay` (0.1) per base towards
-  `--damage-floor` (0.1), C→T from the 5' end and G→A from the 3' end of merged/single reads, C→T from
+- **Damage:** the model is positional (docs/DESIGN.md §5.6): the C→T / G→A rate is
+  `--damage` at the molecule ends and decays by `--damage-decay` per base towards
+  `--damage-floor`, C→T from the 5' end and G→A from the 3' end of merged/single reads, C→T from
   the 5' end only for mates. **Give `--ss-library` for single-stranded libraries** (C→T at both ends).
   Damage events are scored by position and rule (b) uses the Poisson-binomial tail of the aligned C/G
-  sites. The defaults were calibrated on simulated data with high interior damage (docs/CALIBRATION.md
-  §7); `--damage-decay 0` gives the constant model (one rate `--damage` everywhere, the default before
-  2026-11-11).
-  **`--damage auto`** estimates the positional model (`--damage`, `--damage-decay`, `--damage-floor`)
-  from the input (docs/DESIGN.md §5.7): reads are aligned with the default model, the C→T/G→A events of
+  sites. **By default (since 2026-11-14) the three parameters are estimated from the input**, as with
+  `--damage auto` (below). A fixed model is used instead when `--damage FLOAT`, `--damage-decay` or
+  `--damage-floor` is given: the fixed default model `--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`
+  with the values given, so **`--damage 0.3` gives the fixed default model** (the default from 2026-11-11
+  to 2026-11-14), `--damage-floor 0.01` alone gives 0.3 / 0.1 / 0.01, and `--damage-decay 0` the constant
+  model (one rate `--damage` everywhere, the default before 2026-11-11). The fixed defaults were
+  calibrated on simulated data with high interior damage (docs/CALIBRATION.md §7). `--bwa-compat` has no
+  damage model, so nothing is estimated with it. The presets (`--adna`, `--fast`, ...) do not change the
+  damage model. The estimate keeps the first `--damage-est-max` (1,000,000) read units in memory, and an
+  input with too few informative reads (below) is aligned twice; such a run keeps the fixed default
+  model and says so at the info level (a warning with an explicit `--damage auto`).
+  **`--damage auto`** (the default) estimates the positional model (`--damage`, `--damage-decay`, `--damage-floor`)
+  from the input (docs/DESIGN.md §5.7): reads are aligned with the fixed default model, the C→T/G→A events of
   unique reads with MAPQ ≥ 25 are counted by distance from the molecule end (from CIGAR + MD, with the
   read type's curves and `--ss-library`), the curve is fitted by maximum likelihood (a coarse first fit
   on `--damage-est-first` reads, 2,000, unless the input is too small for a full fit to follow), and this is repeated on the next reads until the curve changes by
@@ -118,18 +131,21 @@ bwa aln's generic settings (`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
   were aligned with is the result. Their alignments are kept (single and merged reads), and every other
   read, including the first ones (kept in memory, so stdin works), is aligned with it. The model is
   logged and written to `@PG DS` as options (`--damage E --damage-decay D --damage-floor F`; a run with
-  them gives the same records); with too few informative reads (`--damage-est-min`, 10,000 per
-  iteration) the default model is kept with a warning. On simulated
+  them gives the same records), followed by `; estimated by default (...)` when no damage-model option
+  was given; with too few informative reads (`--damage-est-min`, 10,000 per
+  iteration) the fixed default model is kept, with a warning when `--damage auto` was given. On simulated
   chr21 sets it recovers the true curve (e.g. 0.3011 / 0.345 / 0.0109 for a simulated 0.30 / 0.35 / 0.01,
   0.011 with sequencing errors) in 2-3
-  iterations and places the most reads at MAPQ ≥ 25, with 2.6-11x fewer contaminants than the default.
+  iterations and places the most reads at MAPQ ≥ 25, with 2.6-11x fewer contaminants than the fixed
+  default model.
   **`--damage auto-const`** (what `--damage auto` was until 2026-11-13) estimates one constant rate
   instead (events per aligned C/G site, `--damage-est-min` 2,000). Measured on simulated chr1/hg38
   (docs/STATUS.md §6.11): within 0.008 of the true mean rate after 3 iterations; on undamaged data it maps
-  far fewer decoys than the default (hg38 vi_none MAPQ ≥ 25: 586 vs 2,402), on damaged data it places
-  fewer reads than the positional default (hg38 -675 of 186,011, more wrong at MAPQ ≥ 25: 78 vs 29) since
-  one mean rate underweights terminal damage; 0.73x bwa's CPU on hg38 (default 0.62x). Neither works with
-  `--bwa-compat`; `--damage auto` cannot be combined with `--damage-decay` / `--damage-floor`.
+  far fewer decoys than the fixed default model (hg38 vi_none MAPQ ≥ 25: 586 vs 2,402), on damaged data it
+  places fewer reads than the fixed positional model (hg38 -675 of 186,011, more wrong at MAPQ ≥ 25: 78 vs
+  29) since one mean rate underweights terminal damage; 0.73x bwa's CPU on hg38 (fixed default 0.62x).
+  Neither can be given with `--bwa-compat`; `--damage auto` cannot be combined with `--damage-decay` /
+  `--damage-floor`.
   `--bwa-compat` scores damage like any mismatch, to reproduce bwa's hits. The `YD:i` tag counts the
   substitutions explained by damage. `--dmg-fnr`, `--dmg-min-len`, `--dmg-min-info`, `--dmg-alpha` and
   `--dmg-mapq` calibrate the damage acceptance rule; they are off by default, and docs/CALIBRATION.md

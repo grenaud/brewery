@@ -14,6 +14,10 @@ holds for mtDNA references only; for large references see STATUS §7.
 model, `--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`,** chosen on the hg38 chr1 sets and checked on
 hg38 (more endogenous reads placed, 36-46% fewer decoys at MAPQ ≥ 25, 1.3-1.8x the CPU of the constant
 model, still 0.5-0.6x bwa's). `--damage-decay 0` restores the constant model that §1-6 calibrate.
+**Update 2026-11-14: the default of `brewery aln` now estimates the positional model from the input
+(`--damage auto`, DESIGN §5.7);** the model above is the fixed default model, used when `--damage FLOAT`,
+`--damage-decay` or `--damage-floor` is given (`--damage 0.3` alone selects it) and as the provisional
+model of the estimate. The measurements in this document are of fixed models.
 
 ## 1. Summary
 

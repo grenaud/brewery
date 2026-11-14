@@ -43,7 +43,7 @@ src/
     ry_search.hpp       RySearcher: bwa's bwt_match_gap on the RY index (+ ry_search_impl.hpp, template)
     row_set.{hpp,cpp}   row mode's row sets: PEXT split kernels (row_set_kernel.inc, BMI2 + portable), arena
     scoring.{hpp,cpp}   score units, bwa_cal_maxdiff, the damage budget d_max(m), accept(), approx_mapq
-    damage_auto.{hpp,cpp} --damage auto / auto-const: the iterated estimate of the positional damage model
+    damage_auto.{hpp,cpp} --damage auto (the default) / auto-const: the iterated estimate of the positional damage model
                         (per-distance site counts from CIGAR + MD, ML fit) or of a constant rate (DESIGN §5.7)
     verify.{hpp,cpp}    Verifier: DNA verification of an RY hit, accept-aware
     banded.{hpp,cpp}    base classes, counts, MD/NM, the banded gapped DP (incl. exact rule (b))
@@ -303,7 +303,9 @@ The driver calls it once per batch from a single thread.
   `max_diff`. `-e N` (N > 0) clears `gape_mode`. `-N` sets `max_top2 = INT_MAX`.
 - **samse/sampe parameters** are `max_xa_hits`, `max_insert` and `max_pair_occ`.
 - **BreWeRY parameters:**
-  - `damage` is the constant C→T/G→A probability. The default of 0.3 is provisional.
+  - `damage`, `damage_decay`, `damage_floor`: the fixed damage model (default 0.3 / 0.1 / 0.1, provisional;
+    DESIGN §5.6). `brewery aln` estimates them by default (`--damage auto`, DESIGN §5.7) and uses these
+    values only for a fixed model or as the provisional model of the estimate.
   - `bwa_compat` scores damage like any mismatch.
   - `max_verify` (`--max-verify`, default 0 = no cap) caps the candidate positions verified per read
     (section 4.8).
@@ -364,7 +366,9 @@ w.close();               // throws Error on write/flush failure; the destructor 
   - `-0/-1/-2` are rejected: one pass handles single, merged and paired reads.
   - `-p` means interleaved FASTQ.
   - `-r` sets the read group.
-  - The remaining options have long names only: `--damage`, the positional damage model
+  - The remaining options have long names only: `--damage` (default `auto`: the estimate of
+    `damage_auto.hpp`, unless `--damage FLOAT`, `--damage-decay`, `--damage-floor` or `--bwa-compat` is
+    given; `DamageAutoOptions::by_default`, set in `parse_aln_command_line`), the positional damage model
     `--damage-decay/--damage-floor/--ss-library` (`DamageModel`/`DamageProfile`, scoring.hpp; DESIGN
     §5.6; the read type comes from `ReadKind` and `Read::lone_mate` in `Engine::Impl::align_read`),
     `--bwa-compat`, the rule-(b) calibration

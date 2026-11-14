@@ -246,8 +246,12 @@ For each RY hit (SA interval and path counters):
 
 ### 5.6 Positional damage model (`--damage-decay`, 2026-11-11)
 
-The default since 2026-11-11 (`--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`, chosen on the
-hg38 chr1 sets and checked on hg38, CALIBRATION.md §7). `--damage-decay 0` gives the constant model
+The fixed default model since 2026-11-11 (`--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`, chosen on
+the hg38 chr1 sets and checked on hg38, CALIBRATION.md §7). It was the default of `brewery aln` until
+2026-11-14; since then the default estimates the three parameters from the input (§5.7), and the fixed
+model is used when `--damage FLOAT`, `--damage-decay` or `--damage-floor` is given, with the values given
+and these defaults for the others (`--damage 0.3` alone: the fixed default model). It is also the
+provisional model of the estimate. `--damage-decay 0` gives the constant model
 above (the same code path and output as before the positional model existed). With
 `--damage-decay λ > 0`:
 
@@ -341,15 +345,40 @@ above (the same code path and output as before the positional model existed). Wi
   `--damage-floor` without `--damage-decay`, and the three options with `--bwa-compat`, log a
   warning that they are ignored; the two cheap rejection bounds above. Speed is in STATUS.md.
 
-### 5.7 Estimated damage model (`--damage auto`, `--damage auto-const`; 2026-11-12, positional 2026-11-13)
+### 5.7 Estimated damage model (`--damage auto`, `--damage auto-const`; 2026-11-12, positional 2026-11-13, default 2026-11-14)
 
 `--damage auto` aligns with the positional model (§5.6) at parameters (δ_end, λ, floor) estimated from
 the input itself; `--damage auto-const` aligns with the constant model (§5, `--damage-decay 0`) at a rate
 δ estimated from the input (this was `--damage auto` until 2026-11-13). Code:
 `src/align/damage_auto.{hpp,cpp}`; the driver is `cli/aln_cmd.cpp`. Why the positional estimate: on
 real libraries the C→T/G→A rate is 0.2-0.4 at the molecule ends and 0.005-0.03 inside, so one constant
-rate underweights the ends, while the positional default (0.3 / 0.1 / 0.1) has an interior rate far above
-that of most libraries and lets contaminant reads align through interior C→T/G→A.
+rate underweights the ends, while the fixed positional default (0.3 / 0.1 / 0.1) has an interior rate far
+above that of most libraries and lets contaminant reads align through interior C→T/G→A.
+
+* **The default (2026-11-14).** Without a damage-model option `brewery aln` runs as with `--damage auto`
+  (`DamageAutoOptions::by_default`, set in `parse_aln_command_line`). The rule:
+  * a fixed model when `--damage FLOAT` (the last `--damage`), `--damage-decay` or `--damage-floor` is
+    given: the fixed default model of §5.6 with the values given, exactly as before (`--damage 0.3`: the
+    fixed default model; `--damage-floor 0.01`: 0.3 / 0.1 / 0.01; `--damage-decay 0`: the constant model at
+    0.3); the `--damage-tol` / `--damage-est-*` options are then ignored with a warning;
+  * no damage model with `--bwa-compat`, which turns the implicit estimate off silently (an explicit
+    `--damage auto` or `auto-const` with it stays an error, as does an explicit `--damage auto` with
+    `--damage-decay` / `--damage-floor`);
+  * otherwise the estimate, with `--ss-library` (ss curves) and the `--damage-tol` / `--damage-est-*`
+    options as for `--damage auto`; `--damage auto-const` keeps its meaning. The presets (`--adna`,
+    `--fast`, `--sensitive`, `--bwa-defaults`) do not change the choice.
+
+  The estimate is the same as with an explicit `--damage auto` (same records); only the reporting
+  differs: the start line, the result line and `@PG DS` keep their `--damage auto: ` prefix and end with
+  `; estimated by default (no --damage, --damage-decay or --damage-floor given)`, and too few informative
+  reads in the whole input (the fallback below) is logged at the info level instead of as a warning, so
+  that small inputs (tests, small samples) do not warn on every default run; their records are those of
+  the fixed default model either way. A fixed model is logged as `fixed damage model: --damage E
+  --damage-decay D --damage-floor F` (or `--damage E --damage-decay 0 (constant)`). Cost of the default
+  (below): the first `--damage-est-max` (1,000,000) units are kept in memory, and an input with too few
+  informative reads for a full iteration (fewer than 10,000 in the whole input, e.g. fewer than about
+  60,000 merged reads at the 17% informative of the dev21 sets) is aligned twice
+  (one pass for the estimate, then the final pass at the fixed default model); `--damage 0.3` avoids both.
 
 * **Informative alignments** (both modes). The primaries of reads that are mapped, unique (XT:U,
   X0 = 1), MAPQ ≥ `--damage-est-mapq` (25) and not placed by the mate rescue (XT:M). Both mates of a
@@ -411,7 +440,7 @@ that of most libraries and lets contaminant reads align through interior C→T/G
   0.0811 / 0.0725; vi_extreme 0.1366 → 0.1392 / 0.1097; vi_ssextreme 0.1357 (C→T 0.271, G→A 0) →
   0.1363 / 0.1074. (a)+(b) is within +0.003 of the truth (sequencing errors add a little); (a) alone is
   biased low by up to 0.027, so `ab` stays the default.
-* **Iteration.** Start from the default model (`--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`;
+* **Iteration.** Start from the fixed default model (`--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`;
   auto-const: 0.3); align the next sub-chunks (4096 units) of the input at the current parameters until
   ≥ `--damage-est-min` informative reads (default 10,000 for auto, 2,000 for auto-const) have been seen at
   them; their estimate is the new setting (`Aligner::restart_with_damage(δ_end, λ, floor)`, λ = 0 for
@@ -479,7 +508,8 @@ that of most libraries and lets contaminant reads align through interior C→T/G
 * **Cost of the estimate after the reuse and the coarse first iteration (2026-11-14).** Development sets
   only (the five hg38 chr21 `dev21_*` sets, 171,700 merged reads each, about 17% informative; the four
   chr1_m15000 BAMs, 15,000 units with 3.5% pairs); `-t 2`, `nice 19` on the shared machine, CPU = user +
-  sys of the whole run, one run each; "default" = no `--damage` option (0.3 / 0.1 / 0.1, `--fast`);
+  sys of the whole run, one run each; "default" = no `--damage` option before 2026-11-14, i.e. the fixed
+  default model (0.3 / 0.1 / 0.1, `--fast`; now `--damage 0.3`);
   correct / wrong endogenous at MAPQ ≥ 25 (contaminant false positives at MAPQ ≥ 25: 0 on every dev21 run).
   Iterations: c = coarse, then the units of each iteration.
 
@@ -507,7 +537,7 @@ that of most libraries and lets contaminant reads align through interior C→T/G
   (two-fit agreement 8% / 33% / 54% at 1,000 / 2,000 / 5,000 reads) predict about the same expected cost
   from 1,000 to 2,000 and more at 5,000, so the default is K = 5 with a minimum of 2,000. The chr1_m15000
   sets have too few informative reads for a full iteration (about 5,700 in all), so both binaries fall
-  back to the default model with the same records. Before the review fix the new one first spent the
+  back to the fixed default model with the same records. Before the review fix the new one first spent the
   coarse iteration and a whole pass at its estimate (2.2-3.5x instead of 1.9-2.0x on these 15,000-unit
   inputs; vi_extreme's coarse estimate 0.50 / 0.065 / 0.0025 aligns slowly); now the coarse iteration is
   skipped there (the set at its rate holds fewer than 10,000 informative reads) and the cost is that of
@@ -517,8 +547,11 @@ that of most libraries and lets contaminant reads align through interior C→T/G
   auto also the interior events / sites, the estimate); `-v 4` adds the events / sites of bins x < 25.
   Then the result (converged or not, units, informative reads) is logged and written to `@PG DS`, the
   parameters as options: `--damage auto: --damage E --damage-decay D --damage-floor F (converged after
-  ...)`, `--damage auto-const: rate E (...)`.
-* **Restrictions.** `--bwa-compat` (no damage model) is an error for both. `--damage auto` estimates
+  ...)`, `--damage auto-const: rate E (...)`; as the default, followed by `; estimated by default (...)`.
+  The fallback, the iteration cap and too few reads for a later iteration are warnings (the fallback only
+  info under the default, above).
+* **Restrictions.** `--bwa-compat` (no damage model) is an error for both when given explicitly (it turns
+  the default estimate off). `--damage auto` estimates
   `--damage-decay` and `--damage-floor`, so giving either is an error; `--ss-library` selects the ss
   curves. `--damage auto-const` with `--damage-decay > 0` is an error; `--damage-floor` / `--ss-library`
   are ignored with a warning, as under `--damage-decay 0`.
@@ -531,7 +564,8 @@ that of most libraries and lets contaminant reads align through interior C→T/G
   vs 871 MB with all 300k units buffered).
 * **chr21 check (2026-11-13).** The first 50,000 reads of each of three `bench/sim_adna.py` chr21 sets of
   `bench/run_baseline.sh` (`work/baseline/chr21_n200000*`: 34,975 endogenous merged reads, 15,025
-  bacterial or random; index built with this binary, `-t 4`, `bench/eval_sam.py`, start ±10 bp). The
+  bacterial or random; index built with this binary, `-t 4`, `bench/eval_sam.py`, start ±10 bp; "default"
+  in the table below is the fixed default model, `--damage 0.3` since 2026-11-14). The
   "truth fit" is `fit_damage_curve` on the true damage bins of the endogenous reads without indels (read
   against the reference at the simulated locus, so sequencing errors and SNPs are included):
 
@@ -543,7 +577,7 @@ that of most libraries and lets contaminant reads align through interior C→T/G
 
   In all three the records of `--damage auto` equal those of a plain run with the printed parameters.
   Speed and accuracy (CPU s = user + sys of the whole run; endogenous correct, wrong and contaminants
-  mapped at MAPQ ≥ 25; default = 0.3 / 0.1 / 0.1; "estimate" = the plain run at the auto estimate, i.e.
+  mapped at MAPQ ≥ 25; default = the fixed default model 0.3 / 0.1 / 0.1; "estimate" = the plain run at the auto estimate, i.e.
   the alignment without the estimation's cost):
 
   | set | mode | CPU s | correct (all) | correct q25 | wrong q25 | contaminants q25 |
@@ -569,7 +603,7 @@ that of most libraries and lets contaminant reads align through interior C→T/G
   aligned at intermediate parameters: 2-3 iterations of 10,000 informative reads); on a library of
   millions of reads it is a few percent. Wall times on the shared machine were too noisy to report.
 * **auto-const on chr1 / hg38 (2026-11-12).** Quick accuracy on chr1_m15000 (6,855 endogenous reads,
-  start ±5 bp; default positional / auto-const / constant 0.3): correct q25 vi_none 5,622 / 5,688 /
+  start ±5 bp; fixed default positional / auto-const / constant 0.3): correct q25 vi_none 5,622 / 5,688 /
   5,582, vi_dhigh 5,585 / 5,578 / 5,526, vi_extreme 5,532 / 5,498 / 5,479; wrong q25 0-1 / 0-5 / 0; decoys
   q25 vi_none 230 / 33 / 399, vi_extreme 229 / 228 / 438. Full chr1/hg38 comparison: STATUS.md §6.11
   (row S4-auto of STEPS.md, measured as `--damage auto` before the rename).
