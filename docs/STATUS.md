@@ -852,6 +852,50 @@ so the estimation (23,192 units for 15,000 reads) is 41-50 s of the 69-88 s.
   (2026-11-14: the positional estimate, `--damage auto` since 2026-11-13, is now the default; the
   constant estimate measured here is `--damage auto-const`, the "default" here is `--damage 0.3`.)
 
+### 6.12 The fixed model's floor, and `--damage auto` as the default (2026-11-14)
+
+With `--damage auto` the default, the fixed model (`--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`)
+has two remaining roles: it seeds the first (coarse) iteration of the estimate, and it is the fallback for
+inputs with fewer than 10,000 informative reads. Its floor was varied (fixed model, every other value at
+its default) on development data only: the dev tooth M2_T (Hansen et al. 2017, ENA ERR1777527, first
+500,000 reads, not one of the paper's teeth; hg38), the five divergent chr21 sets and the four chr1 sets
+(15,000 molecules; all three below the estimate's 10,000 informative reads, so `auto` falls back there).
+build-v3 (6c97b65), 2 threads.
+
+M2_T (no truth; MAPQ ≥ 25, interior = ≥ 10 bases from both ends):
+
+| setting | mapped q25 | interior C→T | interior G→A | wall (s) |
+|---|---|---|---|---|
+| floor 0.1 (the fixed default) | 169,394 | 1.240% | 1.092% | 1,226 |
+| floor 0.03 | 168,171 | 1.001% | 0.862% | 1,318 |
+| floor 0.01 | 168,111 | 0.935% | 0.791% | 1,351 |
+| floor 0.005 | 168,063 | 0.918% | 0.775% | 1,306 |
+| floor 0.002 | 168,084 | 0.909% | 0.766% | 1,516 |
+| `--damage auto` (0.0769 / 0.26 / 0.0058) | 167,093 | 0.769% | 0.639% | 1,081 |
+| bwa aln -n 0.01 -o 2 -l 16500 | 167,234 | 0.775% | 0.644% | 1,438 |
+
+Simulated (q25 correct / wrong / contaminant FP; CPU s summed over the sets):
+
+| setting | chr21 dev (5 sets) | chr1 dev (4 sets) | chr1 CPU |
+|---|---|---|---|
+| floor 0.1 | 140,003 / 17 / 0 | 22,226 / 4 / 512 | 53 |
+| floor 0.03 | 140,443 / 21 / 0 | 21,738 / 51 / 373 | 119 |
+| floor 0.01 | 140,680 / 21 / 0 | 21,148 / 75 / 362 | 112 |
+| floor 0.005 | 140,708 / 24 / 0 | 20,982 / 80 / 356 | 114 |
+| floor 0.002 | 140,721 / 24 / 0 | 20,859 / 95 / 344 | 117 |
+| `--damage auto` | 140,732 / 31 / 0 | 22,226 / 4 / 512 (fallback) | 101 |
+
+* No fixed floor reproduces the estimate on the real tooth: even at 0.002 the interior C→T stays at 0.91%
+  (bwa 0.78%), because the slow default decay (0.1) keeps the rate near 0.1 ten bases in. `--damage auto`
+  matches bwa aln's damage pattern and is the fastest setting.
+* A low floor is harmful on strongly damaged inputs: on vi_extreme and vi_ssextreme, floor 0.002 loses
+  11% of the correct reads, has 20x the wrong ones and triples the CPU time. These are the inputs a
+  fallback must not fail on, and the coarse iteration aligns better from a permissive start (M2_T: from
+  floor 0.1 it estimated 0.0048 at once).
+* **Decision: the fixed model's values stay at 0.3 / 0.1 / 0.1.** The estimate is the default; the
+  fallback for small inputs stays permissive and robust; its cost is a few more contaminant reads on
+  small, weakly damaged inputs (chr1 vi_none: 135 against 80 at 0.002).
+
 ## 7. Known gaps and open decisions
 
 * **`--damage auto-const` (§6.11; `--damage auto` at the time).** The constant rate at the library mean loses damaged reads against the
