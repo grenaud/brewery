@@ -18,10 +18,12 @@ Research behind the decisions below is in `docs/research/`.
    matches.
 2. **Faster than that bwa command** (the long-term goal). SIMD and multithreading come after correctness.
 3. **Everything goes through the RY index.** There is no DNA or 3-letter fallback index.
-4. **Damage model:** the positional model of §5.6 (the default since 2026-11-11: δ by read position,
-   read type and library type, decaying from the molecule ends towards a floor; `--damage 0.3
-   --damage-decay 0.1 --damage-floor 0.1`, calibrated in CALIBRATION.md §7), or a single constant
-   probability δ for C→T and G→A anywhere (`--damage-decay 0`). Ref T→read C and ref A→read G are never damage.
+4. **Damage model:** the positional model of §5.6 (δ by read position, read type and library type,
+   decaying from the molecule ends towards a floor). By default (since 2026-11-14) its three parameters
+   are estimated from the input (`--damage auto`, §5.7). The fixed model (the default from 2026-11-11 to
+   2026-11-14: `--damage 0.3 --damage-decay 0.1 --damage-floor 0.1`, calibrated in CALIBRATION.md §7) is
+   used when `--damage FLOAT`, `--damage-decay` or `--damage-floor` is given; `--damage 0.3` alone gives
+   it. A single constant probability δ for C→T and G→A anywhere is `--damage-decay 0`. Ref T→read C and ref A→read G are never damage.
 5. **Input:** BAM/SAM/FASTQ(.gz) read from a path, `-` or `/dev/fd/N` in a single pass. A single BAM can
    mix merged reads and paired-end reads. **Output:** SAM/BAM with bwa-style fields and tags, with the
    input's aux tags passed through.
@@ -525,7 +527,7 @@ above that of most libraries and lets contaminant reads align through interior C
   | chr1 vi_extreme | 15.6 | 30.4 | 30.2 | 1.95 | 1.93 | 8.5 / 8.5 | fallback | fallback | | | 5,521 / 2 | same records |
   | chr1 vi_ssextreme | 15.5 | 30.5 | 29.3 | 1.96 | 1.89 | 7.9 / 7.9 | fallback | fallback | | | 5,497 / 2 | same records |
 
-  On dev21 the cost of `--damage auto` over the default drops from 2.04x to 1.25x (sum over the five sets;
+  On dev21 the cost of `--damage auto` over the fixed default model drops from 2.04x to 1.25x (sum over the five sets;
   0.95-1.13x when the full iteration after the coarse one converges, 1.49-1.63x when a second full
   iteration is needed), with the same accuracy (within 7 correct reads). The remaining cost is mostly
   whether the first full iteration converges: its estimate (10,000 reads) is compared with the coarse one
@@ -596,7 +598,7 @@ above that of most libraries and lets contaminant reads align through interior C
   | | estimate | 11.3 | 31,182 | 28,422 | 7 | 12 |
 
   `--damage auto` places the most endogenous reads at MAPQ ≥ 25 on every set, with 2.6-11x fewer
-  contaminants than the default (whose floor 0.1 is 3-10x the simulated interior rate) and fewer wrong reads
+  contaminants than the fixed default model (`--damage 0.3`, whose floor 0.1 is 3-10x the simulated interior rate) and fewer wrong reads
   than auto-const on heavy damage. auto-const maps the fewest contaminants (its one low rate makes every
   terminal C→T expensive) but loses damaged reads (heavydmg: 115 fewer correct, twice the wrong ones).
   On these small inputs the estimation is a large share of the CPU (8-18 s for 41,000-62,000 units

@@ -89,8 +89,9 @@ brewery aln --bwa-compat -n 0.01 -o 2 -l 16500 ref.fa in.bam > out.sam        # 
 measured with fixed damage models (rows without `--damage-decay 0`: the fixed default 0.3 / 0.1 / 0.1),
 before the estimate became the default; `--fast` was measured with the constant model only. On the whole
 of hg38 `--adna` with the fixed default model uses 0.62x bwa's CPU and `--sensitive` 1.16x.)
-Without a mode, BreWeRY uses `--adna` (`-n 0.01 -o 2 -l 16500`) on every core (`-t 0`). `--bwa-defaults` gives
-bwa aln's generic settings (`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
+Without a mode, BreWeRY uses `--fast` (`-n 0.02 -o 2 -l 16500`) with the estimated damage model
+(`--damage auto`) on every core (`-t 0`). `--bwa-defaults` gives bwa aln's generic settings
+(`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
 
 `brewery aln` options:
 
