@@ -112,12 +112,14 @@ bwa aln's generic settings (`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
   **`--damage auto`** estimates the positional model (`--damage`, `--damage-decay`, `--damage-floor`)
   from the input (docs/DESIGN.md §5.7): reads are aligned with the default model, the C→T/G→A events of
   unique reads with MAPQ ≥ 25 are counted by distance from the molecule end (from CIGAR + MD, with the
-  read type's curves and `--ss-library`), the curve is fitted by maximum likelihood, and this is repeated
-  on the next reads until the curve changes by less than `--damage-tol` (0.01) and the floor by less than
-  a tenth of it; then every read, including the first ones (kept in memory, so stdin works), is aligned
-  with the estimate. The estimate is logged and written to `@PG DS` as options (`--damage E
-  --damage-decay D --damage-floor F`; a run with them gives the same records); with too few informative
-  reads (`--damage-est-min`, 10,000 per iteration) the default model is kept with a warning. On simulated
+  read type's curves and `--ss-library`), the curve is fitted by maximum likelihood (a coarse first fit
+  on `--damage-est-first` reads, 2,000), and this is repeated on the next reads until the curve changes by
+  less than `--damage-tol` (0.01) and the floor by less than a tenth of it; the model those last reads
+  were aligned with is the result. Their alignments are kept (single and merged reads), and every other
+  read, including the first ones (kept in memory, so stdin works), is aligned with it. The model is
+  logged and written to `@PG DS` as options (`--damage E --damage-decay D --damage-floor F`; a run with
+  them gives the same records); with too few informative reads (`--damage-est-min`, 10,000 per
+  iteration) the default model is kept with a warning. On simulated
   chr21 sets it recovers the true curve (e.g. 0.3011 / 0.345 / 0.0109 for a simulated 0.30 / 0.35 / 0.01,
   0.011 with sequencing errors) in 2-3
   iterations and places the most reads at MAPQ ≥ 25, with 2.6-11x fewer contaminants than the default.

@@ -415,8 +415,12 @@ that of most libraries and lets contaminant reads align through interior C→T/G
   auto-const: 0.3); align the next sub-chunks (4096 units) of the input at the current parameters until
   ≥ `--damage-est-min` informative reads (default 10,000 for auto, 2,000 for auto-const) have been seen at
   them; their estimate is the new setting (`Aligner::restart_with_damage(δ_end, λ, floor)`, λ = 0 for
-  the constant model). Converged when the estimate is within the tolerance of the parameters its reads
-  were aligned with (`DamageAutoOptions::converged`): auto-const |δ̂ − δ| < `--damage-tol` (0.01); auto
+  the constant model). The first iteration is **coarse** (2026-11-14): it stops after
+  `--damage-est-first` informative reads (default `--damage-est-min` / 5, at least 2,000, at most
+  `--damage-est-min`: 2,000 for auto, none for auto-const), since the provisional model is far from most
+  samples and only a starting point is needed; a coarse iteration is never accepted as converged, so at
+  least one full iteration follows. Converged when the estimate of a full iteration is within the
+  tolerance of the parameters its reads were aligned with (`DamageAutoOptions::converged`): auto-const |δ̂ − δ| < `--damage-tol` (0.01); auto
   max_x |f̂(x) − f(x)| < `--damage-tol` over x = 0 .. 1023 (x = 0 is the end rate, large x the floor; the
   curve, not the parameters, since different (δ_end, λ) can give nearly the same curve) **and**
   |floor̂ − floor| < `--damage-tol` / 10. The floor gets the tighter tolerance because it applies to most
@@ -426,21 +430,81 @@ that of most libraries and lets contaminant reads align through interior C→T/G
   0.001 is reachable. The units used are the first `--damage-est-max` (1,000,000) of the input; if an
   iteration needs more, they are walked again from the start (a small input converges on all of its
   reads), never counting a unit twice in one iteration. At most 20 iterations (then the last estimate,
-  with a warning). If a whole pass at one setting has too few informative reads before any iteration
-  completed, the provisional parameters are kept, with a warning.
+  with a warning). If a whole pass at one setting has too few informative reads before any full
+  iteration completed, the provisional parameters are kept, with a warning (the coarse estimate is never
+  the result: on the chr1 dev sets, 5,700 informative reads, it changed the records with mixed accuracy).
+  **The result** on convergence is the parameters the last iteration was *aligned with* (its estimate is
+  within the tolerance of them by definition), so that its alignments can be kept (below).
 * **One model for every read.** The input may be a stream (stdin, fd), so every batch read during the
   estimation is kept in memory; then the engine is restarted with the final parameters (scoring,
   verifier scores, damage budget, damage model, rescue matrix; the insert-size model and the statistics
-  are reset) and all batches are aligned from the first, with their original boundaries. The output
-  therefore equals a plain run with `--damage E --damage-decay D --damage-floor F` (auto-const:
-  `--damage E --damage-decay 0`) at the printed estimate (`cli.damage_auto` checks this for merged
-  reads, pairs, ss reads, stdin, `--batch-size`, both modes; `align.damage_auto.restart_*` checks the
+  are reset) and all batches are aligned from the first, with their original boundaries, except the
+  units whose alignment was kept from the converged iteration (next item).
+* **Reuse of the converged iteration (2026-11-14).** The results of the current iteration's units are
+  kept (by estimation-set position; at most `--damage-est-max`, of one iteration only) and, on
+  convergence, written as they are, since they were aligned at the final parameters. This is exact
+  because the result of an unpaired unit (single, merged, lone mate) depends only on the read, the
+  options and the damage parameters: `Engine::Impl::align_read` resets every per-read field of its
+  worker (loci, locus map, gapped rejects, the searchers' queues and counters) and seeds the worker's
+  RNG from the read name; the verifier, banded aligner and pairing code keep only `thread_local`
+  scratch buffers cleared before use; the search parameters do not depend on the damage model
+  (`restart_with_damage` recomputes everything that does). The batch-dependent state is the
+  insert-size model of **pairs** (inferred per batch from the batch's pairs, falling back to the
+  previous batch's; pairing and the mate rescue use it), so pairs are never kept: in an iteration that
+  may be reused, each sub-chunk's pairs are aligned in their own call with the engine statistics off
+  (`Aligner::count_statistics`; same results, the model comes from the pairs alone), and for the output
+  the units without a kept result are aligned in a sub-batch of their input batch that holds all of its
+  pairs in order (a batch without pairs leaves the insert-size state alone), so pairs get the insert-size
+  models of the plain run. The engine statistics count every output read once: the aligner is
+  restarted before every iteration, so at convergence it holds exactly the statistics of the kept
+  units, and the final restart keeps them (`restart_with_damage(..., keep_statistics)`). The coarse
+  iteration is never kept (it cannot converge).
+  The output therefore equals a plain run with `--damage E --damage-decay D --damage-floor F`
+  (auto-const: `--damage E --damage-decay 0`) at the printed parameters, record for record and in the
+  engine statistics (`cli.damage_auto` checks this for merged reads, pairs, single reads and pairs in
+  one input, ss reads, stdin, `-t`, `--batch-size`, a coarse first iteration, both modes;
+  `align.damage_auto.reuses_the_converged_iteration` the kept results; `align.damage_auto.restart_*` checks the
   restarted engine against fresh engines for both models and between them). The estimate depends only on
   the input and the options (sub-chunks at fixed positions of the estimation set, which may span input
   batches; integer counts; a deterministic fit), not on `-t` nor on `--batch-size`. (Before the review fix
   of 2026-11-12 the sub-chunks stopped at every batch end, so the iteration boundaries and the estimate
   changed with `--batch-size`: vi_dhigh 0.0811 / 0.0806 / 0.0779 at 262144 / 5000 / 1000; now 0.0811 at
   all of them; `align.damage_auto.independent_of_batch_size`.)
+* **Cost of the estimate after the reuse and the coarse first iteration (2026-11-14).** Development sets
+  only (the five hg38 chr21 `dev21_*` sets, 171,700 merged reads each, about 17% informative; the four
+  chr1_m15000 BAMs, 15,000 units with 3.5% pairs); `-t 2`, `nice 19` on the shared machine, CPU = user +
+  sys of the whole run, one run each; "default" = no `--damage` option (0.3 / 0.1 / 0.1, `--fast`);
+  correct / wrong endogenous at MAPQ ≥ 25 (contaminant false positives at MAPQ ≥ 25: 0 on every dev21 run).
+  Iterations: c = coarse, then the units of each iteration.
+
+  | set | CPU default | old auto | new auto | old / default | new / default | estimation s old / new | iterations old | iterations new | estimate old | estimate new | c / w old | c / w new |
+  |---|---:|---:|---:|---:|---:|---:|---|---|---|---|---|---|
+  | divlow_dmglow | 19.0 | 29.0 | 17.9 | 1.53 | 0.95 | 10.3 / 5.4 | 61k+61k | c12k+61k | 0.0128/0.795/0.0031 | 0.0084/0.495/0.0031 | 28,395 / 0 | 28,395 / 0 |
+  | divlow_dmghigh | 19.0 | 34.4 | 28.3 | 1.81 | 1.49 | 13.3 / 12.6 | 66k+61k | c12k+61k+61k | 0.2210/0.095/0.0020 | 0.2221/0.095/0.0023 | 28,202 / 3 | 28,209 / 3 |
+  | divmid_dmghigh | 20.0 | 41.7 | 22.6 | 2.09 | 1.13 | 15.5 / 7.1 | 66k+61k+61k | c12k+61k | 0.2215/0.095/0.0050 | 0.2177/0.095/0.0053 | 28,165 / 3 | 28,162 / 3 |
+  | divhigh_dmgmid | 20.4 | 48.2 | 21.4 | 2.36 | 1.05 | 25.4 / 8.3 | 66k+61k+65k+61k | c12k+66k | 0.3934/0.405/0.0174 | 0.4009/0.435/0.0181 | 28,090 / 10 | 28,083 / 10 |
+  | divhigh_dmghigh | 19.1 | 45.1 | 31.1 | 2.37 | 1.63 | 13.4 / 13.1 | 66k+61k+65k | c12k+66k+61k | 0.2260/0.095/0.0132 | 0.2344/0.100/0.0145 | 27,876 / 14 | 27,882 / 14 |
+  | chr1 vi_none | 10.4 | 19.2 | 22.5 | 1.85 | 2.16 | 4.7 / 7.6 | fallback | c8k, fallback | 0.3/0.1/0.1 | 0.3/0.1/0.1 | 5,622 / 0 | same records |
+  | chr1 vi_dhigh | 11.9 | 22.7 | 30.7 | 1.90 | 2.57 | 11.2 / 14.2 | fallback | c8k, fallback | | | 5,586 / 0 | same records |
+  | chr1 vi_extreme | 16.0 | 31.7 | 55.5 | 1.98 | 3.47 | 12.6 / 22.0 | fallback | c8k, fallback | | | 5,521 / 2 | same records |
+  | chr1 vi_ssextreme | 15.5 | 31.4 | 40.5 | 2.02 | 2.60 | 16.4 / 13.3 | fallback | c8k, fallback | | | 5,497 / 2 | same records |
+
+  On dev21 the cost of `--damage auto` over the default drops from 2.04x to 1.25x (sum over the five sets;
+  0.95-1.13x when the full iteration after the coarse one converges, 1.49-1.63x when a second full
+  iteration is needed), with the same accuracy (within 7 correct reads). The remaining cost is mostly
+  whether the first full iteration converges: its estimate (10,000 reads) is compared with the coarse one
+  (2,000 reads), and the floor tolerance (0.001) is about two standard errors of their difference.
+  `--damage-est-first` on dev21 (sum of CPU over the five sets / default; sets converging after one full
+  iteration): 0 (reuse only, no coarse iteration) 1.68x, 0/5; 1,000 1.16x, 4/5; 2,000 (default, K = 5)
+  1.25x, 3/5; 3,300 1.38x, 3/5 (one needed three full iterations); 5,000 1.22x, 5/5; accuracy the same
+  within 3 correct / 3 wrong reads. Five sets cannot separate 1,000-5,000; the sampling errors of §5.7
+  (two-fit agreement 8% / 33% / 54% at 1,000 / 2,000 / 5,000 reads) predict about the same expected cost
+  from 1,000 to 2,000 and more at 5,000, so the default is K = 5 with a minimum of 2,000. The chr1_m15000
+  sets have too few informative reads for a full iteration (about 5,700 in all), so both binaries fall
+  back to the default model with the same records, but the new one first spends the coarse iteration and
+  a whole pass at its estimate (2.2-3.5x instead of 1.9-2.0x on these 15,000-unit inputs; vi_extreme's
+  coarse estimate 0.50 / 0.065 / 0.0025 aligns slowly). `--damage-est-first 0` avoids that on inputs
+  known to be that small.
 * **Reporting.** Each iteration is logged (parameters aligned at, informative reads, events / sites, for
   auto also the interior events / sites, the estimate); `-v 4` adds the events / sites of bins x < 25.
   Then the result (converged or not, units, informative reads) is logged and written to `@PG DS`, the
@@ -450,7 +514,8 @@ that of most libraries and lets contaminant reads align through interior C→T/G
   `--damage-decay` and `--damage-floor`, so giving either is an error; `--ss-library` selects the ss
   curves. `--damage auto-const` with `--damage-decay > 0` is an error; `--damage-floor` / `--ss-library`
   are ignored with a warning, as under `--damage-decay 0`.
-* **Cost.** The estimation aligns about iterations × (min reads / informative fraction) extra units
+* **Cost.** (Before 2026-11-14; the reuse and the coarse first iteration below cut it.) The estimation
+  aligns about iterations × (min reads / informative fraction) extra units
   (auto-const on the chr1_m15000 sets: 3 iterations, 23k extra units for 15k reads); for real libraries of
   millions of reads this is a few percent. Lower rates also align more slowly (chr1_m15000 vi_dhigh,
   -t 8: 32.6 s CPU at 0.0811 vs 20.5 s at 0.3). Fallback (no informative reads) costs a whole extra pass

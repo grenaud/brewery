@@ -166,8 +166,9 @@ struct DamageAutoOptions {
     static constexpr uint64_t kMinReadsPositional = 10000;
 
     bool positional() const { return model == Model::Positional; }
-    /// The default of first_reads: reads() / kFirstDivisor, at least kMinFirstReads (DESIGN §5.7:
-    /// on the dev sets the coarse estimate is close enough that the next, full iteration converges).
+    /// The default of first_reads: reads() / kFirstDivisor, at least kMinFirstReads (chosen on the
+    /// dev sets, DESIGN §5.7: 1,000-5,000 cost about the same; fewer reads make the full iteration
+    /// after the coarse one converge less often, more make the coarse iteration dearer).
     static constexpr uint64_t kFirstDivisor = 5;
     static constexpr uint64_t kMinFirstReads = 2000;
 
