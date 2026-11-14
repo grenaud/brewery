@@ -82,7 +82,7 @@ public:
     /// Aligner::restart_with_damage: the constant model (decay 0) or the positional model with
     /// these parameters (opt.bwa_compat must be false; throws brewery::Error otherwise or if
     /// delta_end or floor is not in [0, 1) or decay not in [0, 1]).
-    void restart_with_damage(double delta_end, double decay, double floor) override;
+    void restart_with_damage(double delta_end, double decay, double floor, bool keep_statistics) override;
     using Aligner::restart_with_damage;
 
     /// Aligns one read single-end on the calling thread (worker 0's state: do not call

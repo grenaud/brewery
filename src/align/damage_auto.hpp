@@ -37,22 +37,56 @@
 // rate, damage costs -10 log10 rate), so the estimate is a fixed point: starting from the
 // provisional parameters (the default positional model 0.3 / 0.1 / 0.1; constant: 0.3), the next
 // units are aligned at the current parameters until at least reads() informative reads have
-// been seen at them; their estimate becomes the new parameters. Converged when the estimate is
-// within the tolerance of the parameters its reads were aligned with (constant: |delta change| <
-// tol; positional: the largest change of f(dist) over all dist < tol and |floor change| < tol/10;
-// DamageAutoOptions::converged). The units used are the estimation set, the first min(max_units,
-// input) units: when an iteration needs more, the set is walked again from its start (so a small
-// input still converges, on all of its reads). Without convergence after max_iterations, the last
-// estimate is used; when a whole pass over the set at one setting has fewer than reads()
-// informative reads and no iteration has completed, the provisional parameters are used.
+// been seen at them; their estimate becomes the new parameters. The first iteration is coarse: it
+// stops after first() informative reads (--damage-est-first; by default reads() / kFirstDivisor, at
+// least kMinFirstReads, at most reads(), so --damage auto: 2,000 of 10,000), since the provisional
+// parameters are usually far from the sample's and only a rough estimate is needed to start from. A
+// coarse iteration is never accepted as converged: at least one full iteration of reads() follows.
+// Converged when the estimate of a full iteration is within the tolerance of the parameters its
+// reads were aligned with (constant: |delta change| < tol; positional: the largest change of
+// f(dist) over all dist < tol and |floor change| < tol/10; DamageAutoOptions::converged). The units
+// used are the estimation set, the first min(max_units, input) units: when an iteration needs more,
+// the set is walked again from its start (so a small input still converges, on all of its reads).
+// Without convergence after max_iterations, the last estimate is used; when a whole pass over the
+// set at one setting has fewer informative reads than the iteration needs, the last estimate is
+// used if an iteration (the coarse one included) has completed, else the provisional parameters.
+//
+// The final parameters. On convergence they are the parameters the last iteration's reads were
+// ALIGNED with (DamageIteration::aligned_at; its estimate is within the tolerance of them by the
+// definition of convergence), so that the alignments of that iteration are exactly those of a run
+// with --damage E --damage-decay D --damage-floor F and are written as they are (reuse, below).
+// Without convergence: the last estimate (or the provisional parameters, fallback).
 //
 // Units are pulled from the input in its own batches, which are all kept (the input may be a
-// stream): the caller re-aligns them with the final parameters, after Aligner::restart_with_damage,
+// stream): the caller aligns them with the final parameters, after Aligner::restart_with_damage,
 // so that every read of the output is aligned with them and the output equals a run with
 // --damage E --damage-decay D --damage-floor F (constant: --damage E --damage-decay 0), same
 // batches. The estimate depends only on the input and the options (sub-chunks at fixed positions
 // of the estimation set, which may span input batches; integer counts; a deterministic fit), not
 // on the number of threads nor on the batch size.
+//
+// Reuse of the converged iteration (DamageEstimate::reuse). The results of the last iteration's
+// units are kept (indexed by estimation-set position from reuse_from, cyclically: an iteration may
+// wrap around the set, but holds no unit twice; at most max_units results, of the current
+// iteration only) and, on convergence, written instead of aligning those units again. This is exact
+// because the result of an unpaired unit depends only on the unit, the options and the damage
+// parameters, not on the other units of its batch nor on earlier batches (checked in engine.cpp,
+// 2026-11-14): Engine::Impl::align_read resets every per-read field of its Worker (loci, locus map,
+// rejects, the scheme and RY searchers' queues and counters) and seeds the Worker's Rng from the
+// read name (read_seed), so neither the thread that aligns a read nor that thread's history
+// matters (-t 1 = -t 4); the verifier, the banded aligner and the pairing code keep only per-thread
+// scratch buffers (thread_local), cleared before use; the search parameters do not depend on the
+// damage model; restart_with_damage recomputes everything derived from it. The batch-dependent
+// state is that of PAIRS: the insert-size model is inferred per batch (and falls back to the
+// previous batch's), and pairing and the mate rescue use it, so a pair aligned in an estimation
+// sub-chunk may differ from the same pair in its input batch. Hence an iteration that holds a paired
+// unit is never reused (all units are aligned again, as before). The units that are not reused are
+// aligned in sub-batches of their input batch, which keep all of its pairs in order (a reused batch
+// has none), so the insert-size models are those of the plain run. The engine's statistics (log_summary) count the
+// reused units once: the aligner is restarted before every iteration, so at convergence its
+// statistics are exactly those of the reused iteration, and the caller restarts it keeping them
+// (Aligner::restart_with_damage(..., keep_statistics)); the statistics of the earlier iterations
+// are dropped, as before.
 #pragma once
 
 #include "align/aligner.hpp"
@@ -94,6 +128,11 @@ struct DamageAutoOptions {
     uint64_t max_units = 1000000;       ///< --damage-est-max: read units used for the estimate at most
     /// --damage-est-min: informative reads per iteration; 0 = the model's default (reads()).
     uint64_t min_reads = 0;
+    /// --damage-est-first: informative reads of the first (coarse) iteration; -1 = the default
+    /// (first()), 0 = reads() (no coarse iteration).
+    int64_t first_reads = -1;
+    /// Whether the converged iteration's results may be reused (file comment; tests switch it off).
+    bool reuse = true;
     int min_mapq = 25;                  ///< --damage-est-mapq
     Rule rule = Rule::AB;               ///< --damage-est-rule
     /// Provisional parameters of the first iteration, also used when no iteration completes:
@@ -121,8 +160,17 @@ struct DamageAutoOptions {
     static constexpr uint64_t kMinReadsPositional = 10000;
 
     bool positional() const { return model == Model::Positional; }
+    /// The default of first_reads: reads() / kFirstDivisor, at least kMinFirstReads (DESIGN §5.7:
+    /// on the dev sets the coarse estimate is close enough that the next, full iteration converges).
+    static constexpr uint64_t kFirstDivisor = 5;
+    static constexpr uint64_t kMinFirstReads = 2000;
+
     /// Informative reads per iteration: min_reads, or the model's default.
     uint64_t reads() const { return min_reads ? min_reads : positional() ? kMinReadsPositional : kMinReadsConstant; }
+    /// Informative reads of the first iteration (at most reads()).
+    uint64_t first() const;
+    /// Whether the first iteration is coarse (first() < reads()): it is never accepted as converged.
+    bool coarse_first() const { return first() < reads(); }
     /// The provisional parameters (start*, decay 0 under the constant model).
     DamageParams initial() const;
     /// Whether `estimate`, from reads aligned with `aligned_at`, ends the iteration (file comment).
@@ -185,19 +233,33 @@ struct DamageIteration {
     DamageParams estimate;    ///< their estimate
     DamageCounts counts;
     uint64_t units = 0;       ///< units aligned in this iteration
+    bool coarse = false;      ///< the coarse first iteration (first() informative reads; never converged)
 };
 
 struct DamageEstimate {
     DamageAutoOptions::Model model = DamageAutoOptions::Model::Positional;
-    DamageParams params;      ///< the parameters to align every read with
+    /// The parameters to align every read with: converged, the last iteration's aligned_at; else its
+    /// estimate (fallback: the provisional parameters).
+    DamageParams params;
     bool converged = false;
     bool fallback = false;    ///< no iteration completed: params = the provisional ones
+    /// The last iteration ended on a whole pass over the set with too few informative reads (an
+    /// earlier iteration completed: params = its estimate, not converged).
+    bool too_few = false;
     uint64_t set_units = 0;       ///< units of the estimation set (the first min(max_units, input))
     uint64_t units_aligned = 0;   ///< units aligned for the estimate (> set_units after wrapping around)
     uint64_t buffered_units = 0;  ///< units kept in the buffered batches (>= set_units)
     bool input_ended = false;     ///< the input ended within the first max_units units
     std::vector<DamageIteration> iterations;
     DamageCounts partial;     ///< informative reads after the last completed iteration (not used)
+    /// Converged with a reusable last iteration (file comment): the results of its units, the unit
+    /// at estimation-set position (reuse_from + i) % set_units in reuse[i]; they equal the results
+    /// of the plain run with `params`. Empty otherwise.
+    std::vector<UnitResult> reuse;
+    uint64_t reuse_from = 0;
+
+    /// The index in `reuse` of the unit at estimation-set position `pos`, or -1 if it has none.
+    int64_t reuse_index(uint64_t pos) const;
 
     /// One line for the log and the @PG DS field.
     std::string summary() const;
@@ -211,8 +273,9 @@ std::string damage_params_string(const DamageParams& p);
 using BatchSource = std::function<bool(std::vector<ReadUnit>& batch)>;
 
 /// Runs the estimation (file comment). Every batch pulled from `next` is appended to `buffered`;
-/// the aligner is left at the last parameters it aligned with (the caller restarts it with the
-/// result). Throws brewery::Error for invalid options.
+/// the aligner is left at the last parameters it aligned with, with the statistics of the last
+/// iteration (the caller restarts it with the result, keeping the statistics when it writes
+/// `reuse`). Throws brewery::Error for invalid options.
 DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, const BatchSource& next,
                                std::vector<std::vector<ReadUnit>>& buffered);
 

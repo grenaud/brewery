@@ -1256,7 +1256,7 @@ void Engine::log_summary() const {
     }
 }
 
-void Engine::restart_with_damage(double delta_end, double decay, double floor) {
+void Engine::restart_with_damage(double delta_end, double decay, double floor, bool keep_statistics) {
     Impl& im = *impl_;
     if (im.opt.bwa_compat) fail("--damage auto cannot be combined with --bwa-compat");
     if (!(delta_end >= 0.0 && delta_end < 1.0)) fail("damage rate %g is not in [0, 1)", delta_end);
@@ -1273,14 +1273,15 @@ void Engine::restart_with_damage(double delta_end, double decay, double floor) {
     im.damage_model = DamageModel::from_options(im.opt, im.scoring);
     im.sw_matrix = rescue_score_matrix(static_cast<int>(std::lround(3.0 * im.scoring.s_dmg / std::max(1, im.scoring.s_mm))));
     // The search parameters do not depend on the damage model (search_params), so the workers'
-    // searchers stay valid; their statistics and the pair state start over.
-    for (auto& w : im.workers) w->stats = EngineStats{};
+    // searchers stay valid; their statistics (unless kept) and the pair state start over.
+    if (!keep_statistics)
+        for (auto& w : im.workers) w->stats = EngineStats{};
     im.isize_last = InsertSizeEstimate{};
     im.isize = InsertSizeModel{};
     im.isize_prev = InsertSizeModel{};
 }
 
-void Aligner::restart_with_damage(double, double, double) {
+void Aligner::restart_with_damage(double, double, double, bool) {
     throw std::logic_error("this aligner cannot change its damage model");
 }
 

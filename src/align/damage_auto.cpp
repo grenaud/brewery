@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 
@@ -130,6 +131,18 @@ double DamageParams::rate(int dist) const {
 DamageParams DamageAutoOptions::initial() const {
     if (!positional()) return DamageParams{start, 0.0, 0.0};
     return DamageParams{start, start_decay, start_floor};
+}
+
+uint64_t DamageAutoOptions::first() const {
+    if (first_reads == 0) return reads();
+    const uint64_t f = first_reads > 0 ? static_cast<uint64_t>(first_reads) : std::max(reads() / kFirstDivisor, kMinFirstReads);
+    return std::min(f, reads());
+}
+
+int64_t DamageEstimate::reuse_index(uint64_t pos) const {
+    if (reuse.empty() || pos >= set_units) return -1;
+    const uint64_t i = (pos + set_units - reuse_from) % set_units;
+    return i < reuse.size() ? static_cast<int64_t>(i) : -1;
 }
 
 bool DamageAutoOptions::converged(const DamageParams& aligned_at, const DamageParams& estimate) const {
@@ -434,6 +447,11 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
     };
     uint64_t pos = 0;  // set position of the next unit to align
     bool first_pass = true;
+    // The results of the current iteration's units (from set position it_from on), kept while the
+    // iteration may be reused: not coarse, no paired unit (file comment).
+    std::vector<UnitResult> it_results;
+    uint64_t it_from = 0;
+    bool it_reusable = false;
     for (;;) {
         uint64_t n64;
         if (first_pass) {
@@ -441,7 +459,10 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
             const uint64_t avail = std::min(pulled, o.max_units);
             if (avail <= pos) {  // the set is complete: wrap around (or stop)
                 first_pass = false;
-                if (est.set_units == 0 || acc_units >= est.set_units) break;  // empty, or a whole pass too few
+                if (est.set_units == 0 || acc_units >= est.set_units) {  // empty, or a whole pass too few
+                    est.too_few = !est.iterations.empty();
+                    break;
+                }
                 pos = 0;
                 continue;
             }
@@ -452,15 +473,26 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
             n64 = std::min<uint64_t>({static_cast<uint64_t>(o.chunk_units), est.set_units - pos, est.set_units - acc_units});
         }
         const size_t n = static_cast<size_t>(n64);
+        const bool coarse = est.iterations.empty() && o.coarse_first();
+        if (acc_units == 0) {  // a new iteration
+            it_from = pos;
+            it_reusable = o.reuse && !coarse;
+            it_results.clear();
+        }
         // ReadUnits are move-only: the sub-chunk is moved out of the batches and back.
         chunk.clear();
         for_units(pos, n, [&](ReadUnit& u) { chunk.push_back(std::move(u)); });
+        if (it_reusable && std::any_of(chunk.begin(), chunk.end(), [](const ReadUnit& u) { return u.paired; })) {
+            it_reusable = false;  // pairs depend on their batch (file comment)
+            std::vector<UnitResult>().swap(it_results);
+        }
         aligner.align_batch(chunk, results);
         size_t i = 0;
         for_units(pos, n, [&](ReadUnit& u) { u = std::move(chunk[i++]); });
         if (results.size() != n) throw std::logic_error("estimate_damage: aligner returned too few results");
         i = 0;
         for_units(pos, n, [&](ReadUnit& u) { acc.add(results[i++], u, o); });
+        if (it_reusable) std::move(results.begin(), results.end(), std::back_inserter(it_results));
         pos += n;
         if (first_pass) est.set_units = pos;
         est.units_aligned += n;
@@ -470,9 +502,10 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
         const bool have_sites =
             o.positional() ? std::any_of(acc.bin_sites.begin(), acc.bin_sites.end(), [](uint64_t v) { return v > 0; })
                            : acc.sites > 0;
-        if (acc.reads >= o.reads() && have_sites) {
+        if (acc.reads >= (coarse ? o.first() : o.reads()) && have_sites) {
             DamageIteration it;
             it.aligned_at = params;
+            it.coarse = coarse;
             if (o.positional()) {
                 if (!fit_damage_curve(acc.bin_sites, acc.bin_events, it.estimate))
                     throw std::logic_error("estimate_damage: no binned sites");
@@ -482,9 +515,9 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
             it.counts = acc;
             it.units = acc_units;
             est.iterations.push_back(it);
-            log_debug("--damage auto: iteration %zu: aligned at %s, %llu informative reads in %llu units: "
+            log_debug("--damage auto: iteration %zu%s: aligned at %s, %llu informative reads in %llu units: "
                       "%llu events / %llu sites (interior %llu / %llu) -> %s",
-                      est.iterations.size(), damage_params_string(params).c_str(),
+                      est.iterations.size(), coarse ? " (coarse)" : "", damage_params_string(params).c_str(),
                       static_cast<unsigned long long>(acc.reads), static_cast<unsigned long long>(acc_units),
                       static_cast<unsigned long long>(acc.events), static_cast<unsigned long long>(acc.sites),
                       static_cast<unsigned long long>(acc.interior_events()),
@@ -499,15 +532,21 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
             }
             acc = DamageCounts{};
             acc_units = 0;
-            const bool converged = o.converged(params, it.estimate);
-            params = it.estimate;
+            // A coarse iteration only gives the next one a starting point.
+            const bool converged = !coarse && o.converged(params, it.estimate);
             if (converged) {
                 est.converged = true;
+                if (it_reusable) {
+                    est.reuse = std::move(it_results);
+                    est.reuse_from = it_from;
+                }
                 break;
             }
+            params = it.estimate;
             if (static_cast<int>(est.iterations.size()) >= o.max_iterations) break;
             aligner.restart_with_damage(params.end, params.decay, params.floor);
         } else if (!first_pass && acc_units >= est.set_units) {
+            est.too_few = !est.iterations.empty();
             break;  // a whole pass over the set at this setting has too few informative reads
         }
         if (!first_pass && pos == est.set_units) pos = 0;  // end of a later pass: wrap around
@@ -518,7 +557,9 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
         est.fallback = true;
         est.params = initial;
     } else {
-        est.params = est.iterations.back().estimate;
+        // Converged: the parameters the last iteration was aligned with (its results are those of
+        // a run with them; the estimate is within the tolerance of them). Else the last estimate.
+        est.params = est.converged ? est.iterations.back().aligned_at : est.iterations.back().estimate;
     }
     return est;
 }

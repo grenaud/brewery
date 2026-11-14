@@ -7,8 +7,10 @@
 #   * auto-const (the constant model): reads with a constant rate 0.12 in reference orientation.
 # The estimates converge near the truth, are logged and written to @PG DS; the output equals a plain
 # run with the printed parameters (--damage E --damage-decay D --damage-floor F, resp. --damage E
-# --damage-decay 0; every read, also the buffered first ones, aligned with them); -t 1 = -t 4;
-# standard input = file; the same estimate with --batch-size 300; the fallback when the input has
+# --damage-decay 0; every read, also the buffered first ones, aligned with them, or for the last
+# iteration's reads kept from it), also with a coarse first iteration (--damage-est-first); the
+# engine statistics count every read once; -t 1 = -t 4; standard input = file; the same estimate and
+# records with --batch-size 300; pairs are aligned again (no reuse); the fallback when the input has
 # too few informative reads; option errors.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
@@ -108,6 +110,8 @@ model_of() {
         grep -o -- '--damage [0-9.].*$'
 }
 records() { grep -v '^@PG' "$1"; }
+# engine_stats STDERR: the engine's read and search counts (log_summary), without the timings.
+engine_stats() { grep -E 'aligned [0-9]+ reads: |search: [0-9]+ entries|seed search \(--search\)|pairs: [0-9]+ proper' "$1"; }
 # near VALUE TRUTH TOL: |VALUE - TRUTH| < TOL
 near() {
     "$PYTHON" -I -c "import sys; sys.exit(0 if abs(float(sys.argv[1]) - float(sys.argv[2])) < float(sys.argv[3]) else 1)" "$@"
@@ -137,7 +141,12 @@ pass "--damage auto converges to $MODEL (truth 0.30 / 0.35 / 0.01); logged and i
 # 2. Every read is aligned with the estimate: the records equal a plain run with the printed parameters.
 # shellcheck disable=SC2086
 aln "$TMP/pos_plain.sam" -t 1 $MODEL "$G" "$TMP/pos.fq"
+cp "$TMP/stderr" "$TMP/pos_plain.err"
 diff <(records "$TMP/pos1.sam") <(records "$TMP/pos_plain.sam") > /dev/null || die "auto records != $MODEL"
+# The last iteration's alignments were kept, and the engine statistics count every read once.
+grep -q "keeping the alignments of the last iteration's [0-9]* read units" "$TMP/pos1.err" || die "auto: no reuse"
+grep -q 'aligned 5000 reads: ' "$TMP/pos1.err" || die "auto: engine read count"
+diff <(engine_stats "$TMP/pos1.err") <(engine_stats "$TMP/pos_plain.err") > /dev/null || die "auto: engine statistics"
 # ... and differ from the default model's (the estimate matters).
 aln "$TMP/pos_default.sam" -t 1 "$G" "$TMP/pos.fq"
 ! diff <(records "$TMP/pos1.sam") <(records "$TMP/pos_default.sam") > /dev/null || die "auto records = default records"
@@ -154,15 +163,45 @@ aln "$TMP/possmall.sam" -t 2 --batch-size 300 --damage auto --damage-est-min 150
 # shellcheck disable=SC2086
 aln "$TMP/possmall_plain.sam" -t 2 --batch-size 300 $MODEL "$G" "$TMP/pos.fq"
 diff <(records "$TMP/possmall.sam") <(records "$TMP/possmall_plain.sam") > /dev/null || die "auto: --batch-size 300 records"
-pass "auto: -t 1 = -t 4 = standard input; --batch-size 300: same estimate, = $MODEL"
+diff <(records "$TMP/pos1.sam") <(records "$TMP/possmall.sam") > /dev/null || die "auto: --batch-size 300 != default"
+pass "auto: -t 1 = -t 4 = standard input; --batch-size 300: same estimate and records, = $MODEL"
+
+# 3b. A coarse first iteration (--damage-est-first 400 of 1500): never accepted as converged; the
+# full iteration after it is kept; the same invariants.
+aln "$TMP/posc1.sam" -t 1 --damage auto --damage-est-min 1500 --damage-est-first 400 "$G" "$TMP/pos.fq"
+cp "$TMP/stderr" "$TMP/posc1.err"
+grep -q -- '--damage auto iteration 1 (coarse): aligned at --damage 0.3000 --damage-decay 0.1000 --damage-floor 0.1000' \
+    "$TMP/posc1.err" || die "coarse iteration log"
+grep -q -- '--damage auto iteration 2: aligned at' "$TMP/posc1.err" || die "coarse: no full iteration"
+grep -q "keeping the alignments of the last iteration's" "$TMP/posc1.err" || die "coarse: no reuse"
+MC=$(model_of "$TMP/posc1.sam")
+check_model "$MC" 0.30 0.35 0.01
+# shellcheck disable=SC2086
+aln "$TMP/posc_plain.sam" -t 1 $MC "$G" "$TMP/pos.fq"
+cp "$TMP/stderr" "$TMP/posc_plain.err"
+diff <(records "$TMP/posc1.sam") <(records "$TMP/posc_plain.sam") > /dev/null || die "coarse: records != $MC"
+diff <(engine_stats "$TMP/posc1.err") <(engine_stats "$TMP/posc_plain.err") > /dev/null || die "coarse: engine statistics"
+aln "$TMP/posc4.sam" -t 4 --damage auto --damage-est-min 1500 --damage-est-first 400 "$G" "$TMP/pos.fq"
+diff <(records "$TMP/posc1.sam") <(records "$TMP/posc4.sam") > /dev/null || die "coarse: -t 4 != -t 1"
+aln "$TMP/poscsmall.sam" -t 2 --batch-size 300 --damage auto --damage-est-min 1500 --damage-est-first 400 "$G" "$TMP/pos.fq"
+[[ $(model_of "$TMP/poscsmall.sam") == "$MC" ]] || die "coarse: --batch-size 300 gives another estimate"
+diff <(records "$TMP/posc1.sam") <(records "$TMP/poscsmall.sam") > /dev/null || die "coarse: --batch-size 300 records"
+# shellcheck disable=SC2086
+aln "$TMP/poscsmall_plain.sam" -t 2 --batch-size 300 $MC "$G" "$TMP/pos.fq"
+diff <(records "$TMP/poscsmall.sam") <(records "$TMP/poscsmall_plain.sam") > /dev/null || die "coarse: --batch-size 300 plain"
+pass "auto --damage-est-first 400: coarse first iteration, then $MC; records = the plain run (-t 1/4, --batch-size 300)"
 
 # 4. Pairs (interleaved): each mate's C->T from its own 5' end, G->A flat.
 aln "$TMP/pospairs.sam" -t 4 -p --damage auto --damage-est-min 1500 "$G" "$TMP/pospairs.fq"
+cp "$TMP/stderr" "$TMP/pospairs.err"
+# Pairs depend on their batch (the insert-size model): no reuse, every pair aligned again.
+grep -q 're-aligning the [0-9]* buffered read units' "$TMP/pospairs.err" || die "auto pairs: reused"
 MP=$(model_of "$TMP/pospairs.sam")
 check_model "$MP" 0.30 0.35 0.01
 # shellcheck disable=SC2086
 aln "$TMP/pospairs_plain.sam" -t 2 -p $MP "$G" "$TMP/pospairs.fq"
 diff <(records "$TMP/pospairs.sam") <(records "$TMP/pospairs_plain.sam") > /dev/null || die "auto: pairs records"
+diff <(engine_stats "$TMP/pospairs.err") <(engine_stats "$TMP/stderr") > /dev/null || die "auto: pairs engine statistics"
 pass "auto pairs: $MP, records = the plain run"
 
 # 5. Single-stranded library: C->T from both ends.

@@ -1,6 +1,7 @@
 // --damage auto / auto-const (align/damage_auto.hpp): the informative-read filter, the iteration
 // logic on a fake aligner with a known fixed point (convergence, wrap-around over a small input,
-// fallback, the iteration cap, --damage-est-max), Engine::restart_with_damage against a fresh engine
+// fallback, the iteration cap, --damage-est-max, the coarse first iteration, the reuse of the converged
+// iteration), Engine::restart_with_damage against a fresh engine
 // (singles and pairs, constant and positional), the estimate on synthetic reads with a known
 // constant rate (both rules, threads), the per-distance site counts from CIGAR + MD (against an
 // independent count in read orientation), the maximum-likelihood fit of the positional curve on
@@ -50,7 +51,8 @@ AlnResult informative_hit(int d, int m) {
 
 /// A fake aligner: every read is informative with 1000 sites and round(1000 F(rate)) events,
 /// F(x) = target + slope (x - target), so the estimate's fixed point is `target`. Unit ids >= `dead`
-/// are unmapped. Records every rate it is restarted with.
+/// are unmapped. Records every rate it is restarted with. Every result is tagged with its unit
+/// (r1.pos = id) and the rate it was aligned at (r1.x1 = round(1e4 rate)).
 class FakeAligner final : public Aligner {
 public:
     FakeAligner(double target, double slope, uint64_t dead = UINT64_MAX) : target_(target), slope_(slope), dead_(dead) {}
@@ -61,12 +63,14 @@ public:
         const double f = target_ + slope_ * (rate_ - target_);
         for (size_t i = 0; i < units.size(); ++i) {
             aligned.push_back(units[i].id);
+            if (units[i].id < dead_) results[i].r1 = informative_hit(static_cast<int>(std::lround(1000.0 * f)), 1000);
+            results[i].r1.pos = static_cast<int64_t>(units[i].id);
+            results[i].r1.x1 = static_cast<int>(std::lround(1e4 * rate_));
             if (units[i].id >= dead_) continue;
-            results[i].r1 = informative_hit(static_cast<int>(std::lround(1000.0 * f)), 1000);
             if (units[i].paired) results[i].r2 = results[i].r1;
         }
     }
-    void restart_with_damage(double delta, double decay, double) override {
+    void restart_with_damage(double delta, double decay, double, bool) override {
         if (decay != 0.0) throw std::logic_error("FakeAligner: constant model only");
         rate_ = delta;
         rates.push_back(delta);
@@ -126,7 +130,9 @@ void check_chain(const DamageEstimate& e, double target, double slope, double to
         if (last && e.converged) CHECK(std::fabs(it.estimate.end - at) < tol);
         at = it.estimate.end;
     }
-    if (!e.iterations.empty()) CHECK(e.params == e.iterations.back().estimate);
+    // Converged: the parameters the last iteration was aligned with (its results are reused).
+    if (!e.iterations.empty())
+        CHECK(e.params == (e.converged ? e.iterations.back().aligned_at : e.iterations.back().estimate));
 }
 
 uint64_t count_units(const std::vector<std::vector<ReadUnit>>& buffered) {
@@ -203,7 +209,11 @@ TEST_CASE("align.damage_auto.fixed_point_iteration") {
     check_chain(e, 0.1, 0.5, o.tol);
     CHECK(std::fabs(e.iterations[0].estimate.end - 0.2) < 1e-9);
     for (const DamageIteration& it : e.iterations) CHECK_EQ(it.counts.reads, uint64_t{2000});
-    CHECK(std::fabs(e.params.end - 0.1) < 0.01);
+    // The parameters of the last iteration (0.113), within the tolerance of its estimate (0.107):
+    // with slope 0.5 within 2 tol of the fixed point.
+    CHECK_EQ(e.params.end, e.iterations[4].aligned_at.end);
+    CHECK(std::fabs(e.params.end - e.iterations[4].estimate.end) < o.tol);
+    CHECK(std::fabs(e.params.end - 0.1) < 2 * o.tol);
     // Restarted at the start rate and after every iteration but the last.
     REQUIRE_EQ(fa.rates.size(), size_t{5});
     CHECK_EQ(fa.rates[0], 0.3);
@@ -288,6 +298,208 @@ TEST_CASE("align.damage_auto.small_input_wraps_around") {
     for (size_t i = 0; i < fa.aligned.size(); ++i) CHECK_EQ(fa.aligned[i], uint64_t{i % 700});
     for (const DamageIteration& it : e.iterations) CHECK(it.units <= 700);
     CHECK_EQ(e.units_aligned, uint64_t{fa.aligned.size()});
+}
+
+/// Checks e.reuse against the units of e's last iteration: every estimation-set position of the
+/// iteration has its own result (r1.pos), aligned at e.params (r1.x1); no other position has one.
+void check_reuse(const DamageEstimate& e) {
+    REQUIRE(e.converged);
+    REQUIRE(!e.iterations.empty());
+    CHECK_EQ(uint64_t{e.reuse.size()}, e.iterations.back().units);
+    uint64_t n = 0;
+    for (uint64_t pos = 0; pos < e.set_units + 10; ++pos) {
+        const int64_t i = e.reuse_index(pos);
+        if (i < 0) continue;
+        ++n;
+        CHECK(pos < e.set_units);
+        CHECK_EQ(e.reuse[static_cast<size_t>(i)].r1.pos, static_cast<int64_t>(pos));
+        CHECK_EQ(e.reuse[static_cast<size_t>(i)].r1.x1, static_cast<int>(std::lround(1e4 * e.params.end)));
+    }
+    CHECK_EQ(n, uint64_t{e.reuse.size()});
+}
+
+TEST_CASE("align.damage_auto.first_reads") {
+    DamageAutoOptions o;  // positional: 10,000 per iteration, the first 2,000
+    CHECK_EQ(o.reads(), uint64_t{10000});
+    CHECK_EQ(o.first(), uint64_t{2000});
+    CHECK(o.coarse_first());
+    o.min_reads = 50000;
+    CHECK_EQ(o.first(), uint64_t{10000});
+    o.min_reads = 1500;
+    CHECK_EQ(o.first(), uint64_t{1500});  // at least kMinFirstReads, at most reads()
+    CHECK(!o.coarse_first());
+    o.min_reads = 0;
+    o.first_reads = 0;
+    CHECK_EQ(o.first(), uint64_t{10000});
+    CHECK(!o.coarse_first());
+    o.first_reads = 700;
+    CHECK_EQ(o.first(), uint64_t{700});
+    o.first_reads = 20000;
+    CHECK_EQ(o.first(), uint64_t{10000});
+    CHECK(!constant_auto().coarse_first());  // 2,000 per iteration: no coarse iteration by default
+}
+
+TEST_CASE("align.damage_auto.coarse_first_iteration") {
+    DamageAutoOptions o = constant_auto();
+    o.min_reads = 2000;
+    o.first_reads = 500;
+    o.chunk_units = 100;
+    {
+        // The fixed point is the provisional rate: the coarse iteration's estimate is within the
+        // tolerance but is not accepted; the full iteration that follows is, and is reused.
+        FakeAligner fa(0.3, 0.5);
+        Input in(100000, 3000);
+        std::vector<std::vector<ReadUnit>> buffered;
+        const DamageEstimate e = estimate_damage(fa, o, in.source(), buffered);
+        CHECK(e.converged);
+        REQUIRE_EQ(e.iterations.size(), size_t{2});
+        CHECK(e.iterations[0].coarse);
+        CHECK_EQ(e.iterations[0].counts.reads, uint64_t{500});
+        CHECK_EQ(e.iterations[0].units, uint64_t{500});
+        CHECK(!e.iterations[1].coarse);
+        CHECK_EQ(e.iterations[1].counts.reads, uint64_t{2000});
+        CHECK_EQ(e.params.end, 0.3);
+        CHECK_EQ(e.reuse_from, uint64_t{500});
+        check_reuse(e);
+        // Without the coarse iteration the first one converges at once.
+        DamageAutoOptions full = o;
+        full.first_reads = 0;
+        FakeAligner fb(0.3, 0.5);
+        Input in2(100000, 3000);
+        std::vector<std::vector<ReadUnit>> b2;
+        const DamageEstimate f = estimate_damage(fb, full, in2.source(), b2);
+        CHECK(f.converged);
+        REQUIRE_EQ(f.iterations.size(), size_t{1});
+        CHECK(!f.iterations[0].coarse);
+        CHECK_EQ(f.reuse_from, uint64_t{0});
+        check_reuse(f);
+    }
+    {
+        // A coarse chain: 0.3 -> (coarse) 0.2 -> 0.15 -> ... as without it, one more iteration.
+        FakeAligner fa(0.1, 0.5);
+        Input in(100000, 3000);
+        std::vector<std::vector<ReadUnit>> buffered;
+        const DamageEstimate e = estimate_damage(fa, o, in.source(), buffered);
+        CHECK(e.converged);
+        CHECK_EQ(e.iterations.size(), size_t{5});
+        check_chain(e, 0.1, 0.5, o.tol);
+        check_reuse(e);
+        CHECK_EQ(e.units_aligned, uint64_t{500 + 4 * 2000});
+    }
+    {
+        // The iteration cap after the coarse iteration: its estimate, not converged, no reuse.
+        DamageAutoOptions m = o;
+        m.max_iterations = 1;
+        FakeAligner fa(0.3, 0.5);
+        Input in(100000, 3000);
+        std::vector<std::vector<ReadUnit>> buffered;
+        const DamageEstimate e = estimate_damage(fa, m, in.source(), buffered);
+        CHECK(!e.converged);
+        CHECK(!e.fallback);
+        REQUIRE_EQ(e.iterations.size(), size_t{1});
+        CHECK(e.params == e.iterations[0].estimate);
+        CHECK(e.reuse.empty());
+    }
+    {
+        // 1,200 informative reads: the coarse iteration completes, the full one cannot (a whole pass
+        // too few): the coarse estimate, not converged, too_few.
+        FakeAligner fa(0.1, 0.5, 1200);
+        Input in(1500, 256);
+        std::vector<std::vector<ReadUnit>> buffered;
+        const DamageEstimate e = estimate_damage(fa, o, in.source(), buffered);
+        CHECK(!e.converged);
+        CHECK(!e.fallback);
+        CHECK(e.too_few);
+        REQUIRE_EQ(e.iterations.size(), size_t{1});
+        CHECK(e.iterations[0].coarse);
+        CHECK(e.params == e.iterations[0].estimate);
+        CHECK(e.reuse.empty());
+        CHECK_EQ(e.partial.reads, uint64_t{1200});
+    }
+    {
+        // 300 informative reads: not even the coarse iteration, the fallback.
+        FakeAligner fa(0.1, 0.5, 300);
+        Input in(1500, 256);
+        std::vector<std::vector<ReadUnit>> buffered;
+        const DamageEstimate e = estimate_damage(fa, o, in.source(), buffered);
+        CHECK(e.fallback);
+        CHECK(!e.too_few);
+        CHECK(e.iterations.empty());
+        CHECK_EQ(e.params.end, o.start);
+    }
+}
+
+TEST_CASE("align.damage_auto.reuses_the_converged_iteration") {
+    DamageAutoOptions o = constant_auto();
+    o.min_reads = 2000;
+    o.chunk_units = 1000;
+    {
+        // 0.3 -> 0.2 -> 0.15 -> 0.125 -> 0.113 (-> 0.107, converged): units 8000..9999 aligned at 0.113.
+        FakeAligner fa(0.1, 0.5);
+        Input in(100000, 3000);
+        std::vector<std::vector<ReadUnit>> buffered;
+        const DamageEstimate e = estimate_damage(fa, o, in.source(), buffered);
+        CHECK_EQ(e.params.end, 0.113);
+        CHECK_EQ(e.reuse_from, uint64_t{8000});
+        check_reuse(e);
+        CHECK_EQ(e.reuse_index(7999), int64_t{-1});
+        CHECK_EQ(e.reuse_index(8000), int64_t{0});
+        CHECK_EQ(e.reuse_index(9999), int64_t{1999});
+        CHECK_EQ(e.reuse_index(10000), int64_t{-1});  // beyond the set (buffered, not aligned)
+    }
+    {
+        // A small input: the last iteration wraps around the set.
+        FakeAligner fa(0.05, 0.5);
+        Input in(700, 256);
+        DamageAutoOptions s = o;
+        s.min_reads = 500;
+        s.chunk_units = 100;
+        std::vector<std::vector<ReadUnit>> buffered;
+        const DamageEstimate e = estimate_damage(fa, s, in.source(), buffered);
+        CHECK(e.input_ended);
+        check_reuse(e);
+        CHECK(e.reuse_from + e.reuse.size() > e.set_units);  // wrapped
+    }
+    {
+        // Pairs depend on their batch (insert size): never reused.
+        FakeAligner fa(0.1, 0.5);
+        Input in(100000, 3000, true);
+        std::vector<std::vector<ReadUnit>> buffered;
+        const DamageEstimate e = estimate_damage(fa, o, in.source(), buffered);
+        CHECK(e.converged);
+        CHECK(e.reuse.empty());
+        CHECK_EQ(e.reuse_index(0), int64_t{-1});
+    }
+    for (const uint64_t pair_id : {uint64_t{100}, uint64_t{9000}}) {
+        // A pair outside the last iteration does not matter, one inside it does.
+        FakeAligner fa(0.1, 0.5);
+        Input in(100000, 3000);
+        in.batches[pair_id / 3000][pair_id % 3000].paired = true;
+        std::vector<std::vector<ReadUnit>> buffered;
+        const DamageEstimate e = estimate_damage(fa, o, in.source(), buffered);
+        CHECK(e.converged);
+        CHECK_EQ(e.reuse.empty(), pair_id == 9000);
+    }
+    {
+        // Not converged (the iteration cap) or reuse off: nothing kept.
+        DamageAutoOptions m = o;
+        m.max_iterations = 3;
+        FakeAligner fa(0.1, 0.5);
+        Input in(100000, 3000);
+        std::vector<std::vector<ReadUnit>> buffered;
+        const DamageEstimate e = estimate_damage(fa, m, in.source(), buffered);
+        CHECK(!e.converged);
+        CHECK(e.reuse.empty());
+        DamageAutoOptions r = o;
+        r.reuse = false;
+        FakeAligner fb(0.1, 0.5);
+        Input in2(100000, 3000);
+        std::vector<std::vector<ReadUnit>> b2;
+        const DamageEstimate f = estimate_damage(fb, r, in2.source(), b2);
+        CHECK(f.converged);
+        CHECK(f.reuse.empty());
+        CHECK_EQ(f.params.end, 0.113);
+    }
 }
 
 TEST_CASE("align.damage_auto.fallback_and_limits") {

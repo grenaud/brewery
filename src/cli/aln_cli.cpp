@@ -59,6 +59,7 @@ enum LongOnly : int {
     kOptDamageTol,
     kOptDamageEstMax,
     kOptDamageEstMin,
+    kOptDamageEstFirst,
     kOptDamageEstMapq,
     kOptDamageEstRule,
 };
@@ -78,6 +79,7 @@ const option kLongOpts[] = {
     {"damage-tol", required_argument, nullptr, kOptDamageTol},
     {"damage-est-max", required_argument, nullptr, kOptDamageEstMax},
     {"damage-est-min", required_argument, nullptr, kOptDamageEstMin},
+    {"damage-est-first", required_argument, nullptr, kOptDamageEstFirst},
     {"damage-est-mapq", required_argument, nullptr, kOptDamageEstMapq},
     {"damage-est-rule", required_argument, nullptr, kOptDamageEstRule},
     {"interleaved", no_argument, nullptr, 'p'},
@@ -270,15 +272,20 @@ std::string aln_usage() {
         "                        reads with MAPQ >= --damage-est-mapq; curves as above, with\n"
         "                        --ss-library if given), repeat on the next reads until the\n"
         "                        curve changes by less than --damage-tol (the floor by less\n"
-        "                        than a tenth of it), then align every read (the first ones\n"
-        "                        again) with the estimate; logged and in @PG DS\n"
+        "                        than a tenth of it), then align every read with the model\n"
+        "                        the last reads were aligned with (theirs are kept, the\n"
+        "                        earlier ones aligned again); logged and in @PG DS\n"
         "  --damage auto-const   the same for one constant rate (implies --damage-decay 0):\n"
         "                        events/sites over all aligned C/G, provisional rate %.2f\n"
         "  --damage-tol FLOAT    convergence tolerance of --damage auto / auto-const [%g]\n"
         "  --damage-est-max INT  read units used for the estimate at most (kept in memory) [%llu]\n"
         "  --damage-est-min INT  informative reads per iteration; with fewer in the whole\n"
-        "                        input, the provisional model is used (warning)\n"
+        "                        input, the first iteration's estimate or else the\n"
+        "                        provisional model is used (warning)\n"
         "                        [auto %llu, auto-const %llu]\n"
+        "  --damage-est-first INT informative reads of the first, coarse iteration (from the\n"
+        "                        provisional model; never accepted as converged); 0 = as\n"
+        "                        --damage-est-min [--damage-est-min / %llu, at least %llu]\n"
         "  --damage-est-mapq INT minimum MAPQ of an informative read [%d]\n"
         "  --damage-est-rule STR a|ab: informative reads accepted by bwa's rule (a) only, or\n"
         "                        also by the damage rule (b) [%s]\n"
@@ -342,7 +349,9 @@ std::string aln_usage() {
         d.s_mm, d.s_gapo, d.s_gape, d.max_top2, d.trim_qual, d.max_xa_hits, d.max_xa_hits_disc,
         d.max_insert, d.max_pair_occ, d.ap_prior, d.damage, d.damage_decay, d.damage_floor, da.start, da.tol,
         static_cast<unsigned long long>(da.max_units), static_cast<unsigned long long>(DamageAutoOptions::kMinReadsPositional),
-        static_cast<unsigned long long>(DamageAutoOptions::kMinReadsConstant), da.min_mapq,
+        static_cast<unsigned long long>(DamageAutoOptions::kMinReadsConstant),
+        static_cast<unsigned long long>(DamageAutoOptions::kFirstDivisor),
+        static_cast<unsigned long long>(DamageAutoOptions::kMinFirstReads), da.min_mapq,
         da.rule == DamageAutoOptions::Rule::A ? "a" : "ab", AlnOptions::kDefaultRyErr, d.max_verify, d.hi_rows, c.batch_size);
 }
 
@@ -454,6 +463,7 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
                 break;
             case kOptDamageEstMax: cl.damage_auto.max_units = static_cast<uint64_t>(parse_long(optarg, c, 1, LONG_MAX)); break;
             case kOptDamageEstMin: cl.damage_auto.min_reads = static_cast<uint64_t>(parse_long(optarg, c, 1, LONG_MAX)); break;
+            case kOptDamageEstFirst: cl.damage_auto.first_reads = parse_long(optarg, c, 0, LONG_MAX); break;
             case kOptDamageEstMapq: cl.damage_auto.min_mapq = parse_int(optarg, c, 0, 255); break;
             case kOptDamageEstRule:
                 if (std::strcmp(optarg, "a") == 0) cl.damage_auto.rule = DamageAutoOptions::Rule::A;
@@ -576,7 +586,7 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
     } else {
         for (const auto& [o, name] : {std::pair<int, const char*>{kOptDamageTol, "--damage-tol"},
                                       {kOptDamageEstMax, "--damage-est-max"}, {kOptDamageEstMin, "--damage-est-min"},
-                                      {kOptDamageEstMapq, "--damage-est-mapq"}, {kOptDamageEstRule, "--damage-est-rule"}})
+                                      {kOptDamageEstFirst, "--damage-est-first"}, {kOptDamageEstMapq, "--damage-est-mapq"}, {kOptDamageEstRule, "--damage-est-rule"}})
             if (was_given(o)) ignored += std::string(ignored.empty() ? "" : ", ") + name;
         if (!ignored.empty()) cl.warnings.push_back(ignored + " ignored: they apply to --damage auto / auto-const only");
         ignored.clear();

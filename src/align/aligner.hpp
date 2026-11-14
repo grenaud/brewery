@@ -32,8 +32,14 @@ public:
     /// decay 0: the constant model with rate delta_end, and `floor` is ignored) and forgets
     /// everything earlier batches left behind (the insert-size model of pairs, the statistics), so
     /// that the next batches are aligned exactly as by a new aligner built with those options. Used
-    /// by --damage auto (damage_auto.hpp). Throws std::logic_error if the aligner does not support it.
-    virtual void restart_with_damage(double delta_end, double decay, double floor);
+    /// by --damage auto (damage_auto.hpp). With `keep_statistics` the statistics (log_summary) are
+    /// kept: --damage auto writes the results of the last estimation iteration, aligned since the
+    /// previous restart at these parameters, so that they count once. Throws std::logic_error if the
+    /// aligner does not support it.
+    virtual void restart_with_damage(double delta_end, double decay, double floor, bool keep_statistics);
+    void restart_with_damage(double delta_end, double decay, double floor) {
+        restart_with_damage(delta_end, decay, floor, false);
+    }
     /// The constant model with rate `delta`.
     void restart_with_damage(double delta) { restart_with_damage(delta, 0.0, 0.0); }
 };

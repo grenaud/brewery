@@ -86,20 +86,22 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
     wopt.command_line = command_line;
 
     // --damage auto / auto-const (damage_auto.hpp): estimate the damage model on the first batches,
-    // which are kept and aligned again below with the final model, before the header (its @PG DS
-    // names the parameters).
+    // which are kept and aligned below with the final model, before the header (its @PG DS names
+    // the parameters). On convergence, the units of the last iteration were aligned with the final
+    // model already: their results (est.reuse) are written as they are.
     std::vector<std::vector<ReadUnit>> buffered;
+    DamageEstimate est;
     if (cl.damage_auto.enabled) {
         WallTimer est_timer;
-        const DamageEstimate est = estimate_damage(
+        est = estimate_damage(
             *aligner, cl.damage_auto,
             [&](std::vector<ReadUnit>& b) { return source.next_batch(b, cl.batch_size) > 0; }, buffered);
         const char* name = est.model == DamageAutoOptions::Model::Positional ? "--damage auto" : "--damage auto-const";
         for (size_t i = 0; i < est.iterations.size(); ++i) {
             const DamageIteration& it = est.iterations[i];
-            log_info("%s iteration %zu: aligned at %s: %llu informative reads in %llu units, %llu events / %llu sites%s "
+            log_info("%s iteration %zu%s: aligned at %s: %llu informative reads in %llu units, %llu events / %llu sites%s "
                      "-> %s",
-                     name, i + 1, damage_params_string(it.aligned_at).c_str(),
+                     name, i + 1, it.coarse ? " (coarse)" : "", damage_params_string(it.aligned_at).c_str(),
                      static_cast<unsigned long long>(it.counts.reads), static_cast<unsigned long long>(it.units),
                      static_cast<unsigned long long>(it.counts.events), static_cast<unsigned long long>(it.counts.sites),
                      it.estimate.positional()
@@ -115,13 +117,26 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
                         name, static_cast<unsigned long long>(est.partial.reads),
                         static_cast<unsigned long long>(cl.damage_auto.reads()),
                         static_cast<unsigned long long>(est.set_units), damage_params_string(est.params).c_str());
+        else if (est.too_few)
+            log_warning("%s: too few informative reads for iteration %zu (%llu, %llu needed, in a whole pass over %llu "
+                        "read units); using the last estimate %s",
+                        name, est.iterations.size() + 1, static_cast<unsigned long long>(est.partial.reads),
+                        static_cast<unsigned long long>(cl.damage_auto.reads()),
+                        static_cast<unsigned long long>(est.set_units), damage_params_string(est.params).c_str());
         else if (!est.converged)
             log_warning("%s: the estimate did not converge to within %g in %zu iterations; using the last estimate %s",
                         name, cl.damage_auto.tol, est.iterations.size(), damage_params_string(est.params).c_str());
-        log_info("%s; %llu read units aligned in %.2f s; re-aligning the %llu buffered read units with it",
-                 est.summary().c_str(), static_cast<unsigned long long>(est.units_aligned), est_timer.seconds(),
-                 static_cast<unsigned long long>(est.buffered_units));
-        aligner->restart_with_damage(est.params.end, est.params.decay, est.params.floor);
+        const auto ull = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+        if (est.reuse.empty())
+            log_info("%s; %llu read units aligned in %.2f s; re-aligning the %llu buffered read units with it",
+                     est.summary().c_str(), ull(est.units_aligned), est_timer.seconds(), ull(est.buffered_units));
+        else
+            log_info("%s; %llu read units aligned in %.2f s; keeping the alignments of the last iteration's %llu read "
+                     "units (aligned with it), aligning the other %llu buffered read units",
+                     est.summary().c_str(), ull(est.units_aligned), est_timer.seconds(), ull(est.reuse.size()),
+                     ull(est.buffered_units - est.reuse.size()));
+        // Keeping the statistics of the reused iteration, which the aligner holds (damage_auto.hpp).
+        aligner->restart_with_damage(est.params.end, est.params.decay, est.params.floor, !est.reuse.empty());
         wopt.description = est.summary();
     }
 
@@ -135,10 +150,41 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
                                    std::to_string(batch.size()) + " read units");
         for (size_t i = 0; i < batch.size(); ++i) writer.write(batch[i], results[i]);
     };
+    // The buffered batches: the units with a kept result are written with it; the others are aligned
+    // in a sub-batch of their batch (every pair of the batch, in order, since a reused iteration
+    // holds no pairs: the same insert-size model as the whole batch; damage_auto.hpp).
+    uint64_t set_pos = 0;  // estimation-set position of the batch's first unit
+    std::vector<ReadUnit> todo;
+    std::vector<int64_t> kept;
     for (std::vector<ReadUnit>& b : buffered) {
-        align_and_write(b);
+        if (est.reuse.empty()) {
+            align_and_write(b);
+        } else {
+            todo.clear();
+            kept.resize(b.size());
+            for (size_t i = 0; i < b.size(); ++i) {
+                kept[i] = est.reuse_index(set_pos + i);
+                if (kept[i] < 0) todo.push_back(std::move(b[i]));
+            }
+            results.clear();
+            if (!todo.empty()) aligner->align_batch(todo, results);
+            if (results.size() != todo.size())
+                throw std::logic_error("aligner returned " + std::to_string(results.size()) + " results for " +
+                                       std::to_string(todo.size()) + " read units");
+            size_t k = 0;
+            for (size_t i = 0; i < b.size(); ++i) {
+                if (kept[i] >= 0) {
+                    writer.write(b[i], est.reuse[static_cast<size_t>(kept[i])]);
+                } else {
+                    writer.write(todo[k], results[k]);
+                    ++k;
+                }
+            }
+        }
+        set_pos += b.size();
         std::vector<ReadUnit>().swap(b);  // release the memory as we go
     }
+    std::vector<UnitResult>().swap(est.reuse);
     std::vector<ReadUnit> batch;
     while (source.next_batch(batch, cl.batch_size) > 0) {
         align_and_write(batch);
