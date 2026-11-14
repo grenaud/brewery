@@ -159,10 +159,10 @@ TEST_CASE("cli.presets") {
     CHECK_EQ(c.aln.ry_err, -1.0);
     CHECK_EQ(c.aln.ry_max_diff, 2);
     CHECK_EQ(parse({"--fast", "-n", "0.01", "ref", "in"}).aln.fnr, 0.01);
-    // No mode: --adna on every core; --bwa-defaults gives bwa's generic settings (cli.bwa_defaults).
+    // No mode: --fast (default since 2026-11-14) on every core; --bwa-defaults gives bwa's generic settings (cli.bwa_defaults).
     c = parse({"ref", "in"});
-    CHECK(c.preset == Preset::Adna);
-    CHECK_EQ(c.aln.fnr, 0.01);
+    CHECK(c.preset == Preset::Fast);
+    CHECK_EQ(c.aln.fnr, 0.02);
     CHECK_EQ(c.aln.max_gapo, 2);
     CHECK_EQ(c.aln.seed_len, 16500);
     CHECK(c.aln.n_threads >= 1);

@@ -203,15 +203,16 @@ std::string aln_usage() {
         "\n"
         "Modes for ancient DNA (options given explicitly override a mode's settings):\n"
         "  --adna        -n %g -o %d -l %d: the usual aDNA settings of bwa aln\n"
-        "  --fast        --adna with -n %g, a smaller difference budget: on hg38 chr1 4x faster\n"
-        "                than bwa aln with the aDNA settings, as many reads placed as --adna\n"
+        "  --fast        (default) --adna with -n %g, a smaller difference budget: damage does not\n"
+        "                use the budget, so it only needs to cover divergence and sequencing errors;\n"
+        "                about half of bwa aln's CPU time with its aDNA settings, more reads placed\n"
         "                and 40%% fewer decoys at MAPQ >= 25; add --seed-min-len 16 for 5x (a\n"
         "                few short reads with RY differences in every seed piece are lost;\n"
         "                docs/STEPS.md)\n"
         "  --sensitive   --adna with --ry-err %g: more RY differences (transversions, indels)\n"
         "                at about bwa aln's CPU time on hg38 chr1\n"
         "  --bwa-defaults bwa aln's generic settings (-n 0.04 -o 1 -l 32) instead of --adna\n"
-        "  Without a mode, --adna is used.\n"
+        "  Without a mode, --fast is used.\n"
         "\n"
         "bwa aln options (same letters as bwa 0.7.17; [defaults] are bwa's, used with --bwa-defaults):\n"
         "  -n NUM    max #diff (int) or missing prob under 0.02 err rate (float) [%.2f]\n"
@@ -539,8 +540,11 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
         }
     }
 
-    // Defaults: the --adna mode and every core, unless --bwa-defaults or -t says otherwise.
-    if (!bwa_defaults && cl.preset == Preset::None) cl.preset = Preset::Adna;
+    // Defaults: the --fast mode and every core, unless --bwa-defaults or -t says otherwise. --fast is the
+    // default since 2026-11-14: on the development sets (hg38 chr1, divergent hg38 chr21) it places as
+    // many reads as --adna within 0.15%, more than bwa aln with the aDNA settings, at about half of
+    // bwa's CPU time (docs/STATUS.md).
+    if (!bwa_defaults && cl.preset == Preset::None) cl.preset = Preset::Fast;
     apply_preset(cl.preset, given, a);
     if (std::find(given.begin(), given.end(), 't') == given.end())
         a.n_threads = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 1024u));
