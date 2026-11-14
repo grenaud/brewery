@@ -2,7 +2,7 @@
 # End-to-end alignment on rCRS: `brewery index` on tests/data/rCRS.fa, then `brewery aln` with bwa's
 # aDNA options on rcrs_reads.fq.gz (160 reads: simulated endogenous, NuMT and bacterial reads plus
 # synthetic indel, read-N and reference-N reads; tools/validate/make_e2e_fixture.py). Expected results:
-#   rcrs_reads.oracle_default.tsv.gz (positional model, the default), rcrs_reads.oracle_constant.tsv.gz
+#   rcrs_reads.oracle_default.tsv.gz (the fixed default positional model), rcrs_reads.oracle_constant.tsv.gz
 #   (--damage-decay 0), rcrs_reads.oracle_compat.tsv.gz                  the exact oracle (tools/oracle)
 #   rcrs_reads.bwa.sam.gz                                                bwa 0.7.17 aln + samse
 # and on 122 pairs (rcrs_pairs_r1/r2.fq.gz: proper, mate-rescued, discordant and singleton pairs;
@@ -22,10 +22,18 @@ oracle_check() {
         || { cat "$TMP/oracle_cmp.txt" >&2; die "oracle comparison: $2"; }
 }
 
-# 1. Default (damage-aware) mode against the oracle.
+# 1. Default (damage-aware) mode against the oracle. The default estimates the damage model
+#    (--damage auto); these 160 reads are far too few, so it keeps the fixed default model
+#    (--damage 0.3 --damage-decay 0.1 --damage-floor 0.1), the oracle's, and says so as info.
 aln "$TMP/default.sam" "${OPTS[@]}" "$IDX" "$READS"
+grep -q 'DS:--damage auto: fallback model --damage 0.3000 --damage-decay 0.1000 --damage-floor 0.1000' "$TMP/default.sam" ||
+    die "default: not the fallback of the estimate"
+if grep -q 'warning' "$TMP/stderr"; then cat "$TMP/stderr" >&2; die "default: warning on a small input"; fi
 oracle_check "$DATA/rcrs_reads.oracle_default.tsv.gz" "$TMP/default.sam"
-pass "default mode = oracle (placement, score, X0, X1, MAPQ)"
+aln "$TMP/fixed.sam" --damage 0.3 "${OPTS[@]}" "$IDX" "$READS"
+oracle_check "$DATA/rcrs_reads.oracle_default.tsv.gz" "$TMP/fixed.sam"
+compare same-records "$TMP/default.sam" "$TMP/fixed.sam"
+pass "default mode and the fixed default model (--damage 0.3) = oracle (placement, score, X0, X1, MAPQ)"
 aln "$TMP/constant.sam" --damage-decay 0 "${OPTS[@]}" "$IDX" "$READS"
 oracle_check "$DATA/rcrs_reads.oracle_constant.tsv.gz" "$TMP/constant.sam"
 pass "constant damage model (--damage-decay 0) = oracle"

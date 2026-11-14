@@ -253,9 +253,14 @@ std::string aln_usage() {
         "  --force-isize         ignore the insert-size estimate (sampe -A)\n"
         "\n"
         "BreWeRY options:\n"
-        "  --damage FLOAT|auto|auto-const\n"
-        "                        probability that a C reads as T (G as A) at a molecule end\n"
-        "                        (--damage-decay 0: everywhere) [%.2f]\n"
+        "  --damage auto|FLOAT|auto-const\n"
+        "                        damage model [auto]: auto estimates the positional model\n"
+        "                        from the input (below); a FLOAT, --damage-decay or\n"
+        "                        --damage-floor gives a fixed model instead, with the\n"
+        "                        defaults below for the values not given (--damage %.2f:\n"
+        "                        the fixed default model); auto-const estimates one rate\n"
+        "  --damage FLOAT        fixed model: probability that a C reads as T (G as A) at a\n"
+        "                        molecule end (--damage-decay 0: everywhere) [%.2f]\n"
         "  --damage-decay FLOAT  positional damage: the C->T/G->A rate at distance x from a\n"
         "                        molecule end is floor + (damage - floor) * (1 - FLOAT)^x;\n"
         "                        merged/single reads: C->T from the 5' end, G->A from the\n"
@@ -263,24 +268,26 @@ std::string aln_usage() {
         "                        costs -10 log10(rate) (at most -M) and the damage rule uses\n"
         "                        the Poisson-binomial tail of the aligned C/G sites; 0 = one\n"
         "                        constant rate --damage everywhere; give --ss-library\n"
-        "                        for single-stranded libraries [%g]\n"
-        "  --damage-floor FLOAT  rate --damage-decay decays towards [%g]\n"
-        "  --damage auto         estimate the positional model (--damage, --damage-decay,\n"
-        "                        --damage-floor) from the input: align reads with the default\n"
-        "                        model, fit it by maximum likelihood to the C->T/G->A events\n"
-        "                        by distance from the molecule end (aligned C/G sites of unique\n"
-        "                        reads with MAPQ >= --damage-est-mapq; curves as above, with\n"
-        "                        --ss-library if given), repeat on the next reads until the\n"
-        "                        curve changes by less than --damage-tol (the floor by less\n"
-        "                        than a tenth of it), then align every read with the model\n"
-        "                        the last reads were aligned with (theirs are kept, the\n"
-        "                        earlier ones aligned again); logged and in @PG DS\n"
+        "                        for single-stranded libraries [fixed model: %g]\n"
+        "  --damage-floor FLOAT  rate --damage-decay decays towards [fixed model: %g]\n"
+        "  --damage auto         (default) estimate the positional model (--damage,\n"
+        "                        --damage-decay, --damage-floor) from the input: align reads\n"
+        "                        with the fixed default model, fit it by maximum likelihood\n"
+        "                        to the C->T/G->A events by distance from the molecule end\n"
+        "                        (aligned C/G sites of unique reads with MAPQ >=\n"
+        "                        --damage-est-mapq; curves as above, with --ss-library if\n"
+        "                        given), repeat on the next reads until the curve changes by\n"
+        "                        less than --damage-tol (the floor by less than a tenth of\n"
+        "                        it), then align every read with the model the last reads\n"
+        "                        were aligned with (theirs are kept, the earlier ones aligned\n"
+        "                        again); logged and in @PG DS. Off with --bwa-compat\n"
         "  --damage auto-const   the same for one constant rate (implies --damage-decay 0):\n"
         "                        events/sites over all aligned C/G, provisional rate %.2f\n"
         "  --damage-tol FLOAT    convergence tolerance of --damage auto / auto-const [%g]\n"
         "  --damage-est-max INT  read units used for the estimate at most (kept in memory) [%llu]\n"
         "  --damage-est-min INT  informative reads per iteration; with fewer in the whole\n"
-        "                        input, the provisional model is used (warning)\n"
+        "                        input, the provisional model is used (a warning when\n"
+        "                        --damage auto or auto-const is given, else info)\n"
         "                        [auto %llu, auto-const %llu]\n"
         "  --damage-est-first INT informative reads of the first, coarse iteration (from the\n"
         "                        provisional model; never accepted as converged; skipped\n"
@@ -293,7 +300,8 @@ std::string aln_usage() {
         "                        auto): C->T at both ends of merged/single reads, no G->A\n"
         "                        excess; mate 2 shows the molecule's 3' C->T as G->A at its\n"
         "                        5' end\n"
-        "  --bwa-compat          score damage like any mismatch (reproduces bwa aln's hits)\n"
+        "  --bwa-compat          score damage like any mismatch (reproduces bwa aln's hits;\n"
+        "                        no damage model, so no estimate)\n"
         "  --ry-err FLOAT        RY difference rate (transversions, Ns, gaps) of the search's\n"
         "                        budget k = bwa_cal_maxdiff(len, FLOAT, -n), at most bwa's;\n"
         "                        alignments with more RY differences are not found; 0.02 =\n"
@@ -323,7 +331,7 @@ std::string aln_usage() {
         "  --cram-ref FILE       reference FASTA for decoding aligned CRAM input\n"
         "\n"
         "Damage rule calibration (rule (b): accepts reads beyond bwa's budget when their\n"
-        "C->T/G->A count is plausible under --damage; docs/CALIBRATION.md):\n"
+        "C->T/G->A count is plausible under the damage model; docs/CALIBRATION.md):\n"
         "  --dmg-fnr FLOAT       tail probability of the damage count limit [-n]\n"
         "  --dmg-min-len INT     only for reads of at least INT bp [0]\n"
         "  --dmg-min-info INT    needs at least INT read C/G bases matched by the reference [0]\n"
@@ -347,7 +355,7 @@ std::string aln_usage() {
         adna.fnr, adna.max_gapo, adna.seed_len, fast.fnr, sens.ry_err,
         d.fnr, d.max_gapo, d.indel_end_skip, d.max_del_occ, d.seed_len, d.max_seed_diff, d.max_entries,
         d.s_mm, d.s_gapo, d.s_gape, d.max_top2, d.trim_qual, d.max_xa_hits, d.max_xa_hits_disc,
-        d.max_insert, d.max_pair_occ, d.ap_prior, d.damage, d.damage_decay, d.damage_floor, da.start, da.tol,
+        d.max_insert, d.max_pair_occ, d.ap_prior, d.damage, d.damage, d.damage_decay, d.damage_floor, da.start, da.tol,
         static_cast<unsigned long long>(da.max_units), static_cast<unsigned long long>(DamageAutoOptions::kMinReadsPositional),
         static_cast<unsigned long long>(DamageAutoOptions::kMinReadsConstant),
         static_cast<unsigned long long>(DamageAutoOptions::kFirstDivisor),
@@ -553,17 +561,31 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
     // Defaults: the --fast mode and every core, unless --bwa-defaults or -t says otherwise. --fast is the
     // default since 2026-11-14: on the development sets (hg38 chr1, divergent hg38 chr21) it places as
     // many reads as --adna within 0.15%, more than bwa aln with the aDNA settings, at about half of
-    // bwa's CPU time (docs/STATUS.md).
+    // bwa's CPU time (docs/STATUS.md). The damage model is estimated from the input (--damage auto)
+    // unless a fixed model or --bwa-compat is asked for (below; also since 2026-11-14).
     if (!bwa_defaults && cl.preset == Preset::None) cl.preset = Preset::Fast;
     apply_preset(cl.preset, given, a);
     if (std::find(given.begin(), given.end(), 't') == given.end())
         a.n_threads = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 1024u));
 
-    // Damage-model options that the chosen model ignores (DESIGN §5.6).
+    // The damage model (DESIGN §5.6, §5.7). The default since 2026-11-14 is the estimated positional
+    // model, as with --damage auto (DamageAutoOptions::by_default). A fixed model is used when the
+    // last --damage is a FLOAT or --damage-decay / --damage-floor is given: the fixed default model
+    // (AlnOptions: --damage 0.3 --damage-decay 0.1 --damage-floor 0.1) with the values given; so
+    // --damage 0.3 is the fixed default model, --damage-decay 0 the constant model at the default
+    // rate. --bwa-compat has no damage model, so it turns the default estimate off (silently; an
+    // explicit --damage auto / auto-const with it is an error, below). The presets do not change it.
     const auto was_given = [&](int o) { return std::find(given.begin(), given.end(), o) != given.end(); };
+    if (!cl.damage_auto.enabled && !a.bwa_compat && !was_given(kOptDamage) && !was_given(kOptDamageDecay) &&
+        !was_given(kOptDamageFloor)) {
+        cl.damage_auto.enabled = true;
+        cl.damage_auto.model = DamageAutoOptions::Model::Positional;
+        cl.damage_auto.by_default = true;
+    }
+    // Damage-model options that the chosen model ignores (DESIGN §5.6).
     std::string ignored;
-    // --damage auto (DESIGN §5.7) estimates the positional model, --damage auto-const the rate of the
-    // constant model; both start from the default model.
+    // --damage auto (DESIGN §5.7), and the default, estimate the positional model, --damage auto-const
+    // the rate of the constant model; both start from the fixed default model.
     if (cl.damage_auto.enabled) {
         DamageAutoOptions& da = cl.damage_auto;
         const char* name = da.positional() ? "--damage auto" : "--damage auto-const";
@@ -588,7 +610,11 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
                                       {kOptDamageEstMax, "--damage-est-max"}, {kOptDamageEstMin, "--damage-est-min"},
                                       {kOptDamageEstFirst, "--damage-est-first"}, {kOptDamageEstMapq, "--damage-est-mapq"}, {kOptDamageEstRule, "--damage-est-rule"}})
             if (was_given(o)) ignored += std::string(ignored.empty() ? "" : ", ") + name;
-        if (!ignored.empty()) cl.warnings.push_back(ignored + " ignored: they apply to --damage auto / auto-const only");
+        if (!ignored.empty())
+            cl.warnings.push_back(ignored + " ignored: they apply to --damage auto / auto-const only" +
+                                  (a.bwa_compat ? " (--bwa-compat has no damage model)"
+                                                : " (a fixed damage model is used: --damage FLOAT, --damage-decay or "
+                                                  "--damage-floor given)"));
         ignored.clear();
     }
     if (a.bwa_compat) {

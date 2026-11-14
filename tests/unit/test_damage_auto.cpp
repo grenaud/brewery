@@ -786,6 +786,59 @@ std::vector<std::vector<ReadUnit>> split(std::vector<ReadUnit> units, size_t bat
 
 }  // namespace
 
+// The estimate as the default of `brewery aln` (DamageAutoOptions::by_default): the summary (log and
+// @PG DS) keeps its "--damage auto: " / "--damage auto-const: " prefix and says at the end that the
+// estimate was the default; the estimate itself is the same.
+TEST_CASE("align.damage_auto.summary_by_default") {
+    const std::string note = std::string("; ") + DamageAutoOptions::kDefaultNote;
+    CHECK_EQ(note, std::string("; estimated by default (no --damage, --damage-decay or --damage-floor given)"));
+    const auto ends_with = [](const std::string& s, const std::string& t) {
+        return s.size() >= t.size() && s.compare(s.size() - t.size(), t.size(), t) == 0;
+    };
+    DamageAutoOptions o = constant_auto();
+    o.min_reads = 500;
+    o.chunk_units = 64;
+    for (const bool by_default : {false, true}) {
+        DamageAutoOptions m = o;
+        m.by_default = by_default;
+        {
+            // Converged.
+            FakeAligner fa(0.1, 0.5);
+            Input in(100000, 3000);
+            std::vector<std::vector<ReadUnit>> buffered;
+            const DamageEstimate e = estimate_damage(fa, m, in.source(), buffered);
+            CHECK(e.converged);
+            CHECK_EQ(e.by_default, by_default);
+            CHECK_EQ(e.params.end, 0.113);
+            CHECK(e.summary().rfind("--damage auto-const: rate 0.1130 (converged after", 0) == 0);
+            CHECK_EQ(ends_with(e.summary(), note), by_default);
+        }
+        {
+            // Fallback.
+            FakeAligner fa(0.05, 0.5, 300);
+            Input in(1000, 128);
+            std::vector<std::vector<ReadUnit>> buffered;
+            const DamageEstimate e = estimate_damage(fa, m, in.source(), buffered);
+            CHECK(e.fallback);
+            CHECK(e.summary().rfind("--damage auto-const: fallback rate 0.3000 (too few informative reads", 0) == 0);
+            CHECK_EQ(ends_with(e.summary(), note), by_default);
+        }
+    }
+    // The positional summary (as `brewery aln` writes it by default).
+    DamageEstimate p;
+    p.model = DamageAutoOptions::Model::Positional;
+    p.by_default = true;
+    p.fallback = true;
+    p.params = DamageParams{0.3, 0.1, 0.1};
+    p.set_units = 160;
+    p.partial.reads = 12;
+    CHECK_EQ(p.summary(), "--damage auto: fallback model --damage 0.3000 --damage-decay 0.1000 --damage-floor 0.1000 "
+                          "(too few informative reads: 12 in 160 read units)" + note);
+    p.by_default = false;
+    CHECK_EQ(p.summary(), std::string("--damage auto: fallback model --damage 0.3000 --damage-decay 0.1000 "
+                                      "--damage-floor 0.1000 (too few informative reads: 12 in 160 read units)"));
+}
+
 TEST_CASE("align.damage_auto.restart_equals_a_fresh_engine") {
     // An engine that aligned batches at 0.3 (pairs included, so it has an insert-size model) and is
     // restarted at 0.08 gives the records of an engine built with --damage 0.08, batch by batch.

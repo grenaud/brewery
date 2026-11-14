@@ -11,6 +11,9 @@ expect_failure "missing arguments" "$BREWERY" aln "$REF"
 expect_failure "unknown option" "$BREWERY" aln -Z "$REF" "$RAW_BAM"
 expect_failure "invalid value 'x' for -o" "$BREWERY" aln -o x "$REF" "$RAW_BAM"
 expect_failure "--damage" "$BREWERY" aln --damage 2 "$REF" "$RAW_BAM"
+# The estimate is the default; asking for it explicitly with a fixed-model option or --bwa-compat is an error.
+expect_failure "estimates --damage-decay and --damage-floor" "$BREWERY" aln --damage auto --damage-floor 0.01 "$REF" "$RAW_BAM"
+expect_failure "cannot be combined with --bwa-compat" "$BREWERY" aln --bwa-compat --damage auto "$REF" "$RAW_BAM"
 expect_failure "requires an argument" "$BREWERY" aln "$REF" "$RAW_BAM" -t
 expect_failure "only one input can be read from standard input" "$BREWERY" aln "$REF" - -
 pass "usage errors"

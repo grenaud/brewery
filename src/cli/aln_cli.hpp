@@ -15,7 +15,7 @@ namespace brewery {
 
 struct AlnCommandLine {
     AlnOptions aln;
-    DamageAutoOptions damage_auto;   ///< --damage auto / auto-const and the --damage-tol / --damage-est-* options
+    DamageAutoOptions damage_auto;   ///< --damage auto (also the default) / auto-const, --damage-tol, --damage-est-*
     ReadSourceOptions input;
     WriterOptions output;  ///< program_version / command_line are filled by the driver
     std::string index_prefix;

@@ -11,7 +11,10 @@
 # iteration's reads kept from it), also with a coarse first iteration (--damage-est-first); the
 # engine statistics count every read once; -t 1 = -t 4; standard input = file; the same estimate and
 # records with --batch-size 300; pairs are aligned again (no reuse); the fallback when the input has
-# too few informative reads; option errors.
+# too few informative reads; option errors. The estimate is the default of `brewery aln` (section 12):
+# the same estimate and records without --damage auto, marked as the default in the log and @PG DS, a
+# fallback logged as info instead of a warning; a fixed model with --damage FLOAT, --damage-decay or
+# --damage-floor; no estimate with --bwa-compat.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 SIM=$TMP/sim.py
@@ -160,10 +163,10 @@ diff <(records "$TMP/pos1.sam") <(records "$TMP/pos_plain.sam") > /dev/null || d
 grep -q "keeping the alignments of the last iteration's [0-9]* unpaired read units" "$TMP/pos1.err" || die "auto: no reuse"
 grep -q 'aligned 5000 reads: ' "$TMP/pos1.err" || die "auto: engine read count"
 diff <(engine_stats "$TMP/pos1.err") <(engine_stats "$TMP/pos_plain.err") > /dev/null || die "auto: engine statistics"
-# ... and differ from the default model's (the estimate matters).
-aln "$TMP/pos_default.sam" -t 1 "$G" "$TMP/pos.fq"
-! diff <(records "$TMP/pos1.sam") <(records "$TMP/pos_default.sam") > /dev/null || die "auto records = default records"
-pass "records = $MODEL (and differ from the default model's)"
+# ... and differ from the fixed default model's (the estimate matters).
+aln "$TMP/pos_fixed.sam" -t 1 --damage 0.3 "$G" "$TMP/pos.fq"
+! diff <(records "$TMP/pos1.sam") <(records "$TMP/pos_fixed.sam") > /dev/null || die "auto records = fixed default records"
+pass "records = $MODEL (and differ from the fixed default model's)"
 
 # 3. Threads, standard input, small batches.
 aln "$TMP/pos4.sam" -t 4 --damage auto --damage-est-min 1500 "$G" "$TMP/pos.fq"
@@ -251,13 +254,14 @@ aln "$TMP/posss_plain.sam" -t 2 --ss-library $MS "$G" "$TMP/posss.fq"
 diff <(records "$TMP/posss.sam") <(records "$TMP/posss_plain.sam") > /dev/null || die "auto: ss records"
 pass "auto --ss-library: $MS, records = the plain run"
 
-# 6. Too few informative reads: warning, the default model, DS says so.
+# 6. Too few informative reads: warning, the fixed default model, DS says so.
 head -n 400 "$TMP/pos.fq" > "$TMP/posfew.fq"
 aln "$TMP/posfew.sam" --damage auto --damage-est-min 500 "$G" "$TMP/posfew.fq"
 grep -q 'warning: --damage auto: too few informative reads' "$TMP/stderr" || die "auto: fallback warning"
 grep -q 'DS:--damage auto: fallback model --damage 0.3000 --damage-decay 0.1000 --damage-floor 0.1000' "$TMP/posfew.sam" ||
     die "auto: fallback DS"
-aln "$TMP/posfew_plain.sam" "$G" "$TMP/posfew.fq"
+if grep -q 'estimated by default' "$TMP/posfew.sam" "$TMP/stderr"; then die "auto: explicit --damage auto marked as the default"; fi
+aln "$TMP/posfew_plain.sam" --damage 0.3 "$G" "$TMP/posfew.fq"
 diff <(records "$TMP/posfew.sam") <(records "$TMP/posfew_plain.sam") > /dev/null || die "auto: fallback records"
 # An input too small for a full iteration after the coarse one: no coarse iteration (the first one
 # goes on as a full one at the default model), the fallback (the coarse estimate is never used).
@@ -265,9 +269,9 @@ head -n 2000 "$TMP/pos.fq" > "$TMP/posfew2.fq"
 aln "$TMP/posfew2.sam" --damage auto --damage-est-min 1000 --damage-est-first 200 "$G" "$TMP/posfew2.fq"
 if grep -q -- '(coarse)' "$TMP/stderr"; then die "auto: coarse iteration on an input too small for a full one"; fi
 grep -q 'warning: --damage auto: too few informative reads' "$TMP/stderr" || die "auto: small-input fallback warning"
-aln "$TMP/posfew2_plain.sam" "$G" "$TMP/posfew2.fq"
+aln "$TMP/posfew2_plain.sam" --damage 0.3 "$G" "$TMP/posfew2.fq"
 diff <(records "$TMP/posfew2.sam") <(records "$TMP/posfew2_plain.sam") > /dev/null || die "auto: small-input fallback records"
-pass "auto: fallback to the default model with a warning when too few informative reads (no coarse iteration then)"
+pass "auto: fallback to the fixed default model with a warning when too few informative reads (no coarse iteration then)"
 
 # ---- --damage auto-const: the constant model --------------------------------------------------------
 
@@ -327,10 +331,89 @@ expect_failure 'must be in \[0.0001, 1\)' "$BREWERY" aln --damage auto --damage-
 expect_failure 'expected a or ab' "$BREWERY" aln --damage auto --damage-est-rule b "$G" "$TMP/few.fq"
 expect_failure "must be a number in \[0, 1\), 'auto' or 'auto-const'" "$BREWERY" aln --damage automatic "$G" "$TMP/few.fq"
 aln "$TMP/tol.sam" --damage-tol 0.02 --damage 0.2 "$G" "$TMP/few.fq"
-grep -q 'warning: --damage-tol ignored: they apply to --damage auto / auto-const only' "$TMP/stderr" || die "ignored-option warning"
+grep -q 'warning: --damage-tol ignored: they apply to --damage auto / auto-const only (a fixed damage model' "$TMP/stderr" ||
+    die "ignored-option warning"
 aln "$TMP/dec0.sam" --damage auto-const --damage-decay 0 --damage-est-rule a --damage-est-mapq 30 --damage-tol 0.005 \
     --damage-est-min 50 --damage-est-max 200 "$G" "$TMP/few.fq"
 grep -q 'informative reads (MAPQ >= 30, rule (a) only)' "$TMP/stderr" || die "--damage-est-* options in the log"
 pass "errors: --bwa-compat, --damage-decay/--damage-floor with auto, --damage-decay > 0 with auto-const, bad values"
+
+# ---- the estimate as the default ---------------------------------------------------------------------------
+
+DEFAULT_NOTE='estimated by default (no --damage, --damage-decay or --damage-floor given)'
+# 12a. No damage-model option: the estimate of --damage auto, same records (file and standard input),
+# marked as the default in the start line, the result line and @PG DS (whose "--damage auto: " prefix
+# the parsers read: model_of).
+aln "$TMP/def1.sam" -t 1 --damage-est-min 1500 "$G" "$TMP/pos.fq"
+cp "$TMP/stderr" "$TMP/def1.err"
+[[ $(model_of "$TMP/def1.sam") == "$MODEL" ]] || die "default: estimate $(model_of "$TMP/def1.sam") != $MODEL"
+diff <(records "$TMP/pos1.sam") <(records "$TMP/def1.sam") > /dev/null || die "default records != --damage auto records"
+grep -q "DS:--damage auto: --damage [0-9.]* --damage-decay [0-9.]* --damage-floor [0-9.]* (converged after .*); $DEFAULT_NOTE" \
+    "$TMP/def1.sam" || die "default: @PG DS"
+grep -q -- "--damage auto: positional damage model (double-stranded library), provisional .* per iteration; $DEFAULT_NOTE" \
+    "$TMP/def1.err" || die "default: start log"
+grep -q -- "--damage auto: --damage .*; $DEFAULT_NOTE; [0-9]* read units aligned" "$TMP/def1.err" || die "default: result log"
+if grep -q 'warning' "$TMP/def1.err"; then die "default: unexpected warning"; fi
+grep -q 'DS:--damage auto: ' "$TMP/pos1.sam" && ! grep -q "$DEFAULT_NOTE" "$TMP/pos1.sam" "$TMP/pos1.err" ||
+    die "explicit --damage auto marked as the default"
+aln "$TMP/defin.sam" -t 3 --damage-est-min 1500 "$G" - < "$TMP/pos.fq"
+diff <(records "$TMP/pos1.sam") <(records "$TMP/defin.sam") > /dev/null || die "default: stdin records"
+pass "default = --damage auto ($MODEL; file and standard input), marked as the default in the log and @PG DS"
+
+# 12b. The default with --ss-library, interleaved pairs and the presets: as --damage auto.
+aln "$TMP/defss.sam" -t 4 --ss-library --damage-est-min 1500 "$G" "$TMP/posss.fq"
+[[ $(model_of "$TMP/defss.sam") == "$MS" ]] || die "default --ss-library: estimate"
+grep -q -- '--damage auto: positional damage model (single-stranded library)' "$TMP/stderr" || die "default: ss log"
+diff <(records "$TMP/posss.sam") <(records "$TMP/defss.sam") > /dev/null || die "default --ss-library: records"
+aln "$TMP/defpairs.sam" -t 4 -p --damage-est-min 1500 "$G" "$TMP/pospairs.fq"
+[[ $(model_of "$TMP/defpairs.sam") == "$MP" ]] || die "default pairs: estimate"
+diff <(records "$TMP/pospairs.sam") <(records "$TMP/defpairs.sam") > /dev/null || die "default pairs: records"
+for preset in --adna --sensitive --bwa-defaults; do
+    aln "$TMP/defpreset.sam" -t 2 "$preset" --damage-est-min 1500 "$G" "$TMP/pos.fq"
+    grep -q "DS:--damage auto: .*; $DEFAULT_NOTE" "$TMP/defpreset.sam" || die "default $preset: no estimate"
+    aln "$TMP/autopreset.sam" -t 2 "$preset" --damage auto --damage-est-min 1500 "$G" "$TMP/pos.fq"
+    diff <(records "$TMP/defpreset.sam") <(records "$TMP/autopreset.sam") > /dev/null || die "default $preset != --damage auto"
+done
+pass "default with --ss-library ($MS), interleaved pairs ($MP), --adna / --sensitive / --bwa-defaults: = --damage auto"
+
+# 12c. Too few informative reads under the default: the same message as info (no warning), the records of
+# the fixed default model, DS says so.
+aln "$TMP/deffew.sam" --damage-est-min 500 "$G" "$TMP/posfew.fq"
+grep -q -- '--damage auto: too few informative reads (.*) in [0-9]* read units; using the provisional --damage 0.3000' "$TMP/stderr" ||
+    die "default: fallback message"
+if grep -q 'warning' "$TMP/stderr"; then die "default: fallback logged as a warning"; fi
+grep -q "DS:--damage auto: fallback model --damage 0.3000 --damage-decay 0.1000 --damage-floor 0.1000 .*; $DEFAULT_NOTE" \
+    "$TMP/deffew.sam" || die "default: fallback DS"
+diff <(records "$TMP/deffew.sam") <(records "$TMP/posfew_plain.sam") > /dev/null || die "default: fallback records"
+# The same with the default --damage-est-min on the small rCRS-sized input of other tests.
+aln "$TMP/deffew2.sam" "$G" "$TMP/few.fq"
+if grep -q 'warning' "$TMP/stderr"; then die "default: small input warns"; fi
+aln "$TMP/deffew2_plain.sam" --damage 0.3 "$G" "$TMP/few.fq"
+diff <(records "$TMP/deffew2.sam") <(records "$TMP/deffew2_plain.sam") > /dev/null || die "default: small input records"
+pass "default: too few informative reads logged as info (no warning), records = --damage 0.3"
+
+# 12d. A fixed model when --damage FLOAT, --damage-decay or --damage-floor is given (no estimate, no DS,
+# the model logged); none with --bwa-compat, silently; the --damage-est-* options are then ignored with
+# a warning.
+for fixed in "--damage 0.3" "--damage-floor 0.01" "--damage-decay 0" "--damage-decay 0.2 --damage-floor 0.02"; do
+    # shellcheck disable=SC2086
+    aln "$TMP/fixed.sam" $fixed "$G" "$TMP/posfew.fq"
+    if grep -q -- '--damage auto' "$TMP/stderr" || grep -q 'DS:' "$TMP/fixed.sam"; then die "$fixed: estimated"; fi
+    grep -q 'fixed damage model: --damage 0.3 ' "$TMP/stderr" || die "$fixed: fixed model log"
+    if grep -q 'warning' "$TMP/stderr"; then die "$fixed: unexpected warning"; fi
+done
+grep -q 'fixed damage model: --damage 0.3 --damage-decay 0.2 --damage-floor 0.02$' "$TMP/stderr" || die "fixed model log values"
+aln "$TMP/fixed1.sam" --damage-floor 0.01 "$G" "$TMP/pos.fq"
+aln "$TMP/fixed2.sam" --damage 0.3 --damage-decay 0.1 --damage-floor 0.01 "$G" "$TMP/pos.fq"
+diff <(records "$TMP/fixed1.sam") <(records "$TMP/fixed2.sam") > /dev/null || die "--damage-floor 0.01 != the fixed default with it"
+aln "$TMP/compat.sam" --bwa-compat "$G" "$TMP/posfew.fq"
+if grep -Eq -- '--damage auto|fixed damage model|warning' "$TMP/stderr" || grep -q 'DS:' "$TMP/compat.sam"; then
+    die "--bwa-compat: estimate, model or warning"
+fi
+aln "$TMP/compat.sam" --bwa-compat --damage-est-min 500 "$G" "$TMP/posfew.fq"
+grep -q 'warning: --damage-est-min ignored: .*(--bwa-compat has no damage model)' "$TMP/stderr" || die "--bwa-compat: ignored warning"
+aln "$TMP/fixed.sam" --damage-decay 0 --damage-tol 0.02 "$G" "$TMP/posfew.fq"
+grep -q 'warning: --damage-tol ignored: .*(a fixed damage model is used' "$TMP/stderr" || die "fixed: ignored warning"
+pass "fixed model with --damage FLOAT / --damage-decay / --damage-floor; no estimate with --bwa-compat; ignored-option warnings"
 
 finish

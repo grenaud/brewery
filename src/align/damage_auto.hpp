@@ -1,5 +1,6 @@
 // --damage auto and --damage auto-const: damage parameters estimated from the input itself
-// (DESIGN §5.7).
+// (DESIGN §5.7). The positional estimate (--damage auto) is also the default of `brewery aln` when no
+// --damage, --damage-decay, --damage-floor or --bwa-compat is given (DamageAutoOptions::by_default).
 //
 // Informative alignments. The primaries of informative reads: mapped, unique (XT:U, X0 = 1),
 // MAPQ >= min_mapq, not placed by the mate rescue, and (with Rule::A) accepted by bwa's rule (a).
@@ -35,7 +36,7 @@
 //
 // The alignments themselves depend on the parameters (rule (b) accepts more damage at a higher
 // rate, damage costs -10 log10 rate), so the estimate is a fixed point: starting from the
-// provisional parameters (the default positional model 0.3 / 0.1 / 0.1; constant: 0.3), the next
+// provisional parameters (the fixed default model 0.3 / 0.1 / 0.1; constant: 0.3), the next
 // units are aligned at the current parameters until at least reads() informative reads have
 // been seen at them; their estimate becomes the new parameters. The first iteration is coarse: it
 // stops after first() informative reads (--damage-est-first; by default reads() / kFirstDivisor, at
@@ -132,8 +133,12 @@ struct DamageAutoOptions {
     /// What is estimated: the constant rate (--damage auto-const) or the positional model (--damage auto).
     enum class Model { Constant, Positional };
 
-    bool enabled = false;               ///< --damage auto or auto-const
+    bool enabled = false;               ///< --damage auto or auto-const, or the default (by_default)
     Model model = Model::Positional;
+    /// The positional estimate as `brewery aln`'s default (no --damage, --damage-decay or
+    /// --damage-floor given; not --bwa-compat), not requested with --damage auto: logged and written
+    /// to @PG DS as such, and too few informative reads is logged as info, not as a warning.
+    bool by_default = false;
     bool ss_library = false;            ///< --ss-library: the curves of the positional model
     double tol = 0.01;                  ///< --damage-tol
     uint64_t max_units = 1000000;       ///< --damage-est-max: read units used for the estimate at most
@@ -147,8 +152,8 @@ struct DamageAutoOptions {
     int min_mapq = 25;                  ///< --damage-est-mapq
     Rule rule = Rule::AB;               ///< --damage-est-rule
     /// Provisional parameters of the first iteration, also used when no iteration completes:
-    /// the default model of `brewery aln` (AlnOptions: --damage 0.3 --damage-decay 0.1
-    /// --damage-floor 0.1; the constant model: 0.3).
+    /// the fixed default model of `brewery aln` (AlnOptions: --damage 0.3 --damage-decay 0.1
+    /// --damage-floor 0.1, used when one of them is given; the constant model: 0.3).
     double start = 0.3;
     double start_decay = 0.1;
     double start_floor = 0.1;
@@ -187,6 +192,10 @@ struct DamageAutoOptions {
     DamageParams initial() const;
     /// Whether `estimate`, from reads aligned with `aligned_at`, ends the iteration (file comment).
     bool converged(const DamageParams& aligned_at, const DamageParams& estimate) const;
+
+    /// Appended to the log's start line and to @PG DS when by_default.
+    static constexpr const char* kDefaultNote =
+        "estimated by default (no --damage, --damage-decay or --damage-floor given)";
 };
 
 /// Event and site counts of informative alignments.
@@ -250,6 +259,7 @@ struct DamageIteration {
 
 struct DamageEstimate {
     DamageAutoOptions::Model model = DamageAutoOptions::Model::Positional;
+    bool by_default = false;  ///< DamageAutoOptions::by_default (summary() says so)
     /// The parameters to align every read with: converged, the last iteration's aligned_at; else its
     /// estimate (fallback: the provisional parameters).
     DamageParams params;
@@ -278,7 +288,8 @@ struct DamageEstimate {
     /// The units with a kept result.
     uint64_t reused_units() const;
 
-    /// One line for the log and the @PG DS field.
+    /// One line for the log and the @PG DS field: "--damage auto: ..." or "--damage auto-const: ...",
+    /// followed by "; " DamageAutoOptions::kDefaultNote when by_default.
     std::string summary() const;
 };
 

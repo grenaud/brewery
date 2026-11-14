@@ -62,7 +62,7 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
         if (cl.damage_auto.enabled) {
             const DamageAutoOptions& da = cl.damage_auto;
             log_info("%s: %s, provisional %s, tolerance %g%s, at most %llu read units, %llu informative reads "
-                     "(MAPQ >= %d, rule %s) per iteration",
+                     "(MAPQ >= %d, rule %s) per iteration%s",
                      da.positional() ? "--damage auto" : "--damage auto-const",
                      da.positional() ? (da.ss_library ? "positional damage model (single-stranded library)"
                                                       : "positional damage model (double-stranded library)")
@@ -70,7 +70,16 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
                      damage_params_string(da.initial()).c_str(), da.tol,
                      da.positional() ? strprintf(" (floor %g)", da.tol * DamageAutoOptions::kFloorTolFactor).c_str() : "",
                      static_cast<unsigned long long>(da.max_units), static_cast<unsigned long long>(da.reads()),
-                     da.min_mapq, da.rule == DamageAutoOptions::Rule::A ? "(a) only" : "(a) or (b)");
+                     da.min_mapq, da.rule == DamageAutoOptions::Rule::A ? "(a) only" : "(a) or (b)",
+                     da.by_default ? strprintf("; %s", DamageAutoOptions::kDefaultNote).c_str() : "");
+        } else if (!a.bwa_compat) {
+            // A fixed model (--damage FLOAT, --damage-decay or --damage-floor given).
+            log_info("fixed damage model: %s",
+                     a.damage_decay > 0.0
+                         ? strprintf("--damage %g --damage-decay %g --damage-floor %g%s", a.damage, a.damage_decay,
+                                     a.damage_floor, a.ss_library ? " --ss-library" : "")
+                               .c_str()
+                         : strprintf("--damage %g --damage-decay 0 (constant)", a.damage).c_str());
         }
     }
 
@@ -111,13 +120,19 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
                          : "",
                      damage_params_string(it.estimate).c_str());
         }
-        if (est.fallback)
-            log_warning("%s: too few informative reads (%llu, at least --damage-est-min %llu needed) in %llu read "
-                        "units; using the provisional %s",
-                        name, static_cast<unsigned long long>(est.partial.reads),
-                        static_cast<unsigned long long>(cl.damage_auto.reads()),
-                        static_cast<unsigned long long>(est.set_units), damage_params_string(est.params).c_str());
-        else if (est.too_few)
+        // Too few informative reads in the whole input: a warning when the estimate was asked for, info
+        // when it is only the default (small inputs would otherwise warn on every default run; the
+        // records are those of the fixed default model either way).
+        if (est.fallback) {
+            const std::string m = strprintf(
+                "%s: too few informative reads (%llu, at least --damage-est-min %llu needed) in %llu read "
+                "units; using the provisional %s",
+                name, static_cast<unsigned long long>(est.partial.reads),
+                static_cast<unsigned long long>(cl.damage_auto.reads()),
+                static_cast<unsigned long long>(est.set_units), damage_params_string(est.params).c_str());
+            if (cl.damage_auto.by_default) log_info("%s", m.c_str());
+            else log_warning("%s", m.c_str());
+        } else if (est.too_few)
             log_warning("%s: too few informative reads for iteration %zu (%llu, %llu needed, in a whole pass over %llu "
                         "read units); using the last estimate %s",
                         name, est.iterations.size() + 1, static_cast<unsigned long long>(est.partial.reads),

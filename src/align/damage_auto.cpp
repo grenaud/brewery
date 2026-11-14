@@ -382,21 +382,29 @@ std::string DamageEstimate::summary() const {
     for (const DamageIteration& it : iterations) reads += it.counts.reads;
     // The iteration count includes the coarse first iteration, if any (and says so).
     const char* first = !iterations.empty() && iterations.front().coarse ? ", the first coarse," : "";
-    if (fallback)
-        return strprintf("%s: fallback %s %s (too few informative reads: %llu in %llu read units)", name,
-                         pos ? "model" : "rate", pos ? damage_params_string(params).c_str() : strprintf("%.4f", params.end).c_str(),
-                         ull(partial.reads), ull(set_units));
-    const DamageIteration& last = iterations.back();
-    if (!pos)
-        return strprintf("%s: rate %.4f (%s after %zu iterations%s over %llu read units, %llu informative reads; "
-                         "last %llu events / %llu sites)",
-                         name, params.end, converged ? "converged" : "not converged", iterations.size(), first, ull(set_units),
-                         ull(reads), ull(last.counts.events), ull(last.counts.sites));
-    return strprintf("%s: %s (%s after %zu iterations%s over %llu read units, %llu informative reads; last %llu events / "
-                     "%llu sites, interior %llu / %llu)",
-                     name, damage_params_string(params).c_str(), converged ? "converged" : "not converged",
-                     iterations.size(), first, ull(set_units), ull(reads), ull(last.counts.events), ull(last.counts.sites),
-                     ull(last.counts.interior_events()), ull(last.counts.interior_sites()));
+    std::string s;
+    if (fallback) {
+        s = strprintf("%s: fallback %s %s (too few informative reads: %llu in %llu read units)", name,
+                      pos ? "model" : "rate", pos ? damage_params_string(params).c_str() : strprintf("%.4f", params.end).c_str(),
+                      ull(partial.reads), ull(set_units));
+    } else if (!pos) {
+        const DamageIteration& last = iterations.back();
+        s = strprintf("%s: rate %.4f (%s after %zu iterations%s over %llu read units, %llu informative reads; "
+                      "last %llu events / %llu sites)",
+                      name, params.end, converged ? "converged" : "not converged", iterations.size(), first, ull(set_units),
+                      ull(reads), ull(last.counts.events), ull(last.counts.sites));
+    } else {
+        const DamageIteration& last = iterations.back();
+        s = strprintf("%s: %s (%s after %zu iterations%s over %llu read units, %llu informative reads; last %llu events / "
+                      "%llu sites, interior %llu / %llu)",
+                      name, damage_params_string(params).c_str(), converged ? "converged" : "not converged",
+                      iterations.size(), first, ull(set_units), ull(reads), ull(last.counts.events), ull(last.counts.sites),
+                      ull(last.counts.interior_events()), ull(last.counts.interior_sites()));
+    }
+    // The default run's estimate keeps the "--damage auto: " prefix (parsers of the log and of @PG DS)
+    // and says at the end that it was not requested.
+    if (by_default) s += std::string("; ") + DamageAutoOptions::kDefaultNote;
+    return s;
 }
 
 DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, const BatchSource& next,
@@ -412,6 +420,7 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
 
     DamageEstimate est;
     est.model = o.model;
+    est.by_default = o.by_default;
     QuietInfo quiet;
     DamageParams params = initial;
     aligner.restart_with_damage(params.end, params.decay, params.floor);

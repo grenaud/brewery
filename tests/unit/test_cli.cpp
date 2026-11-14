@@ -250,7 +250,9 @@ TEST_CASE("cli.damage_calibration") {
 }
 
 TEST_CASE("cli.positional_damage") {
-    AlnCommandLine c = parse({"ref", "in"});  // default: the positional model, calibrated (CALIBRATION.md §7)
+    // The fixed positional model (CALIBRATION.md §7): the provisional model of the default estimate, and the
+    // model of a run with --damage FLOAT, --damage-decay or --damage-floor (cli.damage_auto_default).
+    AlnCommandLine c = parse({"ref", "in"});
     CHECK_EQ(c.aln.damage, 0.3);
     CHECK_EQ(c.aln.damage_decay, 0.1);
     CHECK_EQ(c.aln.damage_floor, 0.1);
@@ -313,10 +315,12 @@ TEST_CASE("cli.usage_text_mentions_defaults") {
 
 TEST_CASE("cli.damage_auto") {
     AlnCommandLine c = parse({"ref", "in"});
-    CHECK(!c.damage_auto.enabled);
+    CHECK(c.damage_auto.enabled);  // the default (cli.damage_auto_default)
+    CHECK(c.damage_auto.by_default);
     // --damage auto: the positional model, from the default model's parameters.
     c = parse({"--damage", "auto", "ref", "in"});
     CHECK(c.damage_auto.enabled);
+    CHECK(!c.damage_auto.by_default);
     CHECK(c.damage_auto.positional());
     CHECK(!c.damage_auto.ss_library);
     const AlnOptions d;
@@ -378,9 +382,164 @@ TEST_CASE("cli.damage_auto") {
     CHECK_THROWS_AS(parse({"--damage", "Auto", "ref", "in"}), UsageError);
     CHECK_THROWS_AS(parse({"--damage", "auto-c", "ref", "in"}), UsageError);
     CHECK_THROWS_AS(parse({"--damage", "1", "ref", "in"}), UsageError);
-    // --damage-tol and --damage-est-* without --damage auto: a warning.
-    c = parse({"--damage-tol", "0.02", "--damage-est-min", "10", "ref", "in"});
+    // --damage-tol and --damage-est-* under a fixed model: a warning.
+    c = parse({"--damage-tol", "0.02", "--damage-est-min", "10", "--damage", "0.2", "ref", "in"});
     REQUIRE_EQ(c.warnings.size(), size_t{1});
     CHECK(c.warnings[0].find("--damage-tol, --damage-est-min ignored: they apply to --damage auto / auto-const only") !=
           std::string::npos);
+}
+
+// The estimated positional model is the default (2026-11-14); a fixed model when a value or a model
+// parameter is given; --bwa-compat turns it off.
+TEST_CASE("cli.damage_auto_default") {
+    const AlnOptions d;
+    const auto is_default_auto = [](const AlnCommandLine& c) {
+        return c.damage_auto.enabled && c.damage_auto.by_default && c.damage_auto.positional();
+    };
+    // 1. No damage-model option: as --damage auto, from the fixed default model, without warnings.
+    AlnCommandLine c = parse({"ref", "in"});
+    CHECK(is_default_auto(c));
+    CHECK(!c.damage_auto.ss_library);
+    CHECK(c.damage_auto.initial() == (DamageParams{d.damage, d.damage_decay, d.damage_floor}));
+    CHECK_EQ(c.aln.damage, 0.3);
+    CHECK_EQ(c.aln.damage_decay, 0.1);
+    CHECK_EQ(c.aln.damage_floor, 0.1);
+    CHECK_EQ(c.damage_auto.reads(), uint64_t{10000});
+    CHECK(c.warnings.empty());
+    // ... with the same settings as an explicit --damage auto (only by_default differs).
+    AlnCommandLine e = parse({"--damage", "auto", "ref", "in"});
+    CHECK(!e.damage_auto.by_default);
+    e.damage_auto.by_default = true;
+    CHECK(e.damage_auto.initial() == c.damage_auto.initial());
+    CHECK_EQ(e.damage_auto.tol, c.damage_auto.tol);
+    CHECK_EQ(e.damage_auto.max_units, c.damage_auto.max_units);
+    CHECK_EQ(e.damage_auto.reads(), c.damage_auto.reads());
+    CHECK_EQ(e.damage_auto.first(), c.damage_auto.first());
+    CHECK_EQ(e.damage_auto.min_mapq, c.damage_auto.min_mapq);
+    CHECK(e.damage_auto.rule == c.damage_auto.rule);
+    // An explicit --damage auto after a --damage FLOAT: requested, not the default.
+    c = parse({"--damage", "0.2", "--damage", "auto", "ref", "in"});
+    CHECK(c.damage_auto.enabled);
+    CHECK(!c.damage_auto.by_default);
+
+    // 2. A fixed model when --damage FLOAT, --damage-decay or --damage-floor is given: the fixed default
+    // model with the values given, exactly as before.
+    c = parse({"--damage", "0.3", "ref", "in"});  // the old default
+    CHECK(!c.damage_auto.enabled);
+    CHECK_EQ(c.aln.damage, 0.3);
+    CHECK_EQ(c.aln.damage_decay, 0.1);
+    CHECK_EQ(c.aln.damage_floor, 0.1);
+    CHECK(c.warnings.empty());
+    c = parse({"--damage-floor", "0.01", "ref", "in"});
+    CHECK(!c.damage_auto.enabled);
+    CHECK_EQ(c.aln.damage, 0.3);
+    CHECK_EQ(c.aln.damage_decay, 0.1);
+    CHECK_EQ(c.aln.damage_floor, 0.01);
+    CHECK(c.warnings.empty());
+    c = parse({"--damage-decay", "0.25", "ref", "in"});
+    CHECK(!c.damage_auto.enabled);
+    CHECK_EQ(c.aln.damage, 0.3);
+    CHECK_EQ(c.aln.damage_decay, 0.25);
+    CHECK_EQ(c.aln.damage_floor, 0.1);
+    c = parse({"--damage-decay", "0", "ref", "in"});  // the constant model at the default rate
+    CHECK(!c.damage_auto.enabled);
+    CHECK_EQ(c.aln.damage, 0.3);
+    CHECK_EQ(c.aln.damage_decay, 0.0);
+    CHECK(c.warnings.empty());
+    c = parse({"--damage", "0.45", "--damage-decay", "0.2", "--damage-floor", "0.02", "ref", "in"});
+    CHECK(!c.damage_auto.enabled);
+    CHECK_EQ(c.aln.damage, 0.45);
+    CHECK_EQ(c.aln.damage_decay, 0.2);
+    CHECK_EQ(c.aln.damage_floor, 0.02);
+    c = parse({"--damage", "auto", "--damage", "0.2", "ref", "in"});  // the last --damage wins
+    CHECK(!c.damage_auto.enabled);
+    // --damage auto-const keeps its meaning.
+    c = parse({"--damage", "auto-const", "ref", "in"});
+    CHECK(c.damage_auto.enabled);
+    CHECK(!c.damage_auto.by_default);
+    CHECK(!c.damage_auto.positional());
+    CHECK_EQ(c.aln.damage_decay, 0.0);
+    c = parse({"--damage", "auto-const", "--damage-decay", "0", "ref", "in"});
+    CHECK(c.damage_auto.enabled);
+    CHECK(!c.damage_auto.positional());
+    // An explicit --damage auto with --damage-decay / --damage-floor stays an error.
+    CHECK_THROWS_AS(parse({"--damage", "auto", "--damage-decay", "0.2", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--damage-floor", "0.01", "--damage", "auto", "ref", "in"}), UsageError);
+
+    // 3. --bwa-compat (no damage model) turns the default estimate off silently; an explicit --damage
+    // auto with it stays an error.
+    c = parse({"--bwa-compat", "ref", "in"});
+    CHECK(!c.damage_auto.enabled);
+    CHECK(c.aln.bwa_compat);
+    CHECK(c.warnings.empty());
+    c = parse({"--bwa-compat", "--bwa-defaults", "ref", "in"});
+    CHECK(!c.damage_auto.enabled);
+    CHECK(c.warnings.empty());
+    CHECK_THROWS_AS(parse({"--bwa-compat", "--damage", "auto", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--damage", "auto-const", "--bwa-compat", "ref", "in"}), UsageError);
+
+    // 4. --damage-tol and --damage-est-* apply under the default estimate (no warning); under a fixed model
+    // or --bwa-compat they are reported as ignored.
+    c = parse({"--damage-tol", "0.02", "--damage-est-max", "5000", "--damage-est-min", "300", "--damage-est-first", "0",
+               "--damage-est-mapq", "30", "--damage-est-rule", "a", "ref", "in"});
+    CHECK(is_default_auto(c));
+    CHECK_EQ(c.damage_auto.tol, 0.02);
+    CHECK_EQ(c.damage_auto.max_units, uint64_t{5000});
+    CHECK_EQ(c.damage_auto.reads(), uint64_t{300});
+    CHECK_EQ(c.damage_auto.first(), uint64_t{300});  // 0: no coarse iteration
+    CHECK_EQ(c.damage_auto.min_mapq, 30);
+    CHECK(c.damage_auto.rule == DamageAutoOptions::Rule::A);
+    CHECK(c.warnings.empty());
+    for (const char* fixed : {"--damage", "--damage-decay", "--damage-floor"}) {
+        c = parse({fixed, "0.05", "--damage-tol", "0.02", "--damage-est-rule", "a", "ref", "in"});
+        CHECK(!c.damage_auto.enabled);
+        REQUIRE_EQ(c.warnings.size(), size_t{1});
+        CHECK(c.warnings[0].find("--damage-tol, --damage-est-rule ignored: they apply to --damage auto / auto-const "
+                                 "only (a fixed damage model is used") != std::string::npos);
+    }
+    c = parse({"--bwa-compat", "--damage-est-mapq", "20", "ref", "in"});
+    CHECK(!c.damage_auto.enabled);
+    REQUIRE_EQ(c.warnings.size(), size_t{1});
+    CHECK(c.warnings[0].find("--damage-est-mapq ignored: they apply to --damage auto / auto-const only (--bwa-compat "
+                             "has no damage model)") != std::string::npos);
+
+    // 5. --ss-library: the single-stranded curves of the default estimate, as with --damage auto.
+    c = parse({"--ss-library", "ref", "in"});
+    CHECK(is_default_auto(c));
+    CHECK(c.damage_auto.ss_library);
+    CHECK(c.aln.ss_library);
+    CHECK(c.warnings.empty());
+    c = parse({"--ss-library", "--damage", "0.3", "ref", "in"});  // the fixed model, ss curves
+    CHECK(!c.damage_auto.enabled);
+    CHECK(c.aln.ss_library);
+    CHECK(c.warnings.empty());
+    c = parse({"--ss-library", "--bwa-compat", "ref", "in"});
+    CHECK(!c.damage_auto.enabled);
+    REQUIRE_EQ(c.warnings.size(), size_t{1});
+    CHECK(c.warnings[0].find("--ss-library ignored: --bwa-compat") != std::string::npos);
+
+    // 6. The presets do not change the choice.
+    for (const char* preset : {"--adna", "--fast", "--sensitive", "--bwa-defaults"}) {
+        c = parse({preset, "ref", "in"});
+        CHECK(is_default_auto(c));
+        CHECK(c.warnings.empty());
+        c = parse({preset, "--damage", "0.3", "ref", "in"});
+        CHECK(!c.damage_auto.enabled);
+        CHECK_EQ(c.aln.damage_decay, 0.1);
+        c = parse({preset, "--damage", "auto", "ref", "in"});
+        CHECK(c.damage_auto.enabled);
+        CHECK(!c.damage_auto.by_default);
+    }
+
+    // The help text: auto is the default, the rule and the fixed model's defaults.
+    const std::string u = aln_usage();
+    CHECK(u.find("  --damage auto|FLOAT|auto-const\n                        damage model [auto]: auto estimates") !=
+          std::string::npos);
+    CHECK(u.find("a FLOAT, --damage-decay or\n                        --damage-floor gives a fixed model instead") !=
+          std::string::npos);
+    CHECK(u.find("(--damage 0.30:\n                        the fixed default model)") != std::string::npos);
+    CHECK(u.find("molecule end (--damage-decay 0: everywhere) [0.30]") != std::string::npos);
+    CHECK(u.find("for single-stranded libraries [fixed model: 0.1]") != std::string::npos);
+    CHECK(u.find("rate --damage-decay decays towards [fixed model: 0.1]") != std::string::npos);
+    CHECK(u.find("  --damage auto         (default) estimate the positional model") != std::string::npos);
 }
