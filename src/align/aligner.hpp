@@ -40,6 +40,10 @@ public:
     void restart_with_damage(double delta_end, double decay, double floor) {
         restart_with_damage(delta_end, decay, floor, false);
     }
+    /// Whether align_batch adds to the statistics (on by default). --damage auto turns them off for
+    /// the pairs of an estimation iteration whose unpaired units it may reuse, since the pairs are
+    /// aligned again for the output (damage_auto.hpp). An aligner without statistics ignores it.
+    virtual void count_statistics(bool on) { (void)on; }
     /// The constant model with rate `delta`.
     void restart_with_damage(double delta) { restart_with_damage(delta, 0.0, 0.0); }
 };

@@ -84,6 +84,8 @@ public:
     /// delta_end or floor is not in [0, 1) or decay not in [0, 1]).
     void restart_with_damage(double delta_end, double decay, double floor, bool keep_statistics) override;
     using Aligner::restart_with_damage;
+    /// Aligner::count_statistics: off, align_batch leaves the statistics as they were.
+    void count_statistics(bool on) override;
 
     /// Aligns one read single-end on the calling thread (worker 0's state: do not call
     /// concurrently with itself or with align_batch).

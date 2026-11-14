@@ -131,10 +131,10 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
             log_info("%s; %llu read units aligned in %.2f s; re-aligning the %llu buffered read units with it",
                      est.summary().c_str(), ull(est.units_aligned), est_timer.seconds(), ull(est.buffered_units));
         else
-            log_info("%s; %llu read units aligned in %.2f s; keeping the alignments of the last iteration's %llu read "
-                     "units (aligned with it), aligning the other %llu buffered read units",
-                     est.summary().c_str(), ull(est.units_aligned), est_timer.seconds(), ull(est.reuse.size()),
-                     ull(est.buffered_units - est.reuse.size()));
+            log_info("%s; %llu read units aligned in %.2f s; keeping the alignments of the last iteration's %llu "
+                     "unpaired read units (aligned with it), aligning the other %llu buffered read units",
+                     est.summary().c_str(), ull(est.units_aligned), est_timer.seconds(), ull(est.reused_units()),
+                     ull(est.buffered_units - est.reused_units()));
         // Keeping the statistics of the reused iteration, which the aligner holds (damage_auto.hpp).
         aligner->restart_with_damage(est.params.end, est.params.decay, est.params.floor, !est.reuse.empty());
         wopt.description = est.summary();
@@ -151,8 +151,8 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
         for (size_t i = 0; i < batch.size(); ++i) writer.write(batch[i], results[i]);
     };
     // The buffered batches: the units with a kept result are written with it; the others are aligned
-    // in a sub-batch of their batch (every pair of the batch, in order, since a reused iteration
-    // holds no pairs: the same insert-size model as the whole batch; damage_auto.hpp).
+    // in a sub-batch of their batch, which holds every pair of the batch in order (pairs are never
+    // kept): the same insert-size model as the whole batch (damage_auto.hpp).
     uint64_t set_pos = 0;  // estimation-set position of the batch's first unit
     std::vector<ReadUnit> todo;
     std::vector<int64_t> kept;

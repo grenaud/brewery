@@ -142,7 +142,11 @@ uint64_t DamageAutoOptions::first() const {
 int64_t DamageEstimate::reuse_index(uint64_t pos) const {
     if (reuse.empty() || pos >= set_units) return -1;
     const uint64_t i = (pos + set_units - reuse_from) % set_units;
-    return i < reuse.size() ? static_cast<int64_t>(i) : -1;
+    return i < reuse.size() && !reuse_skip[i] ? static_cast<int64_t>(i) : -1;
+}
+
+uint64_t DamageEstimate::reused_units() const {
+    return static_cast<uint64_t>(std::count(reuse_skip.begin(), reuse_skip.end(), false));
 }
 
 bool DamageAutoOptions::converged(const DamageParams& aligned_at, const DamageParams& estimate) const {
@@ -450,6 +454,10 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
     // The results of the current iteration's units (from set position it_from on), kept while the
     // iteration may be reused: not coarse, no paired unit (file comment).
     std::vector<UnitResult> it_results;
+    std::vector<bool> it_skip;  // it_results[i] is not kept: a pair
+    std::vector<ReadUnit> singles, pairs;
+    std::vector<bool> chunk_paired;
+    std::vector<UnitResult> single_results, pair_results;
     uint64_t it_from = 0;
     bool it_reusable = false;
     for (;;) {
@@ -478,21 +486,59 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
             it_from = pos;
             it_reusable = o.reuse && !coarse;
             it_results.clear();
+            it_skip.clear();
         }
         // ReadUnits are move-only: the sub-chunk is moved out of the batches and back.
         chunk.clear();
         for_units(pos, n, [&](ReadUnit& u) { chunk.push_back(std::move(u)); });
-        if (it_reusable && std::any_of(chunk.begin(), chunk.end(), [](const ReadUnit& u) { return u.paired; })) {
-            it_reusable = false;  // pairs depend on their batch (file comment)
-            std::vector<UnitResult>().swap(it_results);
+        const bool has_pairs = std::any_of(chunk.begin(), chunk.end(), [](const ReadUnit& u) { return u.paired; });
+        if (it_reusable && has_pairs) {
+            // The iteration may be reused, but its pairs depend on their batch and are aligned again
+            // for the output: they are aligned on their own here, without the aligner's statistics
+            // (file comment). Their results are those of the whole sub-chunk (the insert-size model
+            // comes from the pairs alone; unpaired units do not depend on their batch).
+            singles.clear();
+            pairs.clear();
+            chunk_paired.clear();
+            for (ReadUnit& u : chunk) {
+                chunk_paired.push_back(u.paired);
+                (u.paired ? pairs : singles).push_back(std::move(u));
+            }
+            single_results.clear();
+            if (!singles.empty()) aligner.align_batch(singles, single_results);
+            aligner.count_statistics(false);
+            aligner.align_batch(pairs, pair_results);
+            aligner.count_statistics(true);
+            if (single_results.size() != singles.size() || pair_results.size() != pairs.size())
+                throw std::logic_error("estimate_damage: aligner returned too few results");
+            // Back to the sub-chunk's order.
+            results.resize(n);
+            size_t a = 0, b = 0;
+            for (size_t k = 0; k < n; ++k) {
+                if (chunk_paired[k]) {
+                    chunk[k] = std::move(pairs[b]);
+                    results[k] = std::move(pair_results[b++]);
+                } else {
+                    chunk[k] = std::move(singles[a]);
+                    results[k] = std::move(single_results[a++]);
+                }
+            }
+        } else {
+            aligner.align_batch(chunk, results);
         }
-        aligner.align_batch(chunk, results);
         size_t i = 0;
         for_units(pos, n, [&](ReadUnit& u) { u = std::move(chunk[i++]); });
         if (results.size() != n) throw std::logic_error("estimate_damage: aligner returned too few results");
         i = 0;
         for_units(pos, n, [&](ReadUnit& u) { acc.add(results[i++], u, o); });
-        if (it_reusable) std::move(results.begin(), results.end(), std::back_inserter(it_results));
+        if (it_reusable) {
+            i = 0;
+            for_units(pos, n, [&](ReadUnit& u) {
+                it_skip.push_back(u.paired);
+                it_results.push_back(u.paired ? UnitResult{} : std::move(results[i]));
+                ++i;
+            });
+        }
         pos += n;
         if (first_pass) est.set_units = pos;
         est.units_aligned += n;
@@ -536,8 +582,9 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
             const bool converged = !coarse && o.converged(params, it.estimate);
             if (converged) {
                 est.converged = true;
-                if (it_reusable) {
+                if (it_reusable && std::count(it_skip.begin(), it_skip.end(), false) > 0) {
                     est.reuse = std::move(it_results);
+                    est.reuse_skip = std::move(it_skip);
                     est.reuse_from = it_from;
                 }
                 break;

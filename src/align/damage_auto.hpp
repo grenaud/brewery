@@ -77,15 +77,19 @@
 // matters (-t 1 = -t 4); the verifier, the banded aligner and the pairing code keep only per-thread
 // scratch buffers (thread_local), cleared before use; the search parameters do not depend on the
 // damage model; restart_with_damage recomputes everything derived from it. The batch-dependent
-// state is that of PAIRS: the insert-size model is inferred per batch (and falls back to the
-// previous batch's), and pairing and the mate rescue use it, so a pair aligned in an estimation
-// sub-chunk may differ from the same pair in its input batch. Hence an iteration that holds a paired
-// unit is never reused (all units are aligned again, as before). The units that are not reused are
-// aligned in sub-batches of their input batch, which keep all of its pairs in order (a reused batch
-// has none), so the insert-size models are those of the plain run. The engine's statistics (log_summary) count the
-// reused units once: the aligner is restarted before every iteration, so at convergence its
-// statistics are exactly those of the reused iteration, and the caller restarts it keeping them
-// (Aligner::restart_with_damage(..., keep_statistics)); the statistics of the earlier iterations
+// state is that of PAIRS: the insert-size model is inferred per batch from the batch's pairs (and
+// falls back to the previous batch's), and pairing and the mate rescue use it, so a pair aligned in
+// an estimation sub-chunk may differ from the same pair in its input batch. Hence pairs are never
+// reused: only the unpaired units (single, merged, lone mates) of the iteration are, and the pairs
+// are aligned again. The units that are not reused are aligned in sub-batches of their input batch,
+// which keep all of its pairs in their order (an input batch without pairs leaves the insert-size
+// state alone), so the insert-size models, and the pairs' results, are those of the plain run.
+// The engine's statistics (log_summary) count every output read once: the aligner is restarted
+// before every iteration, and in an iteration that may be reused the pairs of each sub-chunk are
+// aligned on their own call with the statistics off (Aligner::count_statistics; same results, as
+// the insert-size model comes from the pairs alone), so at convergence the statistics are exactly
+// those of the reused units; the caller restarts the aligner keeping them
+// (Aligner::restart_with_damage(..., keep_statistics)). The statistics of the earlier iterations
 // are dropped, as before.
 #pragma once
 
@@ -254,12 +258,17 @@ struct DamageEstimate {
     DamageCounts partial;     ///< informative reads after the last completed iteration (not used)
     /// Converged with a reusable last iteration (file comment): the results of its units, the unit
     /// at estimation-set position (reuse_from + i) % set_units in reuse[i]; they equal the results
-    /// of the plain run with `params`. Empty otherwise.
+    /// of the plain run with `params`, except where reuse_skip[i] (a pair: no result, aligned
+    /// again). Empty otherwise.
     std::vector<UnitResult> reuse;
+    std::vector<bool> reuse_skip;
     uint64_t reuse_from = 0;
 
-    /// The index in `reuse` of the unit at estimation-set position `pos`, or -1 if it has none.
+    /// The index in `reuse` of the kept result of the unit at estimation-set position `pos`, or -1
+    /// if it has none (not in the last iteration, or a pair).
     int64_t reuse_index(uint64_t pos) const;
+    /// The units with a kept result.
+    uint64_t reused_units() const;
 
     /// One line for the log and the @PG DS field.
     std::string summary() const;

@@ -70,6 +70,11 @@ public:
             if (units[i].paired) results[i].r2 = results[i].r1;
         }
     }
+    void count_statistics(bool on) override {
+        if (on == counting_) throw std::logic_error("FakeAligner: count_statistics not toggled");
+        counting_ = on;
+        stats_off_calls += !on;
+    }
     void restart_with_damage(double delta, double decay, double, bool) override {
         if (decay != 0.0) throw std::logic_error("FakeAligner: constant model only");
         rate_ = delta;
@@ -78,12 +83,14 @@ public:
     std::vector<double> rates;
     std::vector<uint64_t> aligned;  ///< unit ids in the order aligned
     std::vector<std::pair<uint64_t, size_t>> chunks;  ///< (first unit id, size) of every align_batch call
+    int stats_off_calls = 0;                           ///< count_statistics(false) calls
 
 private:
     std::vector<RefSeq> refs_;
     double target_, slope_;
     uint64_t dead_;
     double rate_ = -1.0;
+    bool counting_ = true;
 };
 
 /// `n` units in batches of `batch` (ids 0..n-1), served by a BatchSource that counts its calls.
@@ -300,8 +307,8 @@ TEST_CASE("align.damage_auto.small_input_wraps_around") {
     CHECK_EQ(e.units_aligned, uint64_t{fa.aligned.size()});
 }
 
-/// Checks e.reuse against the units of e's last iteration: every estimation-set position of the
-/// iteration has its own result (r1.pos), aligned at e.params (r1.x1); no other position has one.
+/// Checks e.reuse against the units of e's last iteration: every kept result is that of its own
+/// estimation-set position (r1.pos), aligned at e.params (r1.x1); no other position has one.
 void check_reuse(const DamageEstimate& e) {
     REQUIRE(e.converged);
     REQUIRE(!e.iterations.empty());
@@ -315,7 +322,7 @@ void check_reuse(const DamageEstimate& e) {
         CHECK_EQ(e.reuse[static_cast<size_t>(i)].r1.pos, static_cast<int64_t>(pos));
         CHECK_EQ(e.reuse[static_cast<size_t>(i)].r1.x1, static_cast<int>(std::lround(1e4 * e.params.end)));
     }
-    CHECK_EQ(n, uint64_t{e.reuse.size()});
+    CHECK_EQ(n, e.reused_units());
 }
 
 TEST_CASE("align.damage_auto.first_reads") {
@@ -471,14 +478,26 @@ TEST_CASE("align.damage_auto.reuses_the_converged_iteration") {
         CHECK_EQ(e.reuse_index(0), int64_t{-1});
     }
     for (const uint64_t pair_id : {uint64_t{100}, uint64_t{9000}}) {
-        // A pair outside the last iteration does not matter, one inside it does.
+        // Mixed input: the pairs are never kept, the unpaired units are. In an iteration that may be
+        // reused the pairs are aligned on their own, without statistics, with the same results.
         FakeAligner fa(0.1, 0.5);
         Input in(100000, 3000);
         in.batches[pair_id / 3000][pair_id % 3000].paired = true;
         std::vector<std::vector<ReadUnit>> buffered;
         const DamageEstimate e = estimate_damage(fa, o, in.source(), buffered);
         CHECK(e.converged);
-        CHECK_EQ(e.reuse.empty(), pair_id == 9000);
+        CHECK_EQ(e.params.end, 0.113);
+        CHECK_EQ(e.reuse_from, uint64_t{8000});
+        REQUIRE_EQ(e.reuse.size(), size_t{2000});
+        CHECK_EQ(e.reused_units(), static_cast<uint64_t>(pair_id == 9000 ? 1999 : 2000));
+        CHECK_EQ(e.reuse_index(pair_id), int64_t{-1});
+        CHECK_EQ(e.reuse_index(9001), int64_t{1001});
+        CHECK_EQ(fa.stats_off_calls, 1);  // every full iteration may be reused until it is done
+        if (pair_id == 9000) {  // the chunk 9000..9999: the pair alone, after the 999 others
+            const auto it = std::find(fa.chunks.begin(), fa.chunks.end(), std::make_pair(uint64_t{9000}, size_t{1}));
+            REQUIRE(it != fa.chunks.end());
+            CHECK(*(it - 1) == std::make_pair(uint64_t{9001}, size_t{999}));
+        }
     }
     {
         // Not converged (the iteration cap) or reuse off: nothing kept.

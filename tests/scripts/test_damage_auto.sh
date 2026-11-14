@@ -95,6 +95,19 @@ with open(out + "/pospairs.fq", "w") as fo:
         m = damage_pos(molecule(120, 220))
         fq(fo, "q%d/1" % i, m[:45])
         fq(fo, "q%d/2" % i, rc(m)[:45])
+# Unaligned SAM mixing single reads (4 of 5) and pairs (1 of 5), as a BAM of merged reads and
+# unmerged pairs.
+with open(out + "/mixed.sam", "w") as fo:
+    fo.write("@HD\tVN:1.6\tSO:unsorted\n")
+    def rec(name, flag, s):
+        fo.write("%s\t%d\t*\t0\t0\t*\t*\t0\t0\t%s\t%s\n" % (name, flag, s, "I" * len(s)))
+    for i in range(6000):
+        if i % 5 == 4:
+            m = damage_pos(molecule(120, 220))
+            rec("x%d" % i, 77, m[:45])
+            rec("x%d" % i, 141, rc(m)[:45])
+        else:
+            rec("x%d" % i, 4, random_read() if i % 10 == 9 else damage_pos(molecule(35, 90)))
 EOF
 "$PYTHON" -I "$SIM" "$TMP" || die "simulation"
 G=$TMP/g
@@ -144,7 +157,7 @@ aln "$TMP/pos_plain.sam" -t 1 $MODEL "$G" "$TMP/pos.fq"
 cp "$TMP/stderr" "$TMP/pos_plain.err"
 diff <(records "$TMP/pos1.sam") <(records "$TMP/pos_plain.sam") > /dev/null || die "auto records != $MODEL"
 # The last iteration's alignments were kept, and the engine statistics count every read once.
-grep -q "keeping the alignments of the last iteration's [0-9]* read units" "$TMP/pos1.err" || die "auto: no reuse"
+grep -q "keeping the alignments of the last iteration's [0-9]* unpaired read units" "$TMP/pos1.err" || die "auto: no reuse"
 grep -q 'aligned 5000 reads: ' "$TMP/pos1.err" || die "auto: engine read count"
 diff <(engine_stats "$TMP/pos1.err") <(engine_stats "$TMP/pos_plain.err") > /dev/null || die "auto: engine statistics"
 # ... and differ from the default model's (the estimate matters).
@@ -203,6 +216,30 @@ aln "$TMP/pospairs_plain.sam" -t 2 -p $MP "$G" "$TMP/pospairs.fq"
 diff <(records "$TMP/pospairs.sam") <(records "$TMP/pospairs_plain.sam") > /dev/null || die "auto: pairs records"
 diff <(engine_stats "$TMP/pospairs.err") <(engine_stats "$TMP/stderr") > /dev/null || die "auto: pairs engine statistics"
 pass "auto pairs: $MP, records = the plain run"
+
+# 4b. Single reads and pairs in one input: the single reads' alignments are kept, the pairs (which
+# depend on their batch) are aligned again; records and engine statistics = the plain run, also with
+# -t 4 and --batch-size 300 (several batches, each with its own insert-size model).
+aln "$TMP/mixed.sam.out" -t 1 --damage auto --damage-est-min 1500 --damage-est-first 400 "$G" "$TMP/mixed.sam"
+cp "$TMP/stderr" "$TMP/mixed.err"
+grep -q 'units = 4800 single + 0 merged + 1200 pairs' "$TMP/mixed.err" || die "mixed: input"
+grep -q "keeping the alignments of the last iteration's [0-9]* unpaired read units" "$TMP/mixed.err" || die "mixed: no reuse"
+MX=$(model_of "$TMP/mixed.sam.out")
+# shellcheck disable=SC2086
+aln "$TMP/mixed_plain.sam" -t 1 $MX "$G" "$TMP/mixed.sam"
+diff <(records "$TMP/mixed.sam.out") <(records "$TMP/mixed_plain.sam") > /dev/null || die "mixed: records != $MX"
+diff <(engine_stats "$TMP/mixed.err") <(engine_stats "$TMP/stderr") > /dev/null || die "mixed: engine statistics"
+grep -q 'aligned 7200 reads: ' "$TMP/mixed.err" || die "mixed: engine read count"
+aln "$TMP/mixed4.sam" -t 4 --damage auto --damage-est-min 1500 --damage-est-first 400 "$G" "$TMP/mixed.sam"
+diff <(records "$TMP/mixed.sam.out") <(records "$TMP/mixed4.sam") > /dev/null || die "mixed: -t 4 != -t 1"
+aln "$TMP/mixedsmall.sam" -t 2 --batch-size 300 --damage auto --damage-est-min 1500 --damage-est-first 400 "$G" "$TMP/mixed.sam"
+cp "$TMP/stderr" "$TMP/mixedsmall.err"
+[[ $(model_of "$TMP/mixedsmall.sam") == "$MX" ]] || die "mixed: --batch-size 300 gives another estimate"
+# shellcheck disable=SC2086
+aln "$TMP/mixedsmall_plain.sam" -t 2 --batch-size 300 $MX "$G" "$TMP/mixed.sam"
+diff <(records "$TMP/mixedsmall.sam") <(records "$TMP/mixedsmall_plain.sam") > /dev/null || die "mixed: --batch-size 300 records"
+diff <(engine_stats "$TMP/mixedsmall.err") <(engine_stats "$TMP/stderr") > /dev/null || die "mixed: --batch-size 300 statistics"
+pass "auto, single reads + pairs: $MX; single reads kept, pairs aligned again; records and statistics = the plain run"
 
 # 5. Single-stranded library: C->T from both ends.
 aln "$TMP/posss.sam" -t 4 --ss-library --damage auto --damage-est-min 1500 "$G" "$TMP/posss.fq"

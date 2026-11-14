@@ -345,6 +345,7 @@ struct Engine::Impl {
     InsertSizeEstimate isize_last;
     InsertSizeModel isize;
     InsertSizeModel isize_prev;
+    bool count_stats = true;  ///< Engine::count_statistics
 };
 
 namespace {
@@ -1169,8 +1170,25 @@ AlnResult Engine::align_read(const Read& read) {
     return r;
 }
 
+void Engine::count_statistics(bool on) { impl_->count_stats = on; }
+
 void Engine::align_batch(const std::vector<ReadUnit>& units, std::vector<UnitResult>& results) {
     Impl& im = *impl_;
+    if (!im.count_stats) {
+        // The workers' statistics as they were (workers created on the way start from zero).
+        std::vector<EngineStats> saved;
+        for (const auto& w : im.workers) saved.push_back(w->stats);
+        im.count_stats = true;
+        try {
+            align_batch(units, results);
+        } catch (...) {
+            im.count_stats = false;
+            throw;
+        }
+        im.count_stats = false;
+        for (size_t i = 0; i < im.workers.size(); ++i) im.workers[i]->stats = i < saved.size() ? saved[i] : EngineStats{};
+        return;
+    }
     results.assign(units.size(), UnitResult{});
     // Pass 1: every read single-end; the mates of paired units keep their window loci.
     std::vector<size_t> paired;
