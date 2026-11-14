@@ -490,10 +490,10 @@ that of most libraries and lets contaminant reads align through interior C→T/G
   | divmid_dmghigh | 20.0 | 41.7 | 22.6 | 2.09 | 1.13 | 15.5 / 7.1 | 66k+61k+61k | c12k+61k | 0.2215/0.095/0.0050 | 0.2177/0.095/0.0053 | 28,165 / 3 | 28,162 / 3 |
   | divhigh_dmgmid | 20.4 | 48.2 | 21.4 | 2.36 | 1.05 | 25.4 / 8.3 | 66k+61k+65k+61k | c12k+66k | 0.3934/0.405/0.0174 | 0.4009/0.435/0.0181 | 28,090 / 10 | 28,083 / 10 |
   | divhigh_dmghigh | 19.1 | 45.1 | 31.1 | 2.37 | 1.63 | 13.4 / 13.1 | 66k+61k+65k | c12k+66k+61k | 0.2260/0.095/0.0132 | 0.2344/0.100/0.0145 | 27,876 / 14 | 27,882 / 14 |
-  | chr1 vi_none | 10.4 | 19.2 | 22.5 | 1.85 | 2.16 | 4.7 / 7.6 | fallback | c8k, fallback | 0.3/0.1/0.1 | 0.3/0.1/0.1 | 5,622 / 0 | same records |
-  | chr1 vi_dhigh | 11.9 | 22.7 | 30.7 | 1.90 | 2.57 | 11.2 / 14.2 | fallback | c8k, fallback | | | 5,586 / 0 | same records |
-  | chr1 vi_extreme | 16.0 | 31.7 | 55.5 | 1.98 | 3.47 | 12.6 / 22.0 | fallback | c8k, fallback | | | 5,521 / 2 | same records |
-  | chr1 vi_ssextreme | 15.5 | 31.4 | 40.5 | 2.02 | 2.60 | 16.4 / 13.3 | fallback | c8k, fallback | | | 5,497 / 2 | same records |
+  | chr1 vi_none | 9.5 | 18.7 | 19.0 | 1.98 | 2.01 | 4.8 / 4.7 | fallback | fallback | 0.3/0.1/0.1 | 0.3/0.1/0.1 | 5,622 / 0 | same records |
+  | chr1 vi_dhigh | 11.3 | 22.1 | 22.0 | 1.95 | 1.94 | 5.7 / 5.8 | fallback | fallback | | | 5,586 / 0 | same records |
+  | chr1 vi_extreme | 15.6 | 30.4 | 30.2 | 1.95 | 1.93 | 8.5 / 8.5 | fallback | fallback | | | 5,521 / 2 | same records |
+  | chr1 vi_ssextreme | 15.5 | 30.5 | 29.3 | 1.96 | 1.89 | 7.9 / 7.9 | fallback | fallback | | | 5,497 / 2 | same records |
 
   On dev21 the cost of `--damage auto` over the default drops from 2.04x to 1.25x (sum over the five sets;
   0.95-1.13x when the full iteration after the coarse one converges, 1.49-1.63x when a second full
@@ -507,10 +507,12 @@ that of most libraries and lets contaminant reads align through interior C→T/G
   (two-fit agreement 8% / 33% / 54% at 1,000 / 2,000 / 5,000 reads) predict about the same expected cost
   from 1,000 to 2,000 and more at 5,000, so the default is K = 5 with a minimum of 2,000. The chr1_m15000
   sets have too few informative reads for a full iteration (about 5,700 in all), so both binaries fall
-  back to the default model with the same records, but the new one first spends the coarse iteration and
-  a whole pass at its estimate (2.2-3.5x instead of 1.9-2.0x on these 15,000-unit inputs; vi_extreme's
-  coarse estimate 0.50 / 0.065 / 0.0025 aligns slowly). `--damage-est-first 0` avoids that on inputs
-  known to be that small.
+  back to the default model with the same records. Before the review fix the new one first spent the
+  coarse iteration and a whole pass at its estimate (2.2-3.5x instead of 1.9-2.0x on these 15,000-unit
+  inputs; vi_extreme's coarse estimate 0.50 / 0.065 / 0.0025 aligns slowly); now the coarse iteration is
+  skipped there (the set at its rate holds fewer than 10,000 informative reads) and the cost is that of
+  the old binary (chr1 rows: old auto and default re-run at the same time; the dev21 rows are unchanged
+  by the fix, same per-read results).
 * **Reporting.** Each iteration is logged (parameters aligned at, informative reads, events / sites, for
   auto also the interior events / sites, the estimate); `-v 4` adds the events / sites of bins x < 25.
   Then the result (converged or not, units, informative reads) is logged and written to `@PG DS`, the
