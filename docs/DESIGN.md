@@ -419,7 +419,13 @@ that of most libraries and lets contaminant reads align through interior C→T/G
   `--damage-est-first` informative reads (default `--damage-est-min` / 5, at least 2,000, at most
   `--damage-est-min`: 2,000 for auto, none for auto-const), since the provisional model is far from most
   samples and only a starting point is needed; a coarse iteration is never accepted as converged, so at
-  least one full iteration follows. Converged when the estimate of a full iteration is within the
+  least one full iteration follows. Small inputs skip it (review fix, 2026-11-14): when the coarse
+  iteration has its reads and the whole estimation set, at its rate of informative reads, would hold
+  fewer than `--damage-est-min`, no full iteration could follow, so the first iteration goes on as a
+  full one at the provisional model (as without the coarse iteration) instead of adding a pass before
+  the fallback. The set is pulled only as far as that full iteration would need; the decision depends
+  only on the input and the options. The coarse iteration counts in the cap of 20 iterations and in the
+  iterations of the logged result, which says so ("after 3 iterations, the first coarse, over ..."). Converged when the estimate of a full iteration is within the
   tolerance of the parameters its reads were aligned with (`DamageAutoOptions::converged`): auto-const |δ̂ − δ| < `--damage-tol` (0.01); auto
   max_x |f̂(x) − f(x)| < `--damage-tol` over x = 0 .. 1023 (x = 0 is the end rate, large x the floor; the
   curve, not the parameters, since different (δ_end, λ) can give nearly the same curve) **and**

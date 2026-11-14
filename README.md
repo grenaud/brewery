@@ -113,7 +113,7 @@ bwa aln's generic settings (`-n 0.04 -o 1 -l 32`); `-t N` sets the thread count.
   from the input (docs/DESIGN.md §5.7): reads are aligned with the default model, the C→T/G→A events of
   unique reads with MAPQ ≥ 25 are counted by distance from the molecule end (from CIGAR + MD, with the
   read type's curves and `--ss-library`), the curve is fitted by maximum likelihood (a coarse first fit
-  on `--damage-est-first` reads, 2,000), and this is repeated on the next reads until the curve changes by
+  on `--damage-est-first` reads, 2,000, unless the input is too small for a full fit to follow), and this is repeated on the next reads until the curve changes by
   less than `--damage-tol` (0.01) and the floor by less than a tenth of it; the model those last reads
   were aligned with is the result. Their alignments are kept (single and merged reads), and every other
   read, including the first ones (kept in memory, so stdin works), is aligned with it. The model is

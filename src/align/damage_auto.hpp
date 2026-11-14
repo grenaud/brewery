@@ -42,6 +42,11 @@
 // least kMinFirstReads, at most reads(), so --damage auto: 2,000 of 10,000), since the provisional
 // parameters are usually far from the sample's and only a rough estimate is needed to start from. A
 // coarse iteration is never accepted as converged: at least one full iteration of reads() follows.
+// Small inputs skip it: when the coarse iteration has its first() reads, and the whole estimation
+// set at its rate of informative reads (units / informative reads) would hold fewer than reads(), no
+// full iteration could complete; the first iteration then goes on as a full one at the provisional
+// parameters (as without the coarse iteration), instead of adding a pass before the fallback. The
+// coarse iteration counts in max_iterations and in the iterations of summary() (which says so).
 // Converged when the estimate of a full iteration is within the tolerance of the parameters its
 // reads were aligned with (constant: |delta change| < tol; positional: the largest change of
 // f(dist) over all dist < tol and |floor change| < tol/10; DamageAutoOptions::converged). The units

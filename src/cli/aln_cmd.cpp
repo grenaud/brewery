@@ -174,7 +174,9 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
             size_t k = 0;
             for (size_t i = 0; i < b.size(); ++i) {
                 if (kept[i] >= 0) {
-                    writer.write(b[i], est.reuse[static_cast<size_t>(kept[i])]);
+                    UnitResult& r = est.reuse[static_cast<size_t>(kept[i])];
+                    writer.write(b[i], r);
+                    r = UnitResult{};  // release it once written (its unit goes with its batch, below)
                 } else {
                     writer.write(todo[k], results[k]);
                     ++k;

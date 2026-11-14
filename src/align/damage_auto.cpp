@@ -380,20 +380,22 @@ std::string DamageEstimate::summary() const {
     const char* name = pos ? "--damage auto" : "--damage auto-const";
     uint64_t reads = 0;
     for (const DamageIteration& it : iterations) reads += it.counts.reads;
+    // The iteration count includes the coarse first iteration, if any (and says so).
+    const char* first = !iterations.empty() && iterations.front().coarse ? ", the first coarse," : "";
     if (fallback)
         return strprintf("%s: fallback %s %s (too few informative reads: %llu in %llu read units)", name,
                          pos ? "model" : "rate", pos ? damage_params_string(params).c_str() : strprintf("%.4f", params.end).c_str(),
                          ull(partial.reads), ull(set_units));
     const DamageIteration& last = iterations.back();
     if (!pos)
-        return strprintf("%s: rate %.4f (%s after %zu iterations over %llu read units, %llu informative reads; "
+        return strprintf("%s: rate %.4f (%s after %zu iterations%s over %llu read units, %llu informative reads; "
                          "last %llu events / %llu sites)",
-                         name, params.end, converged ? "converged" : "not converged", iterations.size(), ull(set_units),
+                         name, params.end, converged ? "converged" : "not converged", iterations.size(), first, ull(set_units),
                          ull(reads), ull(last.counts.events), ull(last.counts.sites));
-    return strprintf("%s: %s (%s after %zu iterations over %llu read units, %llu informative reads; last %llu events / "
+    return strprintf("%s: %s (%s after %zu iterations%s over %llu read units, %llu informative reads; last %llu events / "
                      "%llu sites, interior %llu / %llu)",
                      name, damage_params_string(params).c_str(), converged ? "converged" : "not converged",
-                     iterations.size(), ull(set_units), ull(reads), ull(last.counts.events), ull(last.counts.sites),
+                     iterations.size(), first, ull(set_units), ull(reads), ull(last.counts.events), ull(last.counts.sites),
                      ull(last.counts.interior_events()), ull(last.counts.interior_sites()));
 }
 
@@ -460,6 +462,7 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
     std::vector<UnitResult> single_results, pair_results;
     uint64_t it_from = 0;
     bool it_reusable = false;
+    bool no_coarse = false;  // the first iteration became a full one (small input, below)
     for (;;) {
         uint64_t n64;
         if (first_pass) {
@@ -481,7 +484,7 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
             n64 = std::min<uint64_t>({static_cast<uint64_t>(o.chunk_units), est.set_units - pos, est.set_units - acc_units});
         }
         const size_t n = static_cast<size_t>(n64);
-        const bool coarse = est.iterations.empty() && o.coarse_first();
+        bool coarse = est.iterations.empty() && o.coarse_first() && !no_coarse;
         if (acc_units == 0) {  // a new iteration
             it_from = pos;
             it_reusable = o.reuse && !coarse;
@@ -548,6 +551,28 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
         const bool have_sites =
             o.positional() ? std::any_of(acc.bin_sites.begin(), acc.bin_sites.end(), [](uint64_t v) { return v > 0; })
                            : acc.sites > 0;
+        if (coarse && acc.reads >= o.first() && have_sites) {
+            // A small input: when the whole estimation set, at the coarse iteration's rate of
+            // informative reads, holds fewer than a full iteration needs, no full iteration could
+            // follow, and the coarse one would only add a pass before the fallback. The first
+            // iteration then goes on as a full one, aligned at the provisional parameters (as without
+            // the coarse iteration; not reused). The set is pulled only as far as that full
+            // iteration would need (at most max_units). Deterministic: acc counts whole sub-chunks
+            // at fixed set positions, and whether the input holds `need` units does not depend on
+            // its batches.
+            const uint64_t need = (o.reads() * acc_units + acc.reads - 1) / acc.reads;
+            if (first_pass) pull_until(std::min(need, o.max_units));
+            const uint64_t set = first_pass ? std::min(pulled, o.max_units) : est.set_units;
+            if (set < need) {
+                no_coarse = true;
+                coarse = false;
+                log_debug("--damage auto: %llu informative reads in %llu units, %llu units in the estimation set "
+                          "(%llu needed for %llu): no coarse first iteration",
+                          static_cast<unsigned long long>(acc.reads), static_cast<unsigned long long>(acc_units),
+                          static_cast<unsigned long long>(set), static_cast<unsigned long long>(need),
+                          static_cast<unsigned long long>(o.reads()));
+            }
+        }
         if (acc.reads >= (coarse ? o.first() : o.reads()) && have_sites) {
             DamageIteration it;
             it.aligned_at = params;

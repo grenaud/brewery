@@ -419,10 +419,54 @@ TEST_CASE("align.damage_auto.coarse_first_iteration") {
         CHECK(f.reuse.empty());
     }
     {
-        // 1,200 informative reads: the coarse iteration completes, the full one cannot (a whole pass
-        // too few): the provisional rate (fallback), as without the coarse iteration.
+        // 1,200 informative reads in 1,500 units: at the coarse iteration's rate (500 in 500) the whole
+        // input holds fewer than 2,000, so there is no coarse iteration: the first one goes on as a full
+        // one at the provisional rate, one pass, too few: the fallback, at the cost of one pass as
+        // without the coarse iteration (not the coarse iteration plus a pass).
         FakeAligner fa(0.1, 0.5, 1200);
         Input in(1500, 256);
+        std::vector<std::vector<ReadUnit>> buffered;
+        const DamageEstimate e = estimate_damage(fa, o, in.source(), buffered);
+        CHECK(!e.converged);
+        CHECK(e.fallback);
+        CHECK(!e.too_few);
+        CHECK(e.iterations.empty());
+        CHECK_EQ(e.params.end, o.start);
+        CHECK(e.reuse.empty());
+        CHECK_EQ(e.partial.reads, uint64_t{1200});
+        CHECK_EQ(e.units_aligned, uint64_t{1500});
+        CHECK(fa.rates.size() == 1);  // only the provisional rate
+        CHECK(e.summary().find("fallback rate 0.3000") != std::string::npos);
+        // Also when the set is cut by --damage-est-max (1,000 units, all informative).
+        DamageAutoOptions m = o;
+        m.max_units = 1000;
+        FakeAligner fb(0.1, 0.5);
+        Input in2(100000, 256);
+        std::vector<std::vector<ReadUnit>> b2;
+        const DamageEstimate f = estimate_damage(fb, m, in2.source(), b2);
+        CHECK(f.fallback);
+        CHECK(f.iterations.empty());
+        CHECK_EQ(f.units_aligned, uint64_t{1000});
+        CHECK_EQ(f.buffered_units, uint64_t{1024});  // 4 input batches of 256
+        // ... and when the set has exactly what a full iteration needs: the coarse iteration, then
+        // a full one over the next 2,000 units (wrapping around the 2,000-unit set).
+        FakeAligner fc(0.3, 0.5);
+        Input in3(2000, 256);
+        std::vector<std::vector<ReadUnit>> b3;
+        const DamageEstimate g = estimate_damage(fc, o, in3.source(), b3);
+        CHECK(g.converged);
+        REQUIRE_EQ(g.iterations.size(), size_t{2});
+        CHECK(g.iterations[0].coarse);
+        CHECK_EQ(g.units_aligned, uint64_t{2500});
+        check_reuse(g);
+        CHECK(g.summary().find("after 2 iterations, the first coarse, over 2000 read units") != std::string::npos);
+    }
+    {
+        // 1,800 informative reads in 2,500 units: at the coarse iteration's rate (500 in 500) the input
+        // would hold 2,500 > 2,000, so the coarse iteration is kept; the full one then cannot complete
+        // (a whole pass, 1,800): the provisional rate (fallback), never the coarse estimate.
+        FakeAligner fa(0.1, 0.5, 1800);
+        Input in(2500, 256);
         std::vector<std::vector<ReadUnit>> buffered;
         const DamageEstimate e = estimate_damage(fa, o, in.source(), buffered);
         CHECK(!e.converged);
@@ -432,7 +476,8 @@ TEST_CASE("align.damage_auto.coarse_first_iteration") {
         CHECK(e.iterations[0].coarse);
         CHECK_EQ(e.params.end, o.start);
         CHECK(e.reuse.empty());
-        CHECK_EQ(e.partial.reads, uint64_t{1200});
+        CHECK_EQ(e.partial.reads, uint64_t{1800});
+        CHECK_EQ(e.units_aligned, uint64_t{500 + 2500});
         CHECK(e.summary().find("fallback rate 0.3000") != std::string::npos);
     }
     {
