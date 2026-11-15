@@ -66,7 +66,10 @@ six `perfect_vi_*` sets (26,200 reads each, no sequencing errors or adapters) an
 `vi_dhigh`, `vi_extreme` and `vi_ssextreme` (about 126,400 merged reads each): 662,748 reads in all.
 Each set has 76% endogenous mitochondrial reads, 1% NuMT reads and 23% bacterial reads (both decoys).
 Reproduce with `bash tools/validate/run_engine_validation.sh` (results in
-`work/validate/`; tables by `python3 -I tools/validate/status_tables.py work/validate`). The final
+`work/validate/`; tables by `python3 -I tools/validate/status_tables.py work/validate`). The tables
+below were made under the constant model, then the default; since 2026-11-14 the script gives BreWeRY and
+the oracle the same fixed model, `DAMAGE_MODEL` (default the fixed default model, `--damage 0.3`), and
+`DAMAGE_MODEL="--damage 0.3 --damage-decay 0"` reproduces these conditions. The final
 binary of this round was re-validated, in about 12 minutes. After the hi-plane merge (2026-10-28) the
 validation was re-run with `--hi-rows 0` and with `--hi-rows 1024` (`ALN_EXTRA`, `work/himerge/validate_T*`):
 every check passes, and every SAM file is identical to the one below (row mode on and off, before and after
@@ -183,7 +186,8 @@ finds:
 
 ## 3. Paired-end validation (bwa sampe)
 
-`bash tools/validate/run_pair_validation.sh` (results in `work/pe_val/`, overview in
+`bash tools/validate/run_pair_validation.sh` (damage-aware runs: `DAMAGE_MODEL`, default `--damage 0.3`;
+these results are of the constant model, `DAMAGE_MODEL="--damage 0.3 --damage-decay 0"`; results in `work/pe_val/`, overview in
 `work/pe_val/summary.tsv`; re-run after the hi-plane merge with `--hi-rows 0` and `1024`, with identical
 records and results, `work/himerge/pe_val_T*`) runs 15 sets:
 * the unmerged pairs of the 12 full rCRS sets (`{vi,ch}_*/r1,r2.fq.gz`: molecules leeHom could not
@@ -350,7 +354,8 @@ BreWeRY's accuracy does not depend on damage or length. bwa's falls once the dam
 
 ## 5. Human chr21
 
-`bash bench/run_chr21_speed.sh` (about 10 minutes) builds the chr21 RY index (auto SA interval 16, 44 s)
+`bash bench/run_chr21_speed.sh` (about 10 minutes; the table's "default" is the constant model, `MODES=constant`
+since 2026-11-14) builds the chr21 RY index (auto SA interval 16, 44 s)
 and takes the damaged `bench/sim_adna.py` set of `bench/run_baseline.sh`
 (`work/baseline/chr21_n200000`; lengths log-normal with mean 50 bp on 25-150 bp; ds damage 0.30 at the
 terminal base, decaying by 0.65 per base to an interior 0.01). It aligns the first 20,000 endogenous reads and the first 2,000 *E. coli* and 2,000 random reads

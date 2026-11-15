@@ -2,7 +2,9 @@
 
 Status: 2026-11-09, on the Step-1 build (`--ry-err 0.005`). **No shipped default was changed**; this
 document proposes presets for the user to decide (STATUS §7). Harness: `bench/run_calibration.sh` +
-`bench/calibration.py`; raw rows `work/calib/rows.tsv`, tables `work/calib/table.{tsv,md}`.
+`bench/calibration.py`; raw rows `work/calib/rows.tsv`, tables `work/calib/table.{tsv,md}`. Since
+2026-11-14 the harness puts `DAMAGE_BASE` (default `--damage 0.3`, the fixed default model) before every
+config's options; `DAMAGE_BASE="--damage 0.3 --damage-decay 0"` gives the constant model of §1-6.
 
 **Update 2026-11-11 (Step 3, STATUS §6.8 and §7): the presets were checked on the hg38 chr1 sets and do
 not transfer.** There the chance test (`--dmg-alpha`) rejects true placements of repetitive short reads

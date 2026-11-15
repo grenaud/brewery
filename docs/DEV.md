@@ -64,8 +64,12 @@ tools/
   validate/             the validation of docs/STATUS.md: run_engine_validation.sh (merged reads, against the
                         oracle and bwa samse) and run_pair_validation.sh (pairs, against bwa sampe), both
                         built on pair_compare.py; status_tables.py prints the tables; run_hirows_validation.sh:
-                        the oracle validation with --hi-rows (docs/HIPLANE.md §4); make_e2e_fixture.py
-                        and make_pe_fixture.py write the cli.align fixtures
+                        the oracle validation with --hi-rows (docs/HIPLANE.md §4); run_positional_validation.sh:
+                        the positional damage model against the oracle (DESIGN §5.6). The damage-aware runs of
+                        all four use fixed models (DAMAGE_MODEL, MODELS; default the fixed default model
+                        --damage 0.3 --damage-decay 0.1 --damage-floor 0.1), never the estimated default, given
+                        to BreWeRY and the oracle alike; make_e2e_fixture.py and make_pe_fixture.py write the
+                        cli.align fixtures
 ```
 
 Every `src/**/*.cpp` except `main.cpp` is compiled into the static library `brewery_core`. The list comes

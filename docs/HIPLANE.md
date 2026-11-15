@@ -694,7 +694,10 @@ HI_ROWS="64 1024 16384" bash tools/validate/run_hirows_validation.sh work/hirows
 ALN_EXTRA="--hi-rows 1024" bash tools/validate/run_engine_validation.sh work/validate_T1024
 ALN_EXTRA="--hi-rows 1024" bash tools/validate/run_pair_validation.sh work/pe_val_T1024
 
-# rCRS (section 5.1; each line was run twice)
+# rCRS (section 5.1; each line was run twice). Section 5's "default" scoring is the constant model, the
+# default then: since 2026-11-14 run_hirows.sh runs MODES="fixed compat" by default (--damage 0.3), so
+# add MODES="constant compat" to reproduce it. The validations above take DAMAGE_MODEL (default the
+# fixed default model); section 4's runs used the constant model, DAMAGE_MODEL="--damage 0.3 --damage-decay 0".
 I=work/hirows_validate/index/rCRS R=data/sim/rcrs
 for s in vi_dhigh vi_extreme ch_extreme; do
     THREADS=1 HI_ROWS="0 1024 16384" bash bench/run_hirows.sh work/hirows/rcrs "$I" "$s=$R/$s/reads.bam"
