@@ -7,6 +7,12 @@
 # (`--damage <est> --damage-decay 0`: the records of the auto run); (3) add the estimation CPU / wall (auto run minus
 # the two split runs) to the endo row, so endo + decoy = the real auto run, and rescore. True rates of a set:
 #   python3 -I bench/damage_truth_rates.py data/sim/hg38/vi_<dm>/truth.tsv.gz work/steps/data/hg38_m100000/vi_<dm>_endo.bam
+# Every run here names its damage model (--damage auto-const, then --damage <est> --damage-decay 0), so the
+# estimated default of `brewery aln` since 8fee691 changes nothing in it; the log parse below reads the
+# explicit auto-const line, which has no "; estimated by default ..." suffix (and would ignore one).
+# The comparison rows S3 (constant model) and S4 (fixed default model) are stored run_steps.sh rows of
+# fixed models; to re-measure them with a binary of 8fee691 or later, give run_steps.sh the model
+# explicitly: `--damage 0.3 --damage-decay 0` (S3) or `--damage 0.3` (S4).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 W=${W:-work/autobench}; B=$W/brewery.bin; M=${HG38_MOLECULES:-100000}

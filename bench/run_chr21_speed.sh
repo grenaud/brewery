@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run_chr21_speed.sh -- CPU time per read of BreWeRY (default and --bwa-compat) against
+# run_chr21_speed.sh -- CPU time per read of BreWeRY (MODES: default, fixed model, --bwa-compat) against
 # `bwa aln -n 0.01 -o 2 -l 16500` + samse on hg38 chr21, split by read source (endogenous,
 # bacterial, random), plus accuracy (bench/eval_sam.py) of every run.
 #
@@ -9,7 +9,12 @@
 # dmg_{hum,bac,rnd}.fq; run that script first), first NHUM endogenous and NCON reads of each
 # contaminant source. The BreWeRY index is built once in OUT/idx.
 # Environment: NHUM [20000], NCON [2000], THREADS [4], BREWERY_BIN [build/brewery],
-# MODES ["default compat"], SKIP_BWA=1 reuses OUT/<class>.bwa.* from an earlier run.
+# MODES ["default fixed compat"], SKIP_BWA=1 reuses OUT/<class>.bwa.* from an earlier run.
+# Modes: default = no damage option, the binary's default: since 8fee691 the damage model estimated
+# from each input file (the bac and rnd files have too few informative reads, so their estimate falls
+# back to the fixed model after aligning the file twice); fixed = --damage 0.3, the fixed default model
+# (the default from 2026-11-11 until 8fee691); constant = --damage 0.3 --damage-decay 0, the default
+# before 2026-11-11, under which the table of docs/STATUS.md section 5 was measured; compat = --bwa-compat.
 # Output: OUT/timings.tsv (tool, class, reads, wall, user, sys, max RSS, CPU ms per read),
 # OUT/accuracy.tsv (eval_sam.py rows), OUT/<class>.<tool>.{sam,log}.
 set -euo pipefail
@@ -22,10 +27,20 @@ READS=$ROOT/work/baseline/chr21_n200000
 NHUM=${NHUM:-20000}
 NCON=${NCON:-2000}
 THREADS=${THREADS:-4}
-MODES=${MODES:-"default compat"}
+MODES=${MODES:-"default fixed compat"}
 OPTS=(-n 0.01 -o 2 -l 16500)
 
 [[ -x $BIN ]] || { echo "no brewery binary at $BIN" >&2; exit 2; }
+mode_opts() {  # mode -> its brewery aln options
+    case $1 in
+        default) echo "" ;;
+        fixed) echo "--damage 0.3" ;;
+        constant) echo "--damage 0.3 --damage-decay 0" ;;
+        compat) echo "--bwa-compat" ;;
+        *) return 1 ;;
+    esac
+}
+for m in $MODES; do mode_opts "$m" > /dev/null || { echo "unknown mode $m (default, fixed, constant, compat)" >&2; exit 2; }; done
 [[ -s $REF.bwt ]] || { echo "no bwa index for $REF (bwa index it first)" >&2; exit 2; }
 for c in hum bac rnd; do
     [[ -s $READS/dmg_$c.fq ]] || { echo "missing $READS/dmg_$c.fq (run bench/run_baseline.sh)" >&2; exit 2; }
@@ -58,9 +73,7 @@ for c in hum bac rnd; do
         rm -f "$c.sai"
     fi
     for m in $MODES; do
-        extra=()
-        [[ $m == compat ]] && extra=(--bwa-compat)
-        timed "$m" "$c" "$n" bash -c "'$BIN' aln -t $THREADS ${OPTS[*]} ${extra[*]:-} idx/chr21 '$c.fq' > '$c.$m.sam' 2> '$c.$m.log'"
+        timed "$m" "$c" "$n" bash -c "'$BIN' aln -t $THREADS ${OPTS[*]} $(mode_opts "$m") idx/chr21 '$c.fq' > '$c.$m.sam' 2> '$c.$m.log'"
     done
     for t in bwa $MODES; do
         python3 -I "$ROOT/bench/eval_sam.py" --tsv accuracy.tsv --label "${c}_$t" "$c.$t.sam" > "$c.$t.eval.txt"

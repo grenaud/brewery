@@ -9,12 +9,21 @@
 #        (pair_compare.py compat)
 #   (pe) BreWeRY --bwa-compat vs bwa sampe record by record (pair_compare.py sampe); a pair that
 #        differs must be explained by an end's single-end difference or a random repeat choice
-#   (sup) default mode maps every record bwa sampe maps (pair_compare.py superset/sim-superset)
-# All runs use -n 0.01 -o 2 -l 16500.
+#   (sup) damage-aware mode ("default" in file names and summary.tsv) maps every record bwa sampe
+#        maps (pair_compare.py superset/sim-superset)
+# All runs use -n 0.01 -o 2 -l 16500. The damage-aware runs use DAMAGE_MODEL [--damage 0.3, the fixed
+# default model]: since 8fee691 `brewery aln` estimates the model from each input by default, so an
+# implicit model would make (sup) depend on the estimate of every set instead of testing one model.
+# DAMAGE_MODEL="--damage 0.3 --damage-decay 0" is the constant model, the default until 2026-11-11
+# (docs/STATUS.md section 3); DAMAGE_MODEL="" runs the binary's default (the estimate).
+# Known (2026-11-14): (sup) fails on some sets under every damage model since Step 1 (--ry-err 0.005 by
+# default; section 3 predates it): bwa maps a few records with more RY differences than BreWeRY's RY
+# budget, and the check, unlike run_engine_validation.sh (c), has no oracle to excuse them;
+# ALN_EXTRA="--ry-err 0.02" (no RY budget) passes.
 #
 #   tools/validate/run_pair_validation.sh [OUT]            [OUT = work/pe_val]
 # Environment: DATASETS (names; sim_* are synthetic), THREADS [4], BREWERY_BIN [build/brewery],
-# ALN_EXTRA (extra options for every `brewery aln` run, e.g. "--hi-rows 1024").
+# ALN_EXTRA (extra options for every `brewery aln` run, e.g. "--hi-rows 1024"), DAMAGE_MODEL [--damage 0.3].
 # bwa, oracle and simulation outputs are cached in OUT/<dataset>/; BreWeRY is always re-run.
 # Overview: OUT/summary.tsv. Exit status 1 if any check found an unexplained difference.
 set -euo pipefail
@@ -33,9 +42,12 @@ SIM=$ROOT/data/sim/rcrs
 THREADS=${THREADS:-4}
 OPTS=(-n 0.01 -o 2 -l 16500)
 read -r -a EXTRA <<< "${ALN_EXTRA:-}"
+read -r -a DMG <<< "${DAMAGE_MODEL---damage 0.3}"
 DATASETS=${DATASETS:-"sim_none sim_high sim_extreme vi_none vi_single vi_dmid vi_dhigh vi_extreme vi_ssextreme ch_none ch_single ch_dmid ch_dhigh ch_extreme ch_ssextreme"}
 
 [[ -x $BIN ]] || { echo "no brewery binary at $BIN" >&2; exit 2; }
+if [[ ${#DMG[@]} -gt 0 ]]; then echo "damage-aware runs: ${DMG[*]}" >&2
+else echo "damage-aware runs: the default damage model of the binary (estimated)" >&2; fi
 [[ -x $ORACLE ]] || make -C "$ROOT/tools/oracle" > /dev/null
 mkdir -p "$OUT/index"
 IDX=$OUT/index/rCRS
@@ -88,7 +100,7 @@ for d in $DATASETS; do
     done
     secs "$w/compat.time" "$BIN" aln -v 2 -t "$THREADS" --bwa-compat "${OPTS[@]}" "${EXTRA[@]}" "$IDX" "$r1" "$r2" \
         > "$w/compat_pe.sam" 2> "$w/compat.log"
-    secs "$w/default.time" "$BIN" aln -v 2 -t "$THREADS" "${OPTS[@]}" "${EXTRA[@]}" "$IDX" "$r1" "$r2" \
+    secs "$w/default.time" "$BIN" aln -v 2 -t "$THREADS" "${OPTS[@]}" "${EXTRA[@]}" "${DMG[@]}" "$IDX" "$r1" "$r2" \
         > "$w/default_pe.sam" 2> "$w/default.log"
 
     rs1=0 rs2=0 rp=0 rsup=0

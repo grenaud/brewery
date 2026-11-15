@@ -14,7 +14,12 @@
 #   THREADS      thread counts                                          ["1 8"]
 #   HI_ROWS      thresholds, 0 (row mode off) first: it is the reference of the identity check
 #                                                                       ["0 64 1024 16384"]
-#   MODES        default and/or compat (--bwa-compat)                   ["default compat"]
+#   MODES        any of: fixed (--damage 0.3, the fixed default model), constant (--damage 0.3
+#                --damage-decay 0, the default until 2026-11-11, under which docs/HIPLANE.md section 5
+#                was measured), default (no damage option: the binary's default, since 8fee691 the
+#                model estimated from each read set), compat (--bwa-compat)   ["fixed compat"]
+#                The default is a fixed model: the identity check and the search statistics are
+#                about the search, and the estimate would add its own passes over the reads.
 #   EXTRA        further `brewery aln` options, e.g. "--max-verify 2000000000 -m 30000000"
 #   BREWERY_BIN  brewery binary                                         [build/brewery]
 # Output: OUT/measure.tsv (one row per run; appended to when it exists), and per run
@@ -29,11 +34,21 @@ OUT=$1 IDX=$2 SETS=$3
 BIN=${BREWERY_BIN:-$ROOT/build/brewery}
 THREADS=${THREADS:-"1 8"}
 HI_ROWS=${HI_ROWS:-"0 64 1024 16384"}
-MODES=${MODES:-"default compat"}
+MODES=${MODES:-"fixed compat"}
 read -r -a extra <<< "${EXTRA:-}"
 OPTS=(-n 0.01 -o 2 -l 16500)
 
 [[ -x $BIN ]] || { echo "no brewery binary at $BIN" >&2; exit 2; }
+mode_opts() {  # mode -> its options, one per line
+    case $1 in
+        fixed) printf '%s\n' --damage 0.3 ;;
+        constant) printf '%s\n' --damage 0.3 --damage-decay 0 ;;
+        default) ;;
+        compat) printf '%s\n' --bwa-compat ;;
+        *) return 1 ;;
+    esac
+}
+for mode in $MODES; do mode_opts "$mode" > /dev/null || { echo "unknown mode $mode (fixed, constant, default, compat)" >&2; exit 2; }; done
 [[ -s $IDX.ryhi ]] || { echo "no hi-plane $IDX.ryhi (brewery index --add-hi-plane $IDX)" >&2; exit 2; }
 mkdir -p "$OUT"
 tsv=$OUT/measure.tsv
@@ -50,13 +65,12 @@ num() {  # num REGEX LOG: the leading integer of the first match of REGEX in LOG
 for s in $SETS; do
     name=${s%%=*} reads=${s#*=}
     for mode in $MODES; do
-        compat=()
-        [[ $mode == compat ]] && compat=(--bwa-compat)
+        mapfile -t mopts < <(mode_opts "$mode")
         for t in $THREADS; do
             for T in $HI_ROWS; do
                 p=$OUT/${name}_${mode}_t${t}_T$T
                 load=$(cut -d' ' -f1 /proc/loadavg)
-                /usr/bin/time -f "%e %U %S %M" -o "$p.time" "$BIN" aln -v 3 -t "$t" "${OPTS[@]}" "${compat[@]}" \
+                /usr/bin/time -f "%e %U %S %M" -o "$p.time" "$BIN" aln -v 3 -t "$t" "${OPTS[@]}" "${mopts[@]}" \
                     "${extra[@]}" --hi-rows "$T" "$IDX" "$reads" 2> "$p.log" | grep -v '^@PG' > "$p.sam"
                 same=-
                 ref=$OUT/${name}_${mode}_t1_T0.sam

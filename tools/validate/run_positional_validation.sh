@@ -6,12 +6,18 @@
 #   * the mates of LONE_SETS given alone (each mate becomes a lone mate in BreWeRY: mate 1 / mate 2
 #     profiles; the oracle runs with --read-type mate1 / mate2),
 # for every model in MODELS.
+# Every model is a fixed one, given to both tools on top of the same base, BreWeRY's fixed default
+# model (--damage 0.3 --damage-decay 0.1 --damage-floor 0.1), so that a value a model leaves out is
+# the same on both sides: the two programs have different defaults (BreWeRY since 8fee691 estimates the
+# model from the input, its fixed model has floor 0.1 since 2026-11-11; the oracle's default is the
+# constant model with floor 0.01). --damage auto / auto-const are refused (the oracle has no estimate).
 #
 #   tools/validate/run_positional_validation.sh [OUT]          [OUT = work/posdmg/validate]
 # Environment:
 #   DATASETS     merged-read sets (work/validate/<set>/reads.fq, else data/sim/rcrs/<set>/merged.fq.gz)
 #   LONE_SETS    sets whose pairs (data/sim/rcrs/<set>/reads.bam) are aligned as lone mates
-#   MODELS       ";"-separated option strings [two models]
+#   MODELS       ";"-separated option strings [three models: the fixed default model, then the two
+#                models of the first validation (2026-11-11) with their floor written out]
 #   THREADS [8], BREWERY_BIN [build/brewery]
 # Output: OUT/summary.tsv (one line per set, model and read type); SAM files are deleted after the
 # comparison (the reports OUT/<model>/<set>.<type>.txt and .list stay). Exit 1 on any discrepancy.
@@ -28,9 +34,11 @@ THREADS=${THREADS:-8}
 OPTS=(-n 0.01 -o 2 -l 16500)
 DATASETS=${DATASETS:-"perfect_vi_none perfect_vi_dhigh perfect_vi_extreme perfect_vi_ssextreme vi_none vi_dhigh vi_extreme vi_ssextreme"}
 LONE_SETS=${LONE_SETS:-"vi_extreme vi_ssextreme"}
-MODELS=${MODELS:-"--damage-decay 0.3;--damage 0.5 --damage-decay 0.1 --damage-floor 0.03"}
+MODELS=${MODELS:-"--damage 0.3 --damage-decay 0.1 --damage-floor 0.1;--damage 0.3 --damage-decay 0.3 --damage-floor 0.01;--damage 0.5 --damage-decay 0.1 --damage-floor 0.03"}
+BASE_MODEL=(--damage 0.3 --damage-decay 0.1 --damage-floor 0.1)
 
 [[ -x $BIN ]] || { echo "no brewery binary at $BIN" >&2; exit 2; }
+[[ $MODELS != *auto* ]] || { echo "MODELS='$MODELS': the oracle needs fixed models (no auto)" >&2; exit 2; }
 make -C "$ROOT/tools/oracle" oracle > /dev/null
 mkdir -p "$OUT/index" "$OUT/reads"
 IDX=$OUT/index/rCRS
@@ -57,6 +65,7 @@ printf "model\tset\ttype\treads\tmapped\tstrict\tbrewery_cpu\toracle_s\n" > "$OU
 IFS=';' read -r -a MODEL_LIST <<< "$MODELS"
 for model in "${MODEL_LIST[@]}"; do
     read -r -a M <<< "$model"
+    M=("${BASE_MODEL[@]}" "${M[@]}")  # the last value of an option wins in both programs
     tag=$(printf %s "$model" | tr -c 'A-Za-z0-9.' '_' | sed 's/__*/_/g; s/^_//; s/_$//')
     mkdir -p "$OUT/$tag"
     run() {  # set type reads_for_oracle input_for_brewery extra_oracle_opts...

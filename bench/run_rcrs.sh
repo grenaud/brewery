@@ -16,6 +16,10 @@
 #   BREWERY_BIN  brewery binary (ALIGNER=brewery)               [$BREWERY/build/brewery]
 #   BREWERY_OPTS options for `brewery aln`                      [-n 0.01 -o 2 -l 16500]
 #                (`brewery index -p $RESULTS/<label>/index/<ref> $REF` runs once per label)
+#                No damage option = the binary's default: since 8fee691 the damage model estimated
+#                from each input (per dataset; with INPUT=fastq separately for the merged reads and
+#                for the pairs). Add --damage 0.3 for the fixed default model (with a LABEL of its
+#                own): the BreWeRY results of docs/STATUS.md section 4 are fixed-model runs.
 #   ALIGN_CMD    ALIGNER=cmd: bash command writing SAM/BAM to stdout; it sees $REF $READS_BAM
 #                $MERGED_FQ $R1_FQ $R2_FQ $THREADS $INPUT (with INPUT=fastq it is run twice:
 #                once with READS=merged ($MERGED_FQ) and once with READS=pairs ($R1_FQ $R2_FQ))

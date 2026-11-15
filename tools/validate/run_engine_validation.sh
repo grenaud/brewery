@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # Validation of the single-end engine on the rCRS gargammel simulations (docs/STATUS.md):
-#   (a) BreWeRY vs the exact oracle, default mode and --bwa-compat (tools/oracle/compare.py --strict)
+#   (a) BreWeRY vs the exact oracle, damage-aware mode (DAMAGE_MODEL) and --bwa-compat
+#       (tools/oracle/compare.py --strict)
 #   (b) BreWeRY --bwa-compat vs bwa aln + samse (pair_compare.py compat)
-#   (c) superset: every read bwa maps, BreWeRY's default mode maps; reads only BreWeRY maps,
+#   (c) superset: every read bwa maps, BreWeRY's damage-aware mode maps; reads only BreWeRY maps,
 #       scored against the gargammel truth (bench/eval_gargammel.py, pair_compare.py superset)
-# All runs use bwa's aDNA parameters -n 0.01 -o 2 -l 16500 on the merged reads.
+# All runs use bwa's aDNA parameters -n 0.01 -o 2 -l 16500 on the merged reads. The damage-aware
+# runs are called "default" in the file names (a_default.txt, brewery.sam) and in summary.tsv, as
+# opposed to --bwa-compat; their damage model is DAMAGE_MODEL, given to BreWeRY and to the oracle alike.
+# Why it is explicit: since 8fee691 `brewery aln` estimates the damage model from the input by
+# default (--damage auto), which the oracle cannot do, and the oracle's own default is the constant
+# model (--damage-decay 0, floor 0.01), not BreWeRY's fixed default model; an implicit model on
+# either side would compare two different models.
 #
 #   tools/validate/run_engine_validation.sh [OUT]          [OUT = work/validate]
 # Environment:
@@ -15,6 +22,11 @@
 #   RY_OPTS      RY budget options for BreWeRY and the oracle alike, e.g. "--ry-maxdiff 1" [none:
 #                the defaults]; the oracle answers are cached per RY_OPTS (oracle<tag>.tsv), and
 #                reads bwa maps beyond the RY budget (the oracle leaves them unmapped) do not fail (c)
+#   DAMAGE_MODEL fixed damage model of the damage-aware runs, BreWeRY and oracle alike
+#                [--damage 0.3 --damage-decay 0.1 --damage-floor 0.1: BreWeRY's fixed default model,
+#                `--damage 0.3`]; "--damage 0.3 --damage-decay 0" is the constant model, the default
+#                until 2026-11-11, with which the tables of docs/STATUS.md section 2 were made.
+#                --damage auto / auto-const are refused (the oracle has no estimate).
 # bwa and oracle outputs are cached in OUT/<dataset>/ (delete them to recompute); BreWeRY is
 # always re-run. Per-dataset reports: a_default.txt, a_compat.txt, b_compat.txt, c_superset.txt;
 # the overview is OUT/summary.tsv. Exit status 1 if any check found an unexplained discrepancy.
@@ -33,10 +45,13 @@ THREADS=${THREADS:-4}
 OPTS=(-n 0.01 -o 2 -l 16500)
 read -r -a EXTRA <<< "${ALN_EXTRA:-}"
 read -r -a RY <<< "${RY_OPTS:-}"
+read -r -a DMG <<< "${DAMAGE_MODEL:-"--damage 0.3 --damage-decay 0.1 --damage-floor 0.1"}"
 TAG=${RY_OPTS:+_$(printf %s "$RY_OPTS" | tr -c 'A-Za-z0-9.' '_')}
 DATASETS=${DATASETS:-"perfect_vi_none:0 perfect_vi_single:0 perfect_vi_dmid:0 perfect_vi_dhigh:0 perfect_vi_extreme:0 perfect_vi_ssextreme:0 vi_none:0 vi_dhigh:0 vi_extreme:0 vi_ssextreme:0"}
 
 [[ -x $BIN ]] || { echo "no brewery binary at $BIN" >&2; exit 2; }
+[[ ${DMG[*]} != *auto* ]] || { echo "DAMAGE_MODEL='${DMG[*]}': the oracle needs a fixed model (no auto)" >&2; exit 2; }
+echo "damage-aware runs (BreWeRY and oracle): ${DMG[*]}" >&2
 [[ -x $ORACLE ]] || make -C "$ROOT/tools/oracle" > /dev/null
 mkdir -p "$OUT/index"
 IDX=$OUT/index/rCRS
@@ -74,12 +89,13 @@ for item in $DATASETS; do
             bwa samse '$REF' '$w/bwa.sai' '$w/reads.fq' > '$w/bwa.sam' 2>> '$w/bwa.log'"
     fi
     ora=$w/oracle$TAG.tsv ora_c=$w/oracle_compat$TAG.tsv ora_bwa=$w/oracle_compat_bwa.tsv
-    oracle_cached "$ora" "${OPTS[@]}" "${RY[@]}" --window --junctions -t "$THREADS" "$REF" "$w/reads.fq"
+    oracle_cached "$ora" "${OPTS[@]}" "${RY[@]}" "${DMG[@]}" --window --junctions -t "$THREADS" "$REF" "$w/reads.fq"
     oracle_cached "$ora_c" --bwa-compat "${OPTS[@]}" "${RY[@]}" --window --junctions -t "$THREADS" "$REF" "$w/reads.fq"
     # bwa's own answers: compat mode without an RY budget (b)
     oracle_cached "$ora_bwa" --bwa-compat --ry-err 0.02 "${OPTS[@]}" --window --junctions -t "$THREADS" "$REF" "$w/reads.fq"
 
-    secs "$w/brewery.time" "$BIN" aln -v 2 -t "$THREADS" "${OPTS[@]}" "${RY[@]}" "${EXTRA[@]}" "$IDX" "$w/reads.fq" > "$w/brewery.sam"
+    # the model last, so that ALN_EXTRA cannot change it on BreWeRY's side only
+    secs "$w/brewery.time" "$BIN" aln -v 2 -t "$THREADS" "${OPTS[@]}" "${RY[@]}" "${EXTRA[@]}" "${DMG[@]}" "$IDX" "$w/reads.fq" > "$w/brewery.sam"
     secs "$w/compat.time" "$BIN" aln -v 2 -t "$THREADS" --bwa-compat "${OPTS[@]}" "${RY[@]}" "${EXTRA[@]}" "$IDX" "$w/reads.fq" > "$w/compat.sam"
 
     ra=0 rc=0 rb=0 rs=0

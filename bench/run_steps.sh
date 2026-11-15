@@ -6,6 +6,18 @@
 #   bash bench/run_steps.sh STEP_LABEL [BREWERY_BIN] [extra aln options]
 #   KIND=check bash bench/run_steps.sh S0+hi0 build/brewery --hi-rows 0     # a confirmation row
 #   KIND=mode BREWERY_BASE=0 bash bench/run_steps.sh S3-fast build/brewery --fast   # an option preset
+#   bash bench/run_steps.sh S5-fixed build/brewery --damage 0.3                     # the fixed damage model
+#
+# Damage model: without a damage option the row measures the binary's default, which since 8fee691 is
+# the model estimated from each input file (--damage auto); its options column then ends with
+# "[damage: estimated by default]". The stored rows up to S4 (and S4-auto, S4-const, S4-sensitive) are
+# fixed models: S0-S3 the constant model (--damage 0.3 --damage-decay 0), S4 the fixed default model
+# (--damage 0.3 --damage-decay 0.1 --damage-floor 0.1); give `--damage 0.3` (or `--damage-decay 0`) as
+# an extra option to compare a new binary with them. The estimate is made per input file: the hg38 and
+# chr21 sets are aligned as separate endogenous and decoy files; a decoy file's only informative reads are
+# decoys placed by chance, so its estimate falls back to the fixed model (after aligning the file twice)
+# when they are fewer than --damage-est-min and means nothing otherwise (bench/run_damage_auto_hg38.sh
+# measures the estimate on the mixed hg38 input instead); the chr1 and rCRS sets are one file each.
 #
 # Runs `brewery aln -t 4 -n 0.01 -o 2 -l 16500 [extra]` twice on every dataset (keeps the run with the
 # least CPU, checks that the two outputs are identical), scores the first run against the simulation
@@ -85,6 +97,11 @@ BREWERY_OPTS=("${BASE_OPTS[@]}")
 OPTS_STR="${BREWERY_OPTS[*]}${EXTRA[*]:+${BREWERY_OPTS[*]:+ }${EXTRA[*]}}"
 # shellcheck disable=SC2206
 SS_EXTRA=(${SS_EXTRA:-})
+# the label says when the damage model is the binary's default estimate (no damage option, no --bwa-compat)
+case " $OPTS_STR " in
+  *" --damage "* | *" --damage="* | *" --damage-decay"* | *" --damage-floor"* | *" --bwa-compat"*) ;;
+  *) OPTS_STR+="${OPTS_STR:+ }[damage: estimated by default]" ;;
+esac
 [ ${#SS_EXTRA[@]} -eq 0 ] || OPTS_STR+=" (ss sets: ${SS_EXTRA[*]})"
 extra_of() { case $1 in *ssextreme*) echo "${SS_EXTRA[*]}" ;; esac; }
 PY="python3 -I"

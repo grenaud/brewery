@@ -4,7 +4,7 @@
 #   bash bench/run_calibration.sh CONFIGS.tsv [BREWERY_BIN]
 #
 # CONFIGS.tsv: one config per line, "label<TAB>extra brewery aln options" ('#' lines skipped). Every config
-# runs `brewery aln -t THREADS -n 0.01 -o 2 -l 16500 <options>` once on the 12 full rCRS sets (vi_*, ch_*:
+# runs `brewery aln -t THREADS -n 0.01 -o 2 -l 16500 DAMAGE_BASE <options>` once on the 12 full rCRS sets (vi_*, ch_*:
 # merged reads + pairs), the 6 perfect_vi_* sets and the chr21 20k set (endogenous and contaminant reads
 # separately, as bench/run_steps.sh), scores each output against the simulation truth and against bwa
 # (bench/eval_gargammel.py / bench/steps.py chr21-eval, then bench/calibration.py score) and appends one row
@@ -12,7 +12,14 @@
 # delete that marker to re-run one. The SAM output is deleted after scoring (KEEP=1 keeps the per-read
 # tables). At the end, OUT/table.tsv and OUT/table.md (bench/calibration.py table) are rebuilt.
 # Environment: OUT [work/calib], THREADS [6], EVAL_JOBS [6], IDX [work/steps/idx/<S1 sha>: rCRS, chr21 indexes],
-# DATASETS [all 18 rCRS sets], CHR21 [1].
+# DATASETS [all 18 rCRS sets], CHR21 [1], DAMAGE_BASE [--damage 0.3].
+# DAMAGE_BASE pins the damage model the rule is calibrated under: since 8fee691 `brewery aln` estimates
+# the model from each input by default, so an empty config would no longer be one fixed reference across
+# datasets. --damage 0.3 is the fixed default model (positional, decay 0.1, floor 0.1); a config's own
+# --damage, --damage-decay or --damage-floor applies on top of it (the last --damage wins, so a config
+# "--damage auto" still estimates). Sections 1-6 of docs/CALIBRATION.md calibrate the constant model, the
+# default then: DAMAGE_BASE="--damage 0.3 --damage-decay 0" reproduces their reference row (a config with
+# --damage auto is then an error); DAMAGE_BASE="" runs the binary's default (the estimate).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -30,6 +37,8 @@ BWA_RES=$ROOT/work/rcrs_bench/results/bwa_adna
 CDATA=$ROOT/work/steps/data
 CBWA=$ROOT/work/steps/bwa
 BASE_OPTS=(-n 0.01 -o 2 -l 16500)
+read -r -a DAMAGE_OPTS <<< "${DAMAGE_BASE---damage 0.3}"
+BASE_OPTS+=("${DAMAGE_OPTS[@]}")
 PY="python3 -I"
 CAL=$ROOT/bench/calibration.py
 
@@ -71,7 +80,7 @@ while IFS=$'\t' read -r label opts || [ -n "$label" ]; do
   [ -z "$label" ] || [[ $label == \#* ]] && continue
   R=$OUT/runs/$label
   [ -e "$R/.done" ] && continue
-  log "config $label: ${opts:-(defaults)}"
+  log "config $label: ${BASE_OPTS[*]} ${opts:-(no further options)}"
   rm -rf "$R"; mkdir -p "$R"
   echo "$BIN_IN $BIN ${BASE_OPTS[*]} $opts" > "$R/cmd.txt"
   t0=$(date +%s)
