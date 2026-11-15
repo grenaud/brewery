@@ -21,12 +21,13 @@ if(BASH_EXECUTABLE AND Python3_Interpreter_FOUND)
     set(BREWERY_SCRIPT_TEST_ARGS
         $<TARGET_FILE:brewery> ${CMAKE_CURRENT_SOURCE_DIR}/data ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/scripts/compare_sam.py)
-    foreach(script e2e streams cli_errors align damage_auto)
+    foreach(script e2e streams cli_errors align damage_auto threads)
         add_test(NAME cli.${script}
                  COMMAND ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_${script}.sh
                          ${BREWERY_SCRIPT_TEST_ARGS})
         set_tests_properties(cli.${script} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endforeach()
+    set_tests_properties(cli.threads PROPERTIES TIMEOUT 600)  # about 130 short runs
     # the step benchmark's helpers (bench/steps.py)
     add_test(NAME bench.steps COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_steps.py)
     set_tests_properties(bench.steps PROPERTIES TIMEOUT 60)

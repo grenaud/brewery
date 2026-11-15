@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -426,7 +427,6 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
     aligner.restart_with_damage(params.end, params.decay, params.floor);
     DamageCounts acc;
     uint64_t acc_units = 0;
-    std::vector<ReadUnit> chunk;
     std::vector<UnitResult> results;
     // The estimation set: the first min(max_units, input) units, walked cyclically in sub-chunks of
     // chunk_units at fixed positions of the set (unit `pos` onwards), which may span input batches:
@@ -466,12 +466,99 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
     // iteration may be reused: not coarse, no paired unit (file comment).
     std::vector<UnitResult> it_results;
     std::vector<bool> it_skip;  // it_results[i] is not kept: a pair
-    std::vector<ReadUnit> singles, pairs;
-    std::vector<bool> chunk_paired;
-    std::vector<UnitResult> single_results, pair_results;
     uint64_t it_from = 0;
     bool it_reusable = false;
     bool no_coarse = false;  // the first iteration became a full one (small input, below)
+
+    // Sub-chunks in flight in the aligner's pipeline (Aligner::submit): the one the loop needs next
+    // and, speculatively, up to aligner.speculative_batches() that follow it in the same iteration,
+    // so that the aligner's threads go on while the slowest read of a sub-chunk finishes. Only the
+    // timing depends on them: a sub-chunk is aligned at the parameters of its iteration, after the
+    // ones before it (the pairs' insert-size models), whether speculatively or not; when an iteration
+    // ends, the sub-chunks it did not need are cancelled (Aligner::cancel_pending, which undoes their
+    // insert-size models) and their units put back before the aligner is restarted.
+    struct Flight {
+        uint64_t pos = 0;  // set position of its first unit
+        size_t n = 0;
+        // Aligned as two batches, its unpaired units then its pairs (without statistics), when the
+        // iteration may be reused (below); paired[k]: its unit k is a pair.
+        bool split = false;
+        std::vector<bool> paired;
+    };
+    std::deque<Flight> flight;
+    // ReadUnits are move-only: a sub-chunk is moved out of the batches and back.
+    const auto submit_sub = [&](uint64_t from, size_t n) {
+        Flight f;
+        f.pos = from;
+        f.n = n;
+        std::vector<ReadUnit> chunk;
+        chunk.reserve(n);
+        for_units(from, n, [&](ReadUnit& u) { chunk.push_back(std::move(u)); });
+        const bool has_pairs = std::any_of(chunk.begin(), chunk.end(), [](const ReadUnit& u) { return u.paired; });
+        f.split = it_reusable && has_pairs;
+        if (f.split) {
+            // The iteration may be reused, but its pairs depend on their batch and are aligned again
+            // for the output: they are aligned on their own here, without the aligner's statistics
+            // (file comment). Their results are those of the whole sub-chunk (the insert-size model
+            // comes from the pairs alone; unpaired units do not depend on their batch).
+            std::vector<ReadUnit> singles, pairs;
+            for (ReadUnit& u : chunk) {
+                f.paired.push_back(u.paired);
+                (u.paired ? pairs : singles).push_back(std::move(u));
+            }
+            if (!singles.empty()) aligner.submit(singles);
+            aligner.count_statistics(false);
+            aligner.submit(pairs);
+            aligner.count_statistics(true);
+        } else {
+            aligner.submit(chunk);
+        }
+        flight.push_back(std::move(f));
+    };
+    // The oldest sub-chunk in flight: its units back in the batches, its results in `out`.
+    std::vector<ReadUnit> chunk, singles, pairs;
+    std::vector<UnitResult> single_results, pair_results;
+    const auto collect_sub = [&](std::vector<UnitResult>& out) {
+        const Flight f = std::move(flight.front());
+        flight.pop_front();
+        if (f.split) {
+            single_results.clear();
+            if (std::count(f.paired.begin(), f.paired.end(), false) > 0) aligner.collect(singles, single_results);
+            else singles.clear();
+            aligner.collect(pairs, pair_results);
+            if (singles.size() + pairs.size() != f.n || single_results.size() != singles.size() ||
+                pair_results.size() != pairs.size())
+                throw std::logic_error("estimate_damage: aligner returned too few results");
+            // Back to the sub-chunk's order.
+            chunk.resize(f.n);
+            out.resize(f.n);
+            size_t a = 0, b = 0;
+            for (size_t k = 0; k < f.n; ++k) {
+                if (f.paired[k]) {
+                    chunk[k] = std::move(pairs[b]);
+                    out[k] = std::move(pair_results[b++]);
+                } else {
+                    chunk[k] = std::move(singles[a]);
+                    out[k] = std::move(single_results[a++]);
+                }
+            }
+        } else {
+            aligner.collect(chunk, out);
+        }
+        if (chunk.size() != f.n || out.size() != f.n) throw std::logic_error("estimate_damage: aligner returned too few results");
+        size_t i = 0;
+        for_units(f.pos, f.n, [&](ReadUnit& u) { u = std::move(chunk[i++]); });
+    };
+    std::vector<UnitResult> dropped;
+    const auto cancel_flight = [&] {
+        if (flight.empty()) return;
+        aligner.cancel_pending();
+        while (!flight.empty()) collect_sub(dropped);
+        dropped.clear();
+    };
+    // Informative reads per unit so far, to keep the speculation within the iteration's likely end.
+    uint64_t seen_reads = 0, seen_units = 0;
+
     for (;;) {
         uint64_t n64;
         if (first_pass) {
@@ -500,49 +587,41 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
             it_results.clear();
             it_skip.clear();
         }
-        // ReadUnits are move-only: the sub-chunk is moved out of the batches and back.
-        chunk.clear();
-        for_units(pos, n, [&](ReadUnit& u) { chunk.push_back(std::move(u)); });
-        const bool has_pairs = std::any_of(chunk.begin(), chunk.end(), [](const ReadUnit& u) { return u.paired; });
-        if (it_reusable && has_pairs) {
-            // The iteration may be reused, but its pairs depend on their batch and are aligned again
-            // for the output: they are aligned on their own here, without the aligner's statistics
-            // (file comment). Their results are those of the whole sub-chunk (the insert-size model
-            // comes from the pairs alone; unpaired units do not depend on their batch).
-            singles.clear();
-            pairs.clear();
-            chunk_paired.clear();
-            for (ReadUnit& u : chunk) {
-                chunk_paired.push_back(u.paired);
-                (u.paired ? pairs : singles).push_back(std::move(u));
+        if (flight.empty()) submit_sub(pos, n);
+        else if (flight.front().pos != pos || flight.front().n != n)
+            throw std::logic_error("estimate_damage: a speculative sub-chunk is out of step");
+        // The sub-chunks that follow in this iteration, as the loop would take them if the iteration
+        // goes on: within the units pulled already in the first pass (pull_until would pull nothing
+        // for them: the same sizes), wrapping around in later passes; not beyond where the units in
+        // flight should complete the iteration, with a margin.
+        const uint64_t it_need = coarse ? o.first() : o.reads();
+        while (flight.size() <= aligner.speculative_batches()) {
+            uint64_t p = flight.back().pos + flight.back().n;
+            uint64_t a = acc_units;  // this iteration's units once those in flight are aligned
+            for (const Flight& f : flight) a += f.n;
+            if (seen_units > 0 &&
+                static_cast<double>(acc.reads) + static_cast<double>(seen_reads) / static_cast<double>(seen_units) *
+                                                      static_cast<double>(a - acc_units) >=
+                    1.25 * static_cast<double>(it_need))
+                break;
+            uint64_t m;
+            if (first_pass) {
+                if (pulled < std::min(p + static_cast<uint64_t>(o.chunk_units), o.max_units) || p >= std::min(pulled, o.max_units))
+                    break;
+                m = std::min<uint64_t>(o.chunk_units, std::min(pulled, o.max_units) - p);
+            } else {
+                if (p == est.set_units) p = 0;
+                m = std::min<uint64_t>({static_cast<uint64_t>(o.chunk_units), est.set_units - p, est.set_units - a});
+                if (m == 0) break;
             }
-            single_results.clear();
-            if (!singles.empty()) aligner.align_batch(singles, single_results);
-            aligner.count_statistics(false);
-            aligner.align_batch(pairs, pair_results);
-            aligner.count_statistics(true);
-            if (single_results.size() != singles.size() || pair_results.size() != pairs.size())
-                throw std::logic_error("estimate_damage: aligner returned too few results");
-            // Back to the sub-chunk's order.
-            results.resize(n);
-            size_t a = 0, b = 0;
-            for (size_t k = 0; k < n; ++k) {
-                if (chunk_paired[k]) {
-                    chunk[k] = std::move(pairs[b]);
-                    results[k] = std::move(pair_results[b++]);
-                } else {
-                    chunk[k] = std::move(singles[a]);
-                    results[k] = std::move(single_results[a++]);
-                }
-            }
-        } else {
-            aligner.align_batch(chunk, results);
+            submit_sub(p, static_cast<size_t>(m));
         }
+        collect_sub(results);
         size_t i = 0;
-        for_units(pos, n, [&](ReadUnit& u) { u = std::move(chunk[i++]); });
-        if (results.size() != n) throw std::logic_error("estimate_damage: aligner returned too few results");
-        i = 0;
+        const uint64_t reads_before = acc.reads;
         for_units(pos, n, [&](ReadUnit& u) { acc.add(results[i++], u, o); });
+        seen_reads += acc.reads - reads_before;
+        seen_units += n;
         if (it_reusable) {
             i = 0;
             for_units(pos, n, [&](ReadUnit& u) {
@@ -625,6 +704,7 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
             }
             params = it.estimate;
             if (static_cast<int>(est.iterations.size()) >= o.max_iterations) break;
+            cancel_flight();
             aligner.restart_with_damage(params.end, params.decay, params.floor);
         } else if (!first_pass && acc_units >= est.set_units) {
             est.too_few = true;
@@ -632,6 +712,7 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
         }
         if (!first_pass && pos == est.set_units) pos = 0;  // end of a later pass: wrap around
     }
+    cancel_flight();
     est.input_ended = input_done && pulled < o.max_units;
     est.partial = acc;
     // No full iteration completed (the coarse one is only a starting point): the provisional

@@ -11,6 +11,9 @@
 // from the pairs with both MAPQs >= 20 (or the previous batch's model is kept); then each
 // pair is paired (FR, best pair score, pair MAPQ, mates moved to the best pair), gets its
 // XA, and an unpaired pair gets the Smith-Waterman mate rescue (damage-aware by default).
+//
+// Threads (DESIGN §8): a pool of opt.n_threads threads aligns the submitted batches in chunks of 64
+// units, the oldest batch first, several batches in flight; pass 2 runs in submission order.
 // docs/STATUS.md lists what is validated and the known differences from bwa.
 #pragma once
 
@@ -74,8 +77,23 @@ public:
     /// Splits the batch over opt.n_threads threads; each read is aligned deterministically
     /// (ties are broken with an RNG seeded from the read name), so the output does not depend
     /// on the number of threads. Single and merged reads do not depend on the batch either;
-    /// pairs do, through the batch's insert-size model, as in bwa sampe.
+    /// pairs do, through the batch's insert-size model, as in bwa sampe. Throws std::logic_error
+    /// if a submitted batch is pending.
     void align_batch(const std::vector<ReadUnit>& units, std::vector<UnitResult>& results) override;
+
+    /// Aligner::submit: the batch joins the queue of the worker pool (opt.n_threads threads), which
+    /// takes chunks of the oldest pending batch that has some left, so that the threads go on with
+    /// the next batches while the slowest reads of a batch finish (DESIGN §8).
+    void submit(std::vector<ReadUnit>& units) override;
+    /// Aligner::collect; rethrows the first exception a worker met in that batch.
+    void collect(std::vector<ReadUnit>& units, std::vector<UnitResult>& results) override;
+    size_t pending() const override;
+    /// Aligner::cancel_pending: the workers stop at their next read unit of a cancelled batch.
+    void cancel_pending() override;
+    /// Aligner::speculative_batches: kSpeculativeBatches with more than one thread (a single thread
+    /// would gain nothing from them), else 0.
+    size_t speculative_batches() const override;
+    static constexpr size_t kSpeculativeBatches = 16;
 
     void log_summary() const override;
 
@@ -88,13 +106,15 @@ public:
     void count_statistics(bool on) override;
 
     /// Aligns one read single-end on the calling thread (worker 0's state: do not call
-    /// concurrently with itself or with align_batch).
+    /// concurrently with itself, nor while a batch is pending).
     AlnResult align_read(const Read& read);
 
+    /// The statistics of the batches collected (with count_statistics on) and of align_read; not
+    /// while a batch is pending.
     EngineStats stats() const;
 
     /// The insert-size estimate of the last batch that had pairs (ok = false: that batch gave
-    /// none; then the model of the batch before is used, if any).
+    /// none; then the model of the batch before is used, if any); not while a batch is pending.
     InsertSizeEstimate last_insert_size() const;
 
 private:

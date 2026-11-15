@@ -1,4 +1,4 @@
-// `brewery aln` driver: ReadSource -> Aligner (batch) -> AlignmentWriter.
+// `brewery aln` driver: ReadSource -> Aligner (pipelined batches) -> AlignmentWriter.
 #include "align/aligner.hpp"
 #include "align/damage_auto.hpp"
 #include "cli/aln_cli.hpp"
@@ -12,6 +12,7 @@
 #include "brewery_version.hpp"
 
 #include <cstdio>
+#include <deque>
 #include <stdexcept>
 
 namespace brewery {
@@ -157,56 +158,81 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
 
     AlignmentWriter writer(wopt, aligner->references(), source.header_text());
 
-    std::vector<UnitResult> results;
-    const auto align_and_write = [&](const std::vector<ReadUnit>& batch) {
-        aligner->align_batch(batch, results);
-        if (results.size() != batch.size())
-            throw std::logic_error("aligner returned " + std::to_string(results.size()) + " results for " +
-                                   std::to_string(batch.size()) + " read units");
-        for (size_t i = 0; i < batch.size(); ++i) writer.write(batch[i], results[i]);
+    // The batches are pipelined (DESIGN §8): up to kBatchesInFlight of them are submitted to the
+    // aligner at a time, whose threads go on with the later ones while the slowest reads of a batch
+    // finish; the oldest is collected and written (in input order) before the next is read. A
+    // buffered batch of --damage auto with kept results (est.reuse) is written with them; only its
+    // other units are submitted, as a sub-batch that holds every pair of the batch in order (pairs
+    // are never kept): the same insert-size model as the whole batch (damage_auto.hpp).
+    constexpr size_t kBatchesInFlight = 3;
+    struct Held {
+        std::vector<ReadUnit> kept_units;  ///< a buffered batch with kept results (the others moved out)
+        std::vector<int64_t> kept;         ///< per unit, its index in est.reuse, or -1 (submitted)
+        bool submitted = true;             ///< (a buffered batch may have nothing left to align)
+        bool from_buffer = false;          ///< one of the --damage auto buffered batches
     };
-    // The buffered batches: the units with a kept result are written with it; the others are aligned
-    // in a sub-batch of their batch, which holds every pair of the batch in order (pairs are never
-    // kept): the same insert-size model as the whole batch (damage_auto.hpp).
-    uint64_t set_pos = 0;  // estimation-set position of the batch's first unit
-    std::vector<ReadUnit> todo;
-    std::vector<int64_t> kept;
-    for (std::vector<ReadUnit>& b : buffered) {
-        if (est.reuse.empty()) {
-            align_and_write(b);
+    size_t buffered_left = buffered.size();  // est.reuse is released after the last buffered batch
+    std::deque<Held> held;
+    std::vector<ReadUnit> units;
+    std::vector<UnitResult> results;
+    const auto write_oldest = [&] {
+        Held& h = held.front();
+        units.clear();
+        results.clear();
+        if (h.submitted) aligner->collect(units, results);
+        if (results.size() != units.size())
+            throw std::logic_error("aligner returned " + std::to_string(results.size()) + " results for " +
+                                   std::to_string(units.size()) + " read units");
+        if (h.kept.empty()) {
+            for (size_t i = 0; i < units.size(); ++i) writer.write(units[i], results[i]);
         } else {
-            todo.clear();
-            kept.resize(b.size());
-            for (size_t i = 0; i < b.size(); ++i) {
-                kept[i] = est.reuse_index(set_pos + i);
-                if (kept[i] < 0) todo.push_back(std::move(b[i]));
-            }
-            results.clear();
-            if (!todo.empty()) aligner->align_batch(todo, results);
-            if (results.size() != todo.size())
-                throw std::logic_error("aligner returned " + std::to_string(results.size()) + " results for " +
-                                       std::to_string(todo.size()) + " read units");
             size_t k = 0;
-            for (size_t i = 0; i < b.size(); ++i) {
-                if (kept[i] >= 0) {
-                    UnitResult& r = est.reuse[static_cast<size_t>(kept[i])];
-                    writer.write(b[i], r);
-                    r = UnitResult{};  // release it once written (its unit goes with its batch, below)
+            for (size_t i = 0; i < h.kept.size(); ++i) {
+                if (h.kept[i] >= 0) {
+                    UnitResult& r = est.reuse[static_cast<size_t>(h.kept[i])];
+                    writer.write(h.kept_units[i], r);
+                    r = UnitResult{};  // release it once written
                 } else {
-                    writer.write(todo[k], results[k]);
+                    if (k == units.size()) throw std::logic_error("aligner returned too few read units");
+                    writer.write(units[k], results[k]);
                     ++k;
                 }
             }
         }
-        set_pos += b.size();
+        if (h.from_buffer && --buffered_left == 0) std::vector<UnitResult>().swap(est.reuse);
+        held.pop_front();
+    };
+    uint64_t set_pos = 0;  // estimation-set position of the buffered batch's first unit
+    for (std::vector<ReadUnit>& b : buffered) {
+        if (held.size() >= kBatchesInFlight) write_oldest();
+        Held h;
+        h.from_buffer = true;
+        if (!est.reuse.empty()) {
+            std::vector<ReadUnit> todo;
+            h.kept.resize(b.size());
+            for (size_t i = 0; i < b.size(); ++i) {
+                h.kept[i] = est.reuse_index(set_pos + i);
+                if (h.kept[i] < 0) todo.push_back(std::move(b[i]));
+            }
+            set_pos += b.size();
+            h.kept_units = std::move(b);
+            h.submitted = !todo.empty();
+            if (h.submitted) aligner->submit(todo);
+        } else {
+            aligner->submit(b);
+        }
+        held.push_back(std::move(h));
         std::vector<ReadUnit>().swap(b);  // release the memory as we go
     }
-    std::vector<UnitResult>().swap(est.reuse);
     std::vector<ReadUnit> batch;
-    while (source.next_batch(batch, cl.batch_size) > 0) {
-        align_and_write(batch);
-        log_debug("processed %llu units", static_cast<unsigned long long>(source.stats().units));
+    for (;;) {
+        if (held.size() >= kBatchesInFlight) write_oldest();
+        if (source.next_batch(batch, cl.batch_size) == 0) break;
+        aligner->submit(batch);
+        held.emplace_back();
+        log_debug("read %llu units", static_cast<unsigned long long>(source.stats().units));
     }
+    while (!held.empty()) write_oldest();
     writer.close();
     aligner->log_summary();
     log_summary(source.stats(), writer.records_written(), timer);

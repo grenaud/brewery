@@ -1529,3 +1529,245 @@ TEST_CASE("align.damage_auto.estimates_a_positional_model") {
     }
     set_log_level(saved);
 }
+
+// ---- the pipelined batches (Aligner::submit / collect, DESIGN §8) ---------------------------------------
+
+namespace {
+
+/// Every field the writer prints, unit by unit.
+void check_same_results(const std::vector<ReadUnit>& units, const std::vector<UnitResult>& x,
+                        const std::vector<UnitResult>& y) {
+    REQUIRE_EQ(x.size(), units.size());
+    REQUIRE_EQ(y.size(), units.size());
+    for (size_t i = 0; i < units.size(); ++i) {
+        for (int m = 0; m < (units[i].paired ? 2 : 1); ++m) {
+            const AlnResult& a = m ? x[i].r2 : x[i].r1;
+            const AlnResult& b = m ? y[i].r2 : y[i].r1;
+            check_same(a, b);
+            CHECK(a.cigar == b.cigar);
+            CHECK_EQ(a.md, b.md);
+            CHECK_EQ(a.nm, b.nm);
+        }
+        CHECK_EQ(x[i].pair.proper, y[i].pair.proper);
+    }
+}
+
+std::vector<uint64_t> ids_of(const std::vector<ReadUnit>& units) {
+    std::vector<uint64_t> ids;
+    for (const ReadUnit& u : units) ids.push_back(u.id);
+    return ids;
+}
+
+}  // namespace
+
+TEST_CASE("align.damage_auto.pipelined_batches") {
+    // Batches submitted together (several pending: pass 1 of a batch overlaps the passes of the batch
+    // before it) give the results of align_batch one batch at a time, on 1, 2 and 4 threads: pairs
+    // pass their insert-size model on in submission order. Batches with no pairs and an empty batch in
+    // between leave it alone. cancel_pending undoes the cancelled batches' insert-size models and
+    // statistics: submitting them again gives the same results. count_statistics(false) applies to
+    // the batches submitted while it is set.
+    const SynthGenome& g = genome();
+    const LogLevel saved = log_level();
+    set_log_level(LogLevel::Warning);  // the insert-size lines of every batch
+    std::vector<std::vector<ReadUnit>> batches = split(synth_units(g, 2400, 0.15, 61, 3), 150);
+    batches.insert(batches.begin() + 4, std::vector<ReadUnit>{});
+    batches.insert(batches.begin() + 6, synth_units(g, 100, 0.15, 62));  // no pairs
+    std::vector<std::vector<uint64_t>> want_ids;
+    for (const auto& b : batches) want_ids.push_back(ids_of(b));
+    std::vector<std::vector<UnitResult>> want;
+    EngineStats want_stats;
+    InsertSizeEstimate want_isize;
+    {
+        Engine e(g.prefix, constant_options(0.3, 1));
+        for (const auto& b : batches) {
+            want.emplace_back();
+            e.align_batch(b, want.back());
+        }
+        want_stats = e.stats();
+        want_isize = e.last_insert_size();
+    }
+    CHECK(want_stats.isize_batches > 10);
+    CHECK(want_stats.isize_failed < want_stats.isize_batches);
+    for (const int threads : {1, 2, 4}) {
+        Engine e(g.prefix, constant_options(0.3, threads));
+        // Up to 5 pending, the oldest collected before the next is submitted.
+        std::vector<ReadUnit> units;
+        std::vector<UnitResult> results;
+        size_t collected = 0;
+        for (size_t k = 0; k <= batches.size(); ++k) {
+            if (e.pending() == 5 || (k == batches.size() && e.pending() > 0)) {
+                while (e.pending() > (k == batches.size() ? 0 : 4)) {
+                    e.collect(units, results);
+                    CHECK(ids_of(units) == want_ids[collected]);
+                    check_same_results(units, results, want[collected]);
+                    batches[collected] = std::move(units);
+                    ++collected;
+                }
+            }
+            if (k < batches.size()) {
+                std::vector<ReadUnit> b = std::move(batches[k]);
+                e.submit(b);
+                CHECK(b.empty());
+            }
+        }
+        CHECK_EQ(collected, batches.size());
+        const EngineStats s = e.stats();
+        CHECK_EQ(s.reads, want_stats.reads);
+        CHECK_EQ(s.mapped, want_stats.mapped);
+        CHECK_EQ(s.pairs, want_stats.pairs);
+        CHECK_EQ(s.proper, want_stats.proper);
+        CHECK_EQ(s.moved, want_stats.moved);
+        CHECK_EQ(s.isize_batches, want_stats.isize_batches);
+        CHECK_EQ(s.isize_failed, want_stats.isize_failed);
+        CHECK_EQ(s.verified, want_stats.verified);
+        CHECK_EQ(e.last_insert_size().model.avg, want_isize.model.avg);
+        CHECK_THROWS_AS(e.collect(units, results), std::logic_error);
+
+        // Cancelled: batches 3.. are given up after batch 2 was collected, then submitted again.
+        Engine c(g.prefix, constant_options(0.3, threads));
+        for (size_t k = 0; k < 3; ++k) {
+            std::vector<ReadUnit> b = std::move(batches[k]);
+            c.submit(b);
+            c.collect(batches[k], results);
+            check_same_results(batches[k], results, want[k]);
+        }
+        const EngineStats before = c.stats();
+        for (size_t k = 3; k < 8; ++k) c.submit(batches[k]);
+        if (threads == 2) {  // the later ones not counted: no difference in the results
+            c.count_statistics(false);
+            c.submit(batches[8]);
+            c.count_statistics(true);
+        }
+        CHECK_THROWS_AS(c.restart_with_damage(0.3), std::logic_error);
+        CHECK_THROWS_AS(c.align_batch(batches[9], results), std::logic_error);
+        c.cancel_pending();
+        for (size_t k = 3; k < (threads == 2 ? 9 : 8); ++k) {
+            c.collect(batches[k], results);
+            CHECK(ids_of(batches[k]) == want_ids[k]);
+        }
+        CHECK_EQ(c.pending(), size_t{0});
+        CHECK_EQ(c.stats().reads, before.reads);
+        CHECK_EQ(c.stats().isize_batches, before.isize_batches);
+        for (size_t k = 3; k < batches.size(); ++k) {
+            if (threads == 2 && k == 8) c.count_statistics(false);
+            c.submit(batches[k]);
+            if (threads == 2 && k == 8) c.count_statistics(true);
+        }
+        for (size_t k = 3; k < batches.size(); ++k) {
+            c.collect(batches[k], results);
+            check_same_results(batches[k], results, want[k]);
+        }
+        if (threads != 2) {
+            CHECK_EQ(c.stats().reads, want_stats.reads);
+            CHECK_EQ(c.stats().pairs, want_stats.pairs);
+            CHECK_EQ(c.stats().isize_batches, want_stats.isize_batches);
+        } else {
+            CHECK(c.stats().reads < want_stats.reads);  // batch 8 not counted
+        }
+        CHECK_EQ(c.last_insert_size().model.avg, want_isize.model.avg);
+    }
+    set_log_level(saved);
+}
+
+TEST_CASE("align.damage_auto.speculative_sub_chunks") {
+    // With more than one thread the estimation aligns the sub-chunks that follow the one it needs
+    // speculatively (Engine::speculative_batches), and cancels those an iteration did not need: the
+    // estimate, its iterations, the kept results and the buffered units are those of one thread
+    // (no speculation), for any batch size; with pairs (aligned on their own in a reusable
+    // iteration), without (the converged iteration reused), and with a coarse first iteration.
+    const SynthGenome& g = genome();
+    const LogLevel saved = log_level();
+    set_log_level(LogLevel::Warning);
+    struct Case {
+        size_t pair_every;  // 0: no pairs
+        int64_t first_reads;
+        DamageAutoOptions::Model model;
+    };
+    const DamageParams curve{0.3, 0.35, 0.01};
+    for (const Case& cs : {Case{0, 0, DamageAutoOptions::Model::Positional}, Case{4, -1, DamageAutoOptions::Model::Positional},
+                           Case{0, -1, DamageAutoOptions::Model::Constant}, Case{5, 0, DamageAutoOptions::Model::Constant}}) {
+        DamageAutoOptions o;
+        o.enabled = true;
+        o.model = cs.model;
+        o.min_reads = 700;
+        o.first_reads = cs.first_reads;
+        o.chunk_units = 50;
+        // Merged reads with positional damage, or (with pairs) the constant rate 0.12: the positional
+        // fit then takes many iterations (each cancels the sub-chunks it did not need).
+        const auto make_units = [&] {
+            return o.positional() && cs.pair_every == 0 ? synth_positional_units(g, 4000, curve, 71)
+                                                        : synth_units(g, 4000, 0.12, 71, cs.pair_every);
+        };
+        const std::vector<ReadUnit> all = make_units();
+        DamageEstimate base;
+        std::vector<std::vector<ReadUnit>> base_buffered;
+        for (const auto& [threads, batch] : {std::pair<int, size_t>{1, 1000}, {4, 1000}, {2, 333}}) {
+            std::vector<std::vector<ReadUnit>> src = split(make_units(), batch);
+            size_t next = 0;
+            AlnOptions opt = constant_options(0.3, threads);
+            if (o.positional()) {
+                opt.damage_decay = 0.1;
+                opt.damage_floor = 0.1;
+            }
+            Engine e(g.prefix, opt);
+            std::vector<std::vector<ReadUnit>> buffered;
+            const DamageEstimate d = estimate_damage(
+                e, o,
+                [&](std::vector<ReadUnit>& b) {
+                    if (next == src.size()) return false;
+                    b = std::move(src[next++]);
+                    return true;
+                },
+                buffered);
+            CHECK_EQ(e.pending(), size_t{0});
+            CHECK(!d.fallback);
+            CHECK(d.iterations.size() >= 2);
+            if (threads == 1) {
+                base = d;
+                base_buffered = std::move(buffered);
+                CHECK_EQ(e.speculative_batches(), size_t{0});
+                if (cs.pair_every == 0) CHECK(!d.reuse.empty());
+                continue;
+            }
+            CHECK(e.speculative_batches() > 0);
+            CHECK(d.params == base.params);
+            CHECK_EQ(d.converged, base.converged);
+            CHECK_EQ(d.set_units, base.set_units);
+            CHECK_EQ(d.units_aligned, base.units_aligned);
+            REQUIRE_EQ(d.iterations.size(), base.iterations.size());
+            for (size_t i = 0; i < d.iterations.size(); ++i) {
+                CHECK(d.iterations[i].aligned_at == base.iterations[i].aligned_at);
+                CHECK(d.iterations[i].estimate == base.iterations[i].estimate);
+                CHECK_EQ(d.iterations[i].units, base.iterations[i].units);
+                CHECK_EQ(d.iterations[i].counts.reads, base.iterations[i].counts.reads);
+                CHECK_EQ(d.iterations[i].counts.events, base.iterations[i].counts.events);
+                CHECK_EQ(d.iterations[i].counts.sites, base.iterations[i].counts.sites);
+                CHECK_EQ(d.iterations[i].coarse, base.iterations[i].coarse);
+            }
+            CHECK_EQ(d.reuse_from, base.reuse_from);
+            CHECK(d.reuse_skip == base.reuse_skip);
+            REQUIRE_EQ(d.reuse.size(), base.reuse.size());
+            for (size_t i = 0; i < d.reuse.size(); ++i) {
+                if (d.reuse_skip[i]) continue;
+                check_same(d.reuse[i].r1, base.reuse[i].r1);
+                CHECK(d.reuse[i].r1.cigar == base.reuse[i].r1.cigar);
+            }
+            // Every buffered unit is back in place, intact.
+            std::vector<const ReadUnit*> x, y;
+            for (const auto& b : buffered)
+                for (const ReadUnit& u : b) x.push_back(&u);
+            for (const auto& b : base_buffered)
+                for (const ReadUnit& u : b) y.push_back(&u);
+            const size_t n = std::min(x.size(), y.size());  // the batches pulled may differ at the end
+            CHECK(n >= d.set_units);
+            for (size_t i = 0; i < n; ++i) {
+                CHECK_EQ(x[i]->id, y[i]->id);
+                CHECK_EQ(x[i]->r1.seq, y[i]->r1.seq);
+                CHECK_EQ(x[i]->r2.seq, y[i]->r2.seq);
+                CHECK_EQ(x[i]->r1.name, all[x[i]->id].r1.name);
+            }
+        }
+    }
+    set_log_level(saved);
+}

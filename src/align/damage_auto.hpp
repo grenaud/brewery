@@ -99,6 +99,15 @@
 // those of the reused units; the caller restarts the aligner keeping them
 // (Aligner::restart_with_damage(..., keep_statistics)). The statistics of the earlier iterations
 // are dropped, as before.
+//
+// Speculation (DESIGN §8). The sub-chunks go through the aligner's pipeline (Aligner::submit); with
+// Aligner::speculative_batches() > 0 (the engine with more than one thread) the sub-chunks that would
+// follow in the same iteration are submitted ahead, so that the threads need not wait for the
+// slowest read of a sub-chunk. They are those the loop would take next (within the units pulled
+// already during the first pass), aligned at the iteration's parameters after the sub-chunks before
+// them, so their results are those the loop would get; when the iteration ends, the ones it did not
+// need are cancelled (Aligner::cancel_pending) and their units put back before the restart. Nothing
+// the estimate or the output depends on changes.
 #pragma once
 
 #include "align/aligner.hpp"

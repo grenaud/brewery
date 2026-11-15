@@ -20,6 +20,8 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <exception>
 #include <mutex>
 #include <thread>
@@ -300,13 +302,57 @@ struct Engine::Impl {
         std::vector<uint64_t> rows;  ///< the candidate rows of a row-mode hit
         uint64_t batch_rows[kLocateBatch], batch_pos[kLocateBatch];  ///< one locate batch (on_hit)
         EngineStats stats;
+        /// The cancel flag of the job whose chunk the Worker runs: once set, on_hit stops the
+        /// search, so that a cancelled slow read does not hold up the pool (its result is dropped).
+        const std::atomic<bool>* cancelled = nullptr;
+    };
+
+    /// The pair state that batches leave to the next ones: the last insert-size estimate, the model
+    /// in use (that batch's, else the last one inferred) and the last one inferred.
+    struct PairState {
+        InsertSizeEstimate last;
+        InsertSizeModel model;
+        InsertSizeModel prev;
+    };
+
+    /// A batch in the worker pool (submit / align_batch until collected). Its passes: 1 aligns every
+    /// read single-end (the mates of paired units keep their window loci in `mates`); 2 infers the
+    /// batch's insert-size model, in submission order (Impl::infer_in_order); 3 pairs every paired
+    /// unit with that model. A pass is cut into chunks of kUnitsPerChunk units (pairs in pass 3).
+    /// Guarded by Impl::mutex, except what the chunks write: their own results and mates.
+    struct Job {
+        const std::vector<ReadUnit>* units = nullptr;  ///< &owned (submit) or the caller's (align_batch)
+        std::vector<ReadUnit> owned;
+        std::vector<UnitResult> results;
+        std::vector<size_t> paired;    ///< the paired units, in order
+        std::vector<uint32_t> slot;    ///< each paired unit's index in `paired`
+        std::vector<MateState> mates;  ///< the two mates of paired[p] at 2p, 2p + 1
+        InsertSizeModel isize;         ///< pass 3's model (set by pass 2)
+        PairState before;              ///< the pair state before pass 2 (cancel_pending restores it)
+        bool inferred = false;         ///< pass 2 has run
+        int pass = 1;                  ///< 1, 2 (waiting for the batches before it), 3, or 0: done
+        size_t n_chunks = 0;           ///< of the current pass
+        size_t next_chunk = 0;         ///< the next chunk to hand out
+        size_t chunks_done = 0;
+        bool count_stats = true;       ///< Engine::count_statistics at submission
+        std::atomic<bool> cancelled{false};  ///< read by the chunks between units
+        EngineStats stats;             ///< of its chunks; added to `totals` when collected
+        std::exception_ptr error;      ///< the first exception of its chunks
     };
 
     Impl(const std::string& prefix, const AlnOptions& o);
+    ~Impl();
 
     Worker& worker(size_t i);
-    template <class Fn>
-    void parallel_chunks(size_t n_items, Fn&& fn);
+    // The worker pool (DESIGN §8; the comment of Engine::submit).
+    std::unique_ptr<Job> new_job(const std::vector<ReadUnit>* units);
+    void enqueue(std::unique_ptr<Job> job);
+    std::unique_ptr<Job> take_front();
+    void pool_thread(size_t t);
+    void run_chunk(Worker& w, Job& job, int pass, size_t c);
+    void end_pass(Job& job);
+    void infer_in_order();
+    void cancel(Job& job);
     void align_read(Worker& w, const Read& read, AlnResult& out, MateState* mate = nullptr);
     DamageRule damage_rule(const Worker& w, int len, int full_len, DamageEnds ends) const;
     void on_hit(Worker& w, const RyHit& h, int len, int max_diff, int ry_max_diff, const DamageRule& damage,
@@ -318,8 +364,8 @@ struct Engine::Impl {
     void report(Worker& w, int len, int full_len, int max_diff, int ry_max_diff, const DamageRule& damage,
                 const SearchControl& ctl,
                 AlnResult& out, MateState* mate);
-    void infer_insert_size_of_batch(size_t n_pairs);
-    void pair_unit(Worker& w, const ReadUnit& u, MateState* m, UnitResult& res);
+    void infer_insert_size_of_batch(Job& job);
+    void pair_unit(Worker& w, const ReadUnit& u, MateState* m, const InsertSizeModel& isize, UnitResult& res);
     void sampe_xa(const MateState& m, const MateState& mate, int full_len, AlnResult& out) const;
     void moved_alignment(Worker& w, const MateState& m, const std::vector<uint8_t>& fwd, const std::vector<uint8_t>& rc,
                          AlnResult& out);
@@ -339,13 +385,19 @@ struct Engine::Impl {
     DnaText text;
     std::vector<int8_t> sw_matrix;    ///< mate rescue scores (damage-aware unless --bwa-compat)
     std::vector<std::unique_ptr<Worker>> workers;
-    // Pair pass state: the mates of the current batch's paired units, and the insert-size
-    // model in use (this batch's, else the last one inferred).
-    std::vector<MateState> mates;
-    InsertSizeEstimate isize_last;
-    InsertSizeModel isize;
-    InsertSizeModel isize_prev;
+    PairState pairs;          ///< after the last batch whose insert-size model was inferred
     bool count_stats = true;  ///< Engine::count_statistics
+    EngineStats totals;       ///< of the collected batches that count (Engine::stats)
+
+    // The worker pool: pool thread t uses workers[t]; started on the first batch.
+    mutable std::mutex mutex;
+    std::condition_variable work_cv;   ///< a chunk to take, or stopping
+    std::condition_variable done_cv;   ///< a job is done
+    std::deque<std::unique_ptr<Job>> jobs;  ///< pending, in submission order
+    bool stopping = false;
+    uint64_t busy_ns = 0;  ///< thread time in chunks (log_summary)
+    std::chrono::steady_clock::time_point first_submit, last_collect;
+    std::vector<std::thread> threads;  ///< last: joined by ~Impl before the rest goes
 };
 
 namespace {
@@ -468,33 +520,177 @@ Engine::Impl::Worker& Engine::Impl::worker(size_t i) {
     return *workers[i];
 }
 
-template <class Fn>
-void Engine::Impl::parallel_chunks(size_t n_items, Fn&& fn) {
-    const size_t n_chunks = (n_items + kUnitsPerChunk - 1) / kUnitsPerChunk;
-    const size_t n_threads = std::max<size_t>(1, std::min(static_cast<size_t>(opt.n_threads), n_chunks));
-    for (size_t t = 0; t < n_threads; ++t) worker(t);
+// ---------------------------------------------------------------------------------------
+// The worker pool (DESIGN §8)
+// ---------------------------------------------------------------------------------------
+//
+// The pending batches are Jobs in submission order. A pool thread takes the first chunk not yet
+// handed out of the oldest job that has one, runs it unlocked, and counts it done under the lock;
+// so the threads go on with the next batches while the slowest reads of a batch finish, instead
+// of waiting for them at the end of every batch. The thread that ends a pass moves the job on
+// (end_pass). The results do not depend on which thread aligns which unit, nor on when
+// (estimate_damage's file comment): every read starts from a reset Worker and an RNG seeded from
+// its name. The one state that batches pass on is the pair state (the insert-size model of the
+// last batch that had one), so pass 2 runs strictly in submission order (infer_in_order), and pass
+// 3 of a batch reads its own copy of its model while pass 2 of the next batch may change the pair
+// state.
 
-    std::atomic<size_t> next_chunk{0};
-    std::exception_ptr error;
-    std::mutex error_mutex;
-    const auto run = [&](Worker& w) {
-        try {
-            for (size_t c; (c = next_chunk.fetch_add(1)) < n_chunks;) {
-                const size_t end = std::min(n_items, (c + 1) * kUnitsPerChunk);
-                for (size_t i = c * kUnitsPerChunk; i < end; ++i) fn(w, i);
-            }
-        } catch (...) {
-            const std::lock_guard<std::mutex> lock(error_mutex);
-            if (!error) error = std::current_exception();
-            next_chunk = n_chunks;  // the other threads stop at their next chunk
-        }
-    };
-    std::vector<std::thread> threads;
-    threads.reserve(n_threads - 1);
-    for (size_t t = 1; t < n_threads; ++t) threads.emplace_back(run, std::ref(*workers[t]));
-    run(*workers[0]);
+Engine::Impl::~Impl() {
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        stopping = true;
+        for (const auto& j : jobs) cancel(*j);
+    }
+    work_cv.notify_all();
     for (std::thread& t : threads) t.join();
-    if (error) std::rethrow_exception(error);
+}
+
+std::unique_ptr<Engine::Impl::Job> Engine::Impl::new_job(const std::vector<ReadUnit>* units) {
+    auto job = std::make_unique<Job>();
+    job->units = units;
+    job->count_stats = count_stats;
+    job->results.assign(units->size(), UnitResult{});
+    for (size_t i = 0; i < units->size(); ++i)
+        if ((*units)[i].paired) job->paired.push_back(i);
+    if (!job->paired.empty()) {
+        job->slot.assign(units->size(), UINT32_MAX);
+        for (size_t p = 0; p < job->paired.size(); ++p) job->slot[job->paired[p]] = static_cast<uint32_t>(p);
+        job->mates.resize(2 * job->paired.size());
+    }
+    job->n_chunks = (units->size() + kUnitsPerChunk - 1) / kUnitsPerChunk;
+    return job;
+}
+
+void Engine::Impl::enqueue(std::unique_ptr<Job> job) {
+    if (threads.empty()) {  // the first batch: start the pool
+        const size_t n_threads = static_cast<size_t>(std::max(1, opt.n_threads));
+        for (size_t t = 0; t < n_threads; ++t) worker(t);
+        first_submit = std::chrono::steady_clock::now();
+        threads.reserve(n_threads);
+        for (size_t t = 0; t < n_threads; ++t) threads.emplace_back(&Impl::pool_thread, this, t);
+    }
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        jobs.push_back(std::move(job));
+        if (jobs.back()->n_chunks == 0) end_pass(*jobs.back());  // an empty batch
+    }
+    work_cv.notify_all();
+}
+
+std::unique_ptr<Engine::Impl::Job> Engine::Impl::take_front() {
+    std::unique_lock<std::mutex> lock(mutex);
+    if (jobs.empty()) throw std::logic_error("Engine: no batch to collect");
+    done_cv.wait(lock, [&] { return jobs.front()->pass == 0; });
+    std::unique_ptr<Job> job = std::move(jobs.front());
+    jobs.pop_front();
+    last_collect = std::chrono::steady_clock::now();
+    lock.unlock();
+    if (job->error) std::rethrow_exception(job->error);
+    if (job->count_stats && !job->cancelled) totals += job->stats;
+    return job;
+}
+
+void Engine::Impl::pool_thread(size_t t) {
+    Worker& w = *workers[t];
+    std::unique_lock<std::mutex> lock(mutex);
+    for (;;) {
+        Job* job = nullptr;
+        work_cv.wait(lock, [&] {
+            if (stopping) return true;
+            for (const auto& j : jobs)
+                if ((j->pass == 1 || j->pass == 3) && j->next_chunk < j->n_chunks) {
+                    job = j.get();
+                    return true;
+                }
+            return false;
+        });
+        if (stopping) return;
+        const int pass = job->pass;
+        const size_t c = job->next_chunk++;
+        lock.unlock();
+        const auto t0 = std::chrono::steady_clock::now();
+        const EngineStats kept = std::exchange(w.stats, EngineStats{});  // align_read's, if any
+        std::exception_ptr error;
+        try {
+            run_chunk(w, *job, pass, c);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0);
+        lock.lock();
+        busy_ns += static_cast<uint64_t>(ns.count());
+        job->stats += w.stats;  // the chunk's statistics
+        w.stats = kept;
+        ++job->chunks_done;
+        if (error && !job->error) {
+            job->error = error;
+            cancel(*job);  // the other chunks of the job stop; ends it if this was the last one running
+        } else if (job->pass != 0 && job->chunks_done == job->n_chunks) {
+            end_pass(*job);
+        }
+    }
+}
+
+void Engine::Impl::run_chunk(Worker& w, Job& job, int pass, size_t c) {
+    const std::vector<ReadUnit>& units = *job.units;
+    const size_t n = pass == 1 ? units.size() : job.paired.size();
+    const size_t end = std::min(n, (c + 1) * kUnitsPerChunk);
+    w.cancelled = &job.cancelled;
+    struct Reset {
+        Worker& w;
+        ~Reset() { w.cancelled = nullptr; }
+    } reset{w};
+    for (size_t i = c * kUnitsPerChunk; i < end && !job.cancelled.load(std::memory_order_relaxed); ++i) {
+        if (pass == 1) {
+            const ReadUnit& u = units[i];
+            MateState* m = u.paired ? &job.mates[2 * job.slot[i]] : nullptr;
+            align_read(w, u.r1, job.results[i].r1, m);
+            if (u.paired) align_read(w, u.r2, job.results[i].r2, m + 1);
+        } else {
+            const size_t k = job.paired[i];
+            pair_unit(w, units[k], &job.mates[2 * i], job.isize, job.results[k]);
+        }
+    }
+}
+
+// Under the lock: every chunk of the job's pass is done.
+void Engine::Impl::end_pass(Job& job) {
+    if (job.pass == 1 && !job.cancelled && !job.paired.empty()) {
+        job.pass = 2;
+        infer_in_order();
+    } else {
+        job.pass = 0;
+    }
+    if (job.pass == 0) done_cv.notify_all();
+}
+
+// Under the lock: pass 2 of the jobs waiting for it, in submission order. A job still in pass 1
+// with pairs holds up the jobs after it; jobs without pairs, cancelled jobs and finished ones
+// leave the pair state alone (as align_batch on a batch without pairs did).
+void Engine::Impl::infer_in_order() {
+    for (const auto& j : jobs) {
+        if (j->pass == 0 || j->cancelled || j->paired.empty() || j->inferred) continue;
+        if (j->pass == 1) break;
+        j->before = pairs;
+        infer_insert_size_of_batch(*j);
+        j->inferred = true;
+        j->pass = 3;
+        j->n_chunks = (j->paired.size() + kUnitsPerChunk - 1) / kUnitsPerChunk;
+        j->next_chunk = j->chunks_done = 0;
+        work_cv.notify_all();
+    }
+}
+
+// Under the lock: no more chunks of the job are handed out; it is done once those running end (a
+// read being aligned stops at its next candidate hit, Worker::cancelled).
+void Engine::Impl::cancel(Job& job) {
+    job.cancelled = true;
+    if (job.pass == 0) return;
+    job.n_chunks = job.next_chunk;
+    if (job.pass == 2 || job.chunks_done == job.n_chunks) {
+        job.pass = 0;
+        done_cv.notify_all();
+    }
 }
 
 void Engine::Impl::align_read(Worker& w, const Read& read, AlnResult& out, MateState* mate) {
@@ -632,6 +828,10 @@ DamageRule Engine::Impl::damage_rule(const Worker& w, int len, int full_len, Dam
 void Engine::Impl::on_hit(Worker& w, const RyHit& h, int len, int max_diff, int ry_max_diff, const DamageRule& damage,
                           SearchControl& ctl) {
     const bool gapped = h.n_gapo > 0;
+    if (w.cancelled && w.cancelled->load(std::memory_order_relaxed)) {
+        ctl.stop = true;
+        return;
+    }
     if (early_stop && outcome_settled(w, h.score, max_diff, ctl)) return;
     if (h.located) {  // found in the search's text mode: one occurrence, position known
         ++w.n_verified;
@@ -681,6 +881,10 @@ void Engine::Impl::on_hit(Worker& w, const RyHit& h, int len, int max_diff, int 
         }
         w.n_verified += nb;
         if (early_stop && outcome_settled(w, h.score, max_diff, ctl)) return;
+        if (w.cancelled && w.cancelled->load(std::memory_order_relaxed)) {
+            ctl.stop = true;
+            return;
+        }
     }
 }
 
@@ -946,29 +1150,33 @@ void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, int ry
 // Pairs (bwa sampe, pairing.hpp)
 // ---------------------------------------------------------------------------------------
 
-void Engine::Impl::infer_insert_size_of_batch(size_t n_pairs) {
+// Pass 2 of a batch (under the pool's lock, in submission order): its insert-size model, from the
+// pair state the batches before it left, into job.isize; counted in the job's statistics.
+void Engine::Impl::infer_insert_size_of_batch(Job& job) {
+    const size_t n_pairs = job.paired.size();
     std::vector<PairSample> samples(n_pairs);
     for (size_t i = 0; i < n_pairs; ++i) {
         PairSample& s = samples[i];
         for (int j = 0; j < 2; ++j) {
-            const PairEnd& e = mates[2 * i + static_cast<size_t>(j)].end;
+            const PairEnd& e = job.mates[2 * i + static_cast<size_t>(j)].end;
             s.pos[j] = e.fpos;
             s.len[j] = e.len;
             s.mapq[j] = e.mapped() ? e.mapq : 0;
         }
     }
-    isize_last = infer_insert_size(samples, opt.ap_prior, ref.l_pac());
-    isize = isize_last.model;
-    const InsertSizeEstimate& e = isize_last;
+    InsertSizeModel& isize = pairs.model;
+    pairs.last = infer_insert_size(samples, opt.ap_prior, ref.l_pac());
+    isize = pairs.last.model;
+    const InsertSizeEstimate& e = pairs.last;
     if (e.ok) {
         log_info("insert size of %zu pairs: (25, 50, 75) percentiles (%d, %d, %d); %.3f +/- %.3f from %d pairs "
                  "in [%lld, %lld]; maximum insert %lld (%.2f sigma)",
                  n_pairs, e.p25, e.p50, e.p75, isize.avg, isize.std, e.n_used, static_cast<long long>(isize.low),
                  static_cast<long long>(isize.high), static_cast<long long>(isize.high_bayesian), e.sigma);
-        isize_prev = isize;
+        pairs.prev = isize;
     } else {
         // as bwa: keep the previous batch's model, if there is one
-        if (isize.avg < 0.0 && isize_prev.avg > 0.0) isize = isize_prev;
+        if (isize.avg < 0.0 && pairs.prev.avg > 0.0) isize = pairs.prev;
         log_info("insert size of %zu pairs: cannot infer it (%s, %d pairs with both MAPQs >= 20)%s", n_pairs,
                  e.failure.c_str(), e.n_good,
                  isize.avg > 0.0 ? "; using the previous batch's" : "; pairs bounded by --max-insert, no mate rescue");
@@ -977,6 +1185,9 @@ void Engine::Impl::infer_insert_size_of_batch(size_t n_pairs) {
         isize.low = isize.high = 0;
         isize.avg = isize.std = -1.0;
     }
+    job.isize = isize;
+    ++job.stats.isize_batches;
+    job.stats.isize_failed += !e.ok;
 }
 
 // XA of a mate as sampe chooses it (bwape.c:369-388): an end of an unpaired pair whose mate is
@@ -1075,7 +1286,7 @@ void Engine::Impl::rescue_alignment(Worker& w, const SwAln& sw, int32_t tid, boo
 
 // pairing() + XA (bwa_cal_pac_pos_pe), then the mate rescue (bwa_paired_sw) of one pair; finally
 // the SAM fields of the ends that pairing or the rescue changed, MAPQ, SM and AM.
-void Engine::Impl::pair_unit(Worker& w, const ReadUnit& u, MateState* m, UnitResult& res) {
+void Engine::Impl::pair_unit(Worker& w, const ReadUnit& u, MateState* m, const InsertSizeModel& isize, UnitResult& res) {
     ++w.stats.pairs;
     PairEnd e[2] = {m[0].end, m[1].end};
     const int se_hit[2] = {e[0].hit, e[1].hit};
@@ -1174,50 +1385,58 @@ void Engine::count_statistics(bool on) { impl_->count_stats = on; }
 
 void Engine::align_batch(const std::vector<ReadUnit>& units, std::vector<UnitResult>& results) {
     Impl& im = *impl_;
-    if (!im.count_stats) {
-        // The workers' statistics as they were (workers created on the way start from zero).
-        std::vector<EngineStats> saved;
-        for (const auto& w : im.workers) saved.push_back(w->stats);
-        im.count_stats = true;
-        try {
-            align_batch(units, results);
-        } catch (...) {
-            im.count_stats = false;
-            throw;
-        }
-        im.count_stats = false;
-        for (size_t i = 0; i < im.workers.size(); ++i) im.workers[i]->stats = i < saved.size() ? saved[i] : EngineStats{};
-        return;
-    }
-    results.assign(units.size(), UnitResult{});
-    // Pass 1: every read single-end; the mates of paired units keep their window loci.
-    std::vector<size_t> paired;
-    for (size_t i = 0; i < units.size(); ++i)
-        if (units[i].paired) paired.push_back(i);
-    std::vector<uint32_t> slot(units.size(), UINT32_MAX);
-    for (size_t p = 0; p < paired.size(); ++p) slot[paired[p]] = static_cast<uint32_t>(p);
-    if (im.mates.size() < 2 * paired.size()) im.mates.resize(2 * paired.size());
-    im.parallel_chunks(units.size(), [&](Impl::Worker& w, size_t i) {
-        const ReadUnit& u = units[i];
-        MateState* m = u.paired ? &im.mates[2 * slot[i]] : nullptr;
-        im.align_read(w, u.r1, results[i].r1, m);
-        if (u.paired) im.align_read(w, u.r2, results[i].r2, m + 1);
-    });
-    if (paired.empty()) return;
-    // Pass 2: the batch's insert-size model. Pass 3: pairing and mate rescue.
-    ++im.workers[0]->stats.isize_batches;
-    im.infer_insert_size_of_batch(paired.size());
-    im.workers[0]->stats.isize_failed += !im.isize_last.ok;
-    im.parallel_chunks(paired.size(), [&](Impl::Worker& w, size_t p) {
-        im.pair_unit(w, units[paired[p]], &im.mates[2 * p], results[paired[p]]);
-    });
+    if (pending() != 0) throw std::logic_error("Engine::align_batch: a submitted batch is pending");
+    im.enqueue(im.new_job(&units));
+    results = std::move(im.take_front()->results);
 }
 
-InsertSizeEstimate Engine::last_insert_size() const { return impl_->isize_last; }
+void Engine::submit(std::vector<ReadUnit>& units) {
+    Impl& im = *impl_;
+    std::vector<ReadUnit> owned = std::move(units);
+    units.clear();
+    std::unique_ptr<Impl::Job> job = im.new_job(&owned);
+    job->owned = std::move(owned);  // the vector's buffer moves with it: job->units stays valid
+    job->units = &job->owned;
+    im.enqueue(std::move(job));
+}
+
+void Engine::collect(std::vector<ReadUnit>& units, std::vector<UnitResult>& results) {
+    std::unique_ptr<Impl::Job> job = impl_->take_front();
+    units = std::move(job->owned);
+    results = std::move(job->results);
+}
+
+size_t Engine::pending() const {
+    const std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->jobs.size();
+}
+
+void Engine::cancel_pending() {
+    Impl& im = *impl_;
+    {
+        const std::lock_guard<std::mutex> lock(im.mutex);
+        // The pair state as before the first of them inferred its model (the later ones inferred
+        // theirs after it, in submission order).
+        bool restored = false;
+        for (const auto& j : im.jobs) {
+            if (j->cancelled) continue;
+            if (j->inferred && !restored) {
+                im.pairs = j->before;
+                restored = true;
+            }
+            im.cancel(*j);
+        }
+    }
+    im.work_cv.notify_all();
+}
+
+size_t Engine::speculative_batches() const { return impl_->opt.n_threads > 1 ? kSpeculativeBatches : 0; }
+
+InsertSizeEstimate Engine::last_insert_size() const { return impl_->pairs.last; }
 
 EngineStats Engine::stats() const {
-    EngineStats total;
-    for (const auto& w : impl_->workers) total += w->stats;
+    EngineStats total = impl_->totals;
+    for (const auto& w : impl_->workers) total += w->stats;  // align_read's
     return total;
 }
 
@@ -1272,10 +1491,20 @@ void Engine::log_summary() const {
         log_info("mate rescue: %llu of %llu singletons mated (MAPQ >= 17), %llu of %llu discordant pairs fixed",
                  ull(s.sw_singletons_mated), ull(s.sw_singletons), ull(s.sw_discordant_fixed), ull(s.sw_discordant));
     }
+    // The pool's utilisation: thread time in chunks (cancelled work included) over its threads' wall
+    // time from the first batch submitted to the last collected (the time its threads could work).
+    const Impl& im = *impl_;
+    if (!im.threads.empty() && im.last_collect > im.first_submit) {
+        const double wall = std::chrono::duration<double>(im.last_collect - im.first_submit).count();
+        const double n = static_cast<double>(im.threads.size());
+        log_info("worker threads: %zu, busy %.1f%% of the %.2f s from the first batch to the last", im.threads.size(),
+                 100.0 * 1e-9 * static_cast<double>(im.busy_ns) / (n * wall), wall);
+    }
 }
 
 void Engine::restart_with_damage(double delta_end, double decay, double floor, bool keep_statistics) {
     Impl& im = *impl_;
+    if (pending() != 0) throw std::logic_error("Engine::restart_with_damage: a submitted batch is pending");
     if (im.opt.bwa_compat) fail("--damage auto cannot be combined with --bwa-compat");
     if (!(delta_end >= 0.0 && delta_end < 1.0)) fail("damage rate %g is not in [0, 1)", delta_end);
     if (!(decay >= 0.0 && decay <= 1.0)) fail("damage decay %g is not in [0, 1]", decay);
@@ -1292,15 +1521,33 @@ void Engine::restart_with_damage(double delta_end, double decay, double floor, b
     im.sw_matrix = rescue_score_matrix(static_cast<int>(std::lround(3.0 * im.scoring.s_dmg / std::max(1, im.scoring.s_mm))));
     // The search parameters do not depend on the damage model (search_params), so the workers'
     // searchers stay valid; their statistics (unless kept) and the pair state start over.
-    if (!keep_statistics)
+    if (!keep_statistics) {
+        im.totals = EngineStats{};
         for (auto& w : im.workers) w->stats = EngineStats{};
-    im.isize_last = InsertSizeEstimate{};
-    im.isize = InsertSizeModel{};
-    im.isize_prev = InsertSizeModel{};
+    }
+    im.pairs = Impl::PairState{};
 }
 
 void Aligner::restart_with_damage(double, double, double, bool) {
     throw std::logic_error("this aligner cannot change its damage model");
+}
+
+void Aligner::submit(std::vector<ReadUnit>& units) {
+    std::vector<UnitResult> results;
+    align_batch(units, results);
+    done_.emplace_back(std::move(units), std::move(results));
+    units.clear();
+}
+
+void Aligner::collect(std::vector<ReadUnit>& units, std::vector<UnitResult>& results) {
+    if (done_.empty()) throw std::logic_error("Aligner::collect: no batch to collect");
+    units = std::move(done_.front().first);
+    results = std::move(done_.front().second);
+    done_.pop_front();
+}
+
+void Aligner::cancel_pending() {
+    if (!done_.empty()) throw std::logic_error("Aligner::cancel_pending: the batches are aligned already");
 }
 
 std::unique_ptr<Aligner> make_aligner(const std::string& prefix, const AlnOptions& opt) {
