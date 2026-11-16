@@ -648,6 +648,36 @@ The I/O contracts (ReadSource, AlignmentWriter, AlnResult, AlnOptions) are speci
 The driver reads batches of read units and aligns them in a worker pool, with per-thread search state
 and no locks on the index. Output is written in input order.
 
+**Pipelined batches (2026-11-15).** The per-read cost is extremely heavy-tailed on hg38 (a real tooth:
+median 0.5 ms, p99.99 36 s, single reads up to 40 min: near-homopolymers in RY space and Alu-like
+repeats with 10^5-10^7 candidate rows), so a barrier at the end of every batch left the other threads
+idle behind one read (6 threads: 56% utilisation with `--damage 0.3`, 78% with the estimate). The
+batches are therefore pipelined (`Aligner::submit` / `collect`, `Engine`'s worker pool):
+* The engine keeps `-t` pool threads for the whole run. Every submitted batch is a job cut into chunks of
+  64 units; a thread takes the next chunk of the *oldest* job that has one, so threads move on to the
+  next batches while a straggler finishes, and earlier batches still finish first.
+* The driver keeps at most 3 batches in flight (`kBatchesInFlight` in `aln_cmd.cpp`): it collects the
+  oldest, writes it in input order, then reads and submits the next, while the pool works on the others.
+  Reading and writing (about 0.4 s per 262,144-unit batch each) overlap the alignment.
+* Pairs keep bwa sampe's per-batch semantics: pass 1 (both mates single-end) is chunked like single
+  reads; pass 2 (the batch's insert-size model, which falls back to the previous batch's) runs strictly
+  in submission order, on the thread that ends the batch's pass 1; pass 3 (pairing, rescue) uses the
+  model copied into its job, so the next batch's pass 2 cannot change it underneath.
+* `--damage auto` aligns its 4,096-unit estimation sub-chunks through the same pipeline and, with more
+  than one thread, submits up to 16 of the sub-chunks that would follow in the same iteration
+  speculatively (not beyond where the units in flight should complete the iteration, at the observed
+  rate of informative reads, with a 25% margin). When an iteration ends, the sub-chunks it did not need
+  are cancelled (`Aligner::cancel_pending`: threads stop at their next unit, the cancelled batches'
+  insert-size models and statistics are undone) and their units put back. The estimate is computed
+  from the same sub-chunks, in the same order, as before.
+* Determinism is unchanged: a read's result depends only on the read, the options and the damage
+  parameters (reset Worker state, RNG seeded from the read name), and pairs on the batches before
+  theirs, in order. The output equals the unpipelined code byte for byte for any `-t` and batch size
+  (`cli.threads`, `unit.damage_auto` pipelined_batches / speculative_sub_chunks); the log's
+  `worker threads:` line reports the pool's utilisation.
+* Single reads that take many minutes remain the limit: once the window of 3 batches is drained, the
+  threads wait for the oldest. The cure for those is a lower per-read cost (STATUS §6.13).
+
 ## 9. Correctness strategy
 
 1. **Unit tests per module:** rank/LF/locate against naive computations on random RY texts; SA-IS
