@@ -901,6 +901,59 @@ Simulated (q25 correct / wrong / contaminant FP; CPU s summed over the sets):
   fallback for small inputs stays permissive and robust; its cost is a few more contaminant reads on
   small, weakly damaged inputs (chr1 vi_none: 135 against 80 at 0.002).
 
+### 6.13 Pipelined batches and a per-read work budget (`--max-work`, 2026-11-15)
+
+On a real tooth on hg38 (the paper's V7T, ENA ERR1777565, 4M reads, 6 threads) BreWeRY used 3.4 of 6 cores
+with the fixed model and 5.2 with the estimate. Per-read timing of the first 524,288 reads (2 threads,
+`--adna`; branch batch-diag, not merged) showed why: the cost per read is extremely heavy-tailed (fixed
+model: median 0.5 ms, p99.99 36 s, single reads up to 40 min), and every batch ended with a barrier
+behind its slowest read. Reading and writing between batches cost under 0.1%.
+
+**Pipelined batches** (c69dff2, DESIGN §8): a pool of `-t` threads for the run, up to 3 batches in
+flight, threads take chunks of the oldest unfinished batch; `--damage auto` aligns up to 16 estimation
+sub-chunks ahead and cancels the unneeded ones. The records are byte-identical to the previous binary
+(78 configurations of the test inputs; `cli.threads`). M2_T, 2 threads: busy 100.0% of the run.
+
+**Where the time goes.** On V7T, reads over 10 s are 0.02% (fixed) to 0.05% (estimate) of the reads and
+take about 75% of the CPU time. They are near-homopolymers in RY (at least 95% purines or pyrimidines;
+about half of the fixed model's time) and copies of repeats that differ mostly by transitions (Alu-like):
+10^5 to 10^7 RY candidates each, and for the costly ones most candidates need the gapped DP of the damage
+rule (b) (the Pareto label passes), up to 2 ms per candidate. The same read can take 40x longer with the
+fixed floor (0.1) than with the estimate's (0.027), whose positional pre-checks reject more windows.
+
+**The work budget.** Each read counts its verification work in units of one candidate row: rows verified
+(locate and ungapped comparison) count 1, the DP passes count their cells / 640 and the rule (b) labels
+(a positional label: its tail vector) / 128. The weights are a least-squares fit of per-read time on
+4,209 V7T reads (the slow ones over-sampled; fixed model and the V7T estimate as a fixed model):
+2.2 / 1.7 us per row, 3.1 / 2.8 ns per cell and 15 / 14 ns per label; the fit predicts the time of the
+reads over 1 s within -30%/+40% (10th-90th percentile). One unit is about 1.5-2 us. A read that exceeds
+`--max-work` units stops its search and is reported at its best locus so far with MAPQ 0 and XT:A:R (no
+XA; a mate is too repetitive for sampe's pairing), or unmapped if it has none. The count comes from the
+thread's DP work space, not from a clock: the records do not depend on `-t` or the batch size
+(`cli.threads`: `--max-work 20`, 135 of 5,000 reads capped, every changed record MAPQ 0).
+`BREWERY_WORK_DIAG=1` prints one line per read (name, length, ns, search ns, rows, cells, labels,
+entries, MAPQ, loci, early stop) for such calibrations.
+
+Choice of the default on development data only (default estimated model, 2 threads; an uncapped run with
+the per-read work, the caps applied offline: a capped read loses its MAPQ, its time is scaled by
+cap / work). hg38 step sets (100,000 molecules, endogenous and decoy reads; q25 correct of the
+endogenous reads; no budget changed the wrong or contaminant reads except as noted) and M2_T (500,000
+reads; reads mapped at MAPQ >= 25):
+
+| budget (units) | vi_none CPU / q25 correct | vi_dhigh | vi_extreme | M2_T CPU / q25 mapped |
+|---|---|---|---|---|
+| none | 1.00 / 36,272 | 1.00 / 35,242 | 1.00 / 34,498 | 1.00 / 167,093 |
+| 2^20 | 0.854 / -40 | 0.822 / -33 | 0.670 / -32 (wrong -4) | 0.728 / -129 |
+| 2^21 | 0.913 / -28 | 0.879 / -23 | 0.736 / -22 (wrong -3) | 0.791 / -104 |
+| **2^22** | **0.967 / -6** | **0.937 / -3** | **0.824 / -2 (wrong -3)** | **0.874 / -31** |
+| 2^23 | 0.993 / 0 | 0.968 / 0 | 0.909 / -1 (wrong -1) | 0.942 / -4 |
+
+The reads a small budget loses are not only repeats: at 2^20 most are ordinary short human reads with
+MAPQ 37 whose RY sequence has millions of candidates (0.5-9 s each). **Decision: `--max-work 4194304`
+(2^22) by default**: at most 0.02% of the q25 reads change, and the tail that makes a real library slow
+is bounded (V7T, per-read times of the diagnosis: capping every read at about 10 s cuts the CPU time 2-3x).
+`--max-work 0` gives the previous records. Off with `--bwa-compat`.
+
 ## 7. Known gaps and open decisions
 
 * **`--damage auto-const` (§6.11; `--damage auto` at the time).** The constant rate at the library mean loses damaged reads against the

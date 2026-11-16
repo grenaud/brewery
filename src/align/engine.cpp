@@ -20,6 +20,8 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
+#include <cstdio>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -182,6 +184,8 @@ EngineStats& EngineStats::operator+=(const EngineStats& o) {
     aborted += o.aborted;
     sampled += o.sampled;
     early_stops += o.early_stops;
+    capped += o.capped;
+    capped_mapped += o.capped_mapped;
     window_queries += o.window_queries;
     verified += o.verified;
     popped += o.popped;
@@ -294,6 +298,8 @@ struct Engine::Impl {
         size_t next_settle_check = 0;  ///< n_loci at which outcome_settled() next counts the window
         uint64_t n_verified = 0;   ///< candidate rows verified for the current read
         bool sampled = false;
+        VerifyWork work0;          ///< thread_verify_work() when the current read started
+        bool capped = false;       ///< the current read ran out of --max-work
         Rng rng;
         std::vector<uint32_t> best, window, xa;
         std::vector<double> n_by_delta;  ///< report(): window loci by score difference (positional MAPQ cap)
@@ -359,6 +365,7 @@ struct Engine::Impl {
                 SearchControl& ctl);
     void add_alignment(Worker& w, int len, double weight, const VerifySource& src, SearchControl& ctl);
     bool outcome_settled(Worker& w, int ry_score, int max_diff, SearchControl& ctl);
+    bool out_of_work(Worker& w, SearchControl& ctl);
     int window_score(Worker& w, Locus& l, int len, int max_diff, int ry_max_diff, const DamageRule& damage,
                      int max_score, int max_n_diff);
     void report(Worker& w, int len, int full_len, int max_diff, int ry_max_diff, const DamageRule& damage,
@@ -382,6 +389,7 @@ struct Engine::Impl {
     DamageModel damage_model;  ///< positional model (DESIGN §5.6), or constant (--damage-decay 0)
     bool text_mode;
     bool early_stop;  ///< AlnOptions::early_stop where it applies
+    int64_t max_work;  ///< AlnOptions::max_work where it applies (not with --bwa-compat); 0: none
     DnaText text;
     std::vector<int8_t> sw_matrix;    ///< mate rescue scores (damage-aware unless --bwa-compat)
     std::vector<std::unique_ptr<Worker>> workers;
@@ -474,7 +482,8 @@ Engine::Impl::Impl(const std::string& prefix, const AlnOptions& o)
       text_mode(o.gape_mode && (o.text_mode == TextMode::On ||
                                 (o.text_mode == TextMode::Auto &&
                                  (o.bwa_compat || index.sa_interval() <= kTextModeMaxSaInterval)))),
-      early_stop(o.early_stop && !o.bwa_compat && !o.non_stop) {
+      early_stop(o.early_stop && !o.bwa_compat && !o.non_stop),
+      max_work(o.bwa_compat ? 0 : o.max_work) {
     if (index.seq_len() != static_cast<uint64_t>(2 * ref.l_pac()))
         fail("'%s.rybwt' does not belong to '%s.pac' (%llu RY symbols for %lld bases; rebuild the index)",
              prefix.c_str(), prefix.c_str(), static_cast<unsigned long long>(index.seq_len()),
@@ -486,6 +495,7 @@ Engine::Impl::Impl(const std::string& prefix, const AlnOptions& o)
     if (opt.max_gapo < 0 || opt.max_gape < 0 || opt.max_gapo + opt.max_gape > 255)
         fail("-o and -e must be non-negative, with -o + -e at most 255");
     if (opt.max_verify < 0) fail("--max-verify must be 0 (no limit) or positive");
+    if (opt.max_work < 0) fail("--max-work must be 0 (no limit) or positive");
     if (opt.hi_rows < 0) fail("--hi-rows must be at least 0");
     if (!(opt.damage_decay >= 0.0 && opt.damage_decay <= 1.0) || !(opt.damage_floor >= 0.0 && opt.damage_floor < 1.0))
         fail("--damage-decay must be in [0, 1] and --damage-floor in [0, 1)");
@@ -734,6 +744,8 @@ void Engine::Impl::align_read(Worker& w, const Read& read, AlnResult& out, MateS
     w.stopped_early = false;
     w.next_settle_check = 0;
     w.sampled = false;
+    w.capped = false;
+    w.work0 = thread_verify_work();
     w.rng = Rng(read_seed(read));
     // The molecule ends the read covers (DESIGN §5.6): merged, trimmed and plain single-end reads
     // both, mates and lone mates only their own 5' end.
@@ -776,7 +788,18 @@ void Engine::Impl::align_read(Worker& w, const Read& read, AlnResult& out, MateS
     w.stats.too_many_n += ss.end == SearchEnd::TooManyN;
     w.stats.sampled += w.sampled;
     w.stats.early_stops += w.stopped_early;
+    w.stats.capped += w.capped;
+    w.stats.capped_mapped += w.capped && w.n_loci > 0;
     if (w.n_loci > 0) report(w, len, full_len, max_diff, ry_max_diff, damage, ctl, out, mate);
+    static const bool kWorkDiag = std::getenv("BREWERY_WORK_DIAG") != nullptr;
+    if (kWorkDiag) {
+        const VerifyWork now = thread_verify_work();
+        std::fprintf(stderr, "WORK\t%s\t%d\t%llu\t%llu\t%llu\t%llu\t%llu\t%llu\t%d\t%d\t%d\n", read.name.c_str(), len,
+                     static_cast<unsigned long long>(ns(Clock::now() - t0)), static_cast<unsigned long long>(total_ns - hit_ns),
+                     static_cast<unsigned long long>(w.n_verified), static_cast<unsigned long long>(now.cells - w.work0.cells),
+                     static_cast<unsigned long long>(now.labels - w.work0.labels), static_cast<unsigned long long>(ss.popped),
+                     w.n_loci > 0 ? static_cast<int>(out.mapq) : -1, static_cast<int>(w.n_loci), static_cast<int>(w.stopped_early));
+    }
 }
 
 // The read's rule (b) test (DamageRule, docs/CALIBRATION.md §2): d <= d_max(m) and the --dmg-*
@@ -821,6 +844,21 @@ DamageRule Engine::Impl::damage_rule(const Worker& w, int len, int full_len, Dam
     return r;
 }
 
+// --max-work (AlnOptions::max_work): true, and ctl.stop set, once the read's verification work
+// (rows verified, plus the gapped DP's cells and labels since the read started) exceeds the
+// budget. Counted from the thread's DP work space, so the same for any -t and batch size.
+bool Engine::Impl::out_of_work(Worker& w, SearchControl& ctl) {
+    if (max_work <= 0) return false;
+    if (w.capped) return true;
+    const VerifyWork now = thread_verify_work();
+    const uint64_t work = w.n_verified + (now.cells - w.work0.cells) / AlnOptions::kWorkCellsPerUnit +
+                          (now.labels - w.work0.labels) / AlnOptions::kWorkLabelsPerUnit;
+    if (work <= static_cast<uint64_t>(max_work)) return false;
+    w.capped = true;
+    ctl.stop = true;
+    return true;
+}
+
 // Locates and verifies the rows of one RY hit (in row mode only its candidate rows). Beyond
 // opt.max_verify (> 0) verified rows per read, a hit's rows are sampled systematically (a random
 // offset, then evenly spaced rows: the SA order of the rows is unrelated to their positions)
@@ -833,6 +871,7 @@ void Engine::Impl::on_hit(Worker& w, const RyHit& h, int len, int max_diff, int 
         return;
     }
     if (early_stop && outcome_settled(w, h.score, max_diff, ctl)) return;
+    if (out_of_work(w, ctl)) return;
     if (h.located) {  // found in the search's text mode: one occurrence, position known
         ++w.n_verified;
         if (verifier.verify(w.read.data(), w.packed, len, h.pos, h.n_ins, h.n_del, gapped, max_diff, ry_max_diff, damage,
@@ -881,6 +920,7 @@ void Engine::Impl::on_hit(Worker& w, const RyHit& h, int len, int max_diff, int 
         }
         w.n_verified += nb;
         if (early_stop && outcome_settled(w, h.score, max_diff, ctl)) return;
+        if (out_of_work(w, ctl)) return;
         if (w.cancelled && w.cancelled->load(std::memory_order_relaxed)) {
             ctl.stop = true;
             return;
@@ -1040,7 +1080,8 @@ void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, int ry
             c1w += l.weight;
             w.best.push_back(i);
         } else if (opt.non_stop || l.in_window(max_score, max_n_diff) ||
-                   window_score(w, l, len, max_diff, ry_max_diff, damage, max_score, max_n_diff) != INT_MAX) {
+                   // A read out of --max-work gets MAPQ 0: no further DP for the window count.
+                   (!w.capped && window_score(w, l, len, max_diff, ry_max_diff, damage, max_score, max_n_diff) != INT_MAX)) {
             c2w += l.weight;
             w.window.push_back(i);
         }
@@ -1067,6 +1108,11 @@ void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, int ry
     // the mismatches that count against D are the non-damage ones (ORACLE.md §2.8).
     const auto counted_mm = [&](const DnaAln& x) { return opt.bwa_compat ? x.diffs.mismatches() : x.diffs.n_mm_other; };
     out.mapq = static_cast<uint8_t>(approx_mapq(c1, c2, counted_mm(a), max_diff));
+    // Out of --max-work: the loci not verified may include better ones or many more copies.
+    if (w.capped) {
+        out.mapq = 0;
+        out.xt = xt_of(a.n_ambiguous, 'R');
+    }
     if (damage_model.positional() && c1 == 1 && c2 > 0 && out.mapq > 0) {
         std::vector<double>& n_by_delta = w.n_by_delta;
         n_by_delta.assign(static_cast<size_t>(scoring.s_mm) + 1, 0.0);
@@ -1100,8 +1146,8 @@ void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, int ry
     // The reported hits (bwa's .sai occurrences) by score, then position: XA order, and the
     // order in which sampe meets hits at the same position.
     const int64_t n_occ = static_cast<int64_t>(c1) + c2;
-    const bool want_xa = opt.max_xa_hits > 0 && n_occ <= static_cast<int64_t>(opt.max_xa_hits) + 1;
-    const bool want_hits = mate && n_occ <= opt.max_pair_occ;
+    const bool want_xa = !w.capped && opt.max_xa_hits > 0 && n_occ <= static_cast<int64_t>(opt.max_xa_hits) + 1;
+    const bool want_hits = !w.capped && mate && n_occ <= opt.max_pair_occ;
     if (want_xa || want_hits) {
         w.xa.assign(w.best.begin(), w.best.end());
         if (!top2b) w.xa.insert(w.xa.end(), w.window.begin(), w.window.end());
@@ -1125,7 +1171,7 @@ void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, int ry
     if (!mate) return;
 
     PairEnd& e = mate->end;
-    e.type = c1 > 1 ? EndType::Repeat : EndType::Unique;
+    e.type = c1 > 1 || w.capped ? EndType::Repeat : EndType::Unique;
     e.fpos = static_cast<uint64_t>(a.aln_pos);
     e.tid = a.tid;
     e.reverse = a.reverse;
@@ -1133,7 +1179,8 @@ void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, int ry
     e.n_gapo = a.diffs.n_gapo;
     e.n_gape = a.diffs.n_gape;
     e.mapq = e.seq = out.mapq;
-    mate->n_occ = n_occ;
+    // A capped mate counts as too repetitive for sampe's pairing (no hit list).
+    mate->n_occ = w.capped ? std::max<int64_t>(n_occ, static_cast<int64_t>(opt.max_pair_occ) + 1) : n_occ;
     mate->ref_shift = a.aln_len - len;
     if (!want_hits) return;
     for (const uint32_t i : w.xa) {
@@ -1482,6 +1529,10 @@ void Engine::log_summary() const {
         log_info("%llu reads stopped verifying once their MAPQ was settled at 0 (X0/X1 are lower bounds; "
                  "--full-counts verifies every candidate)",
                  ull(s.early_stops));
+    if (s.capped)
+        log_info("%llu reads ran out of --max-work (%lld units): %llu reported at their best locus so far with MAPQ 0, "
+                 "%llu unmapped",
+                 ull(s.capped), static_cast<long long>(impl_->max_work), ull(s.capped_mapped), ull(s.capped - s.capped_mapped));
     if (s.sampled)
         log_info("%llu reads had more than %d candidate positions (--max-verify): sampled, X0/X1 estimated",
                  ull(s.sampled), impl_->opt.max_verify);

@@ -126,6 +126,18 @@ struct AlnOptions {
     /// hit (an RY-repetitive read such as (TC)n has thousands of RY-identical loci of which
     /// one matches in DNA), so the default verifies every candidate.
     int max_verify = 0;
+    /// --max-work: a per-read budget on verification work, in units of about one candidate row
+    /// (locate plus an ungapped comparison): each verified row counts 1, the gapped DP passes
+    /// count their cells (kWorkCellsPerUnit) and rule (b) labels (kWorkLabelsPerUnit). A read
+    /// that runs out stops its search and is reported at its best locus so far with MAPQ 0
+    /// (X0/X1: the loci verified so far; no XA). The cost per read is heavy-tailed: a few reads
+    /// in 10,000 (near-homopolymers in RY, i.e. almost all purines or all pyrimidines, and
+    /// repeat copies that differ mostly by transitions) have 10^5-10^7 candidates that need the
+    /// gapped DP, and take most of the CPU time. Deterministic (counts, not time). 0: no limit.
+    static constexpr int64_t kWorkCellsPerUnit = 640;
+    static constexpr int64_t kWorkLabelsPerUnit = 128;
+    static constexpr int64_t kDefaultMaxWork = int64_t{1} << 22;  // 4,194,304 (STATUS §6.13)
+    int64_t max_work = kDefaultMaxWork;
     /// --full-counts clears it. The lossless early stop (docs/STEPS.md Step 3, fast_search.md §4.5):
     /// a read stops verifying candidates once its MAPQ is settled at 0 and nothing printed besides
     /// X0/X1 can change: the unverified candidates' RY score (a lower bound on their DNA score)

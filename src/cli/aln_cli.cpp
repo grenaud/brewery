@@ -31,6 +31,7 @@ enum LongOnly : int {
     kOptCramRef,
     kOptBatchSize,
     kOptMaxVerify,
+    kOptMaxWork,
     kOptXaHitsDisc,
     kOptApPrior,
     kOptNoMateSw,
@@ -95,6 +96,7 @@ const option kLongOpts[] = {
     {"cram-ref", required_argument, nullptr, kOptCramRef},
     {"batch-size", required_argument, nullptr, kOptBatchSize},
     {"max-verify", required_argument, nullptr, kOptMaxVerify},
+    {"max-work", required_argument, nullptr, kOptMaxWork},
     {"text-mode", required_argument, nullptr, kOptTextMode},
     {"hi-rows", required_argument, nullptr, kOptHiRows},
     {"ry-err", required_argument, nullptr, kOptRyErr},
@@ -311,6 +313,10 @@ std::string aln_usage() {
         "                        each further hit is sampled, X0/X1 are estimates and the best\n"
         "                        hit can be missed; the rows sampled depend on the order of\n"
         "                        equal-score hits, so on --search and --text-mode [%d]\n"
+        "  --max-work INT        verification work per read, in candidate rows (gapped DP\n"
+        "                        cells and damage-rule labels converted); a read beyond it\n"
+        "                        stops and is reported at its best locus so far, MAPQ 0;\n"
+        "                        0 = no limit; off with --bwa-compat [%lld]\n"
         "  --full-counts         verify every candidate: exact X0/X1 on repeats; by default a\n"
         "                        read stops verifying once its MAPQ is settled at 0 with no XA\n"
         "                        to print (X0/X1 then count the hits verified so far; same\n"
@@ -360,7 +366,7 @@ std::string aln_usage() {
         static_cast<unsigned long long>(DamageAutoOptions::kMinReadsConstant),
         static_cast<unsigned long long>(DamageAutoOptions::kFirstDivisor),
         static_cast<unsigned long long>(DamageAutoOptions::kMinFirstReads), da.min_mapq,
-        da.rule == DamageAutoOptions::Rule::A ? "a" : "ab", AlnOptions::kDefaultRyErr, d.max_verify, d.hi_rows, c.batch_size);
+        da.rule == DamageAutoOptions::Rule::A ? "a" : "ab", AlnOptions::kDefaultRyErr, d.max_verify, static_cast<long long>(d.max_work), d.hi_rows, c.batch_size);
 }
 
 AlnCommandLine parse_aln_command_line(int argc, char** argv) {
@@ -491,6 +497,7 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
                 break;
             case kOptSsLibrary: a.ss_library = true; break;
             case kOptMaxVerify: a.max_verify = parse_int(optarg, c, 0); break;
+            case kOptMaxWork: a.max_work = parse_long(optarg, c, 0, LONG_MAX); break;
             case kOptFullCounts: a.early_stop = false; break;
             case kOptTextMode:
                 if (std::strcmp(optarg, "auto") == 0) a.text_mode = TextMode::Auto;

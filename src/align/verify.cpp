@@ -202,6 +202,11 @@ bool verify_candidate(const Reference& ref, const VerifyParams& p, int pad, cons
 
 }  // namespace
 
+VerifyWork thread_verify_work() {
+    const GappedAligner& a = scratch().aligner;
+    return VerifyWork{a.work_cells(), a.work_labels()};
+}
+
 void PackedRead::assign(const uint8_t* read, int n) {
     len = n;
     const size_t n_words = (static_cast<size_t>(n) + 31) / 32;

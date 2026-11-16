@@ -202,6 +202,13 @@ public:
     /// bound on the RY differences (ry_diffs) of every admissible alignment in GAPE mode.
     int min_ry_differences(const GappedProblem& pb);
 
+    /// Work counters of this aligner (never reset; callers take differences): DP cells filled
+    /// (score and counting passes, every layer and state) and labels created by the rule (b)
+    /// passes (a positional label counts its tail vector, k_cap + 1 values). Deterministic for a
+    /// given problem, so a per-read budget on them does not depend on timing or threads.
+    uint64_t work_cells() const;
+    uint64_t work_labels() const;
+
 private:
     int min_unit_differences(const GappedProblem& pb, int mode);
     struct Impl;

@@ -249,6 +249,7 @@ struct GappedAligner::Impl {
     // fill()
     const GappedProblem* pb = nullptr;
     int len = 0, tlen = 0, d_lo = 0, nd = 0, nl = 0;
+    uint64_t n_cells = 0, n_labels = 0;  ///< work counters (GappedAligner::work_cells / work_labels)
     int32_t cost[4] = {};  // per dp_class
     int32_t s_gapo = 0, s_gape = 0;
     /// Positional damage costs in this fill (GappedProblem::damage): row_dmg[a] is the cost of a
@@ -438,6 +439,7 @@ bool GappedAligner::Impl::prepare(const GappedProblem& p, const GapRules& rules)
 bool GappedAligner::Impl::fill(const GappedProblem& p, const GapRules& rules, int32_t c_dmg, int32_t c_ts,
                                int32_t c_tv, int32_t c_gapo, int32_t c_gape, bool positional) {
     if (!prepare(p, rules)) return false;
+    n_cells += 3 * static_cast<uint64_t>(len + 1) * static_cast<uint64_t>(nl) * static_cast<uint64_t>(nd);
     pos_dmg = positional && p.damage && p.damage->model && p.damage->model->positional();
     if (pos_dmg) {
         row_dmg.resize(static_cast<size_t>(len));
@@ -646,6 +648,7 @@ bool GappedAligner::Impl::has_label(size_t s, Label x) const {
 }
 
 void GappedAligner::Impl::add_labels(size_t from, int dd, int dm) {
+    n_labels += range[2 * from + 1] - range[2 * from];
     for (uint32_t q = range[2 * from]; q < range[2 * from + 1]; ++q)
         pending.push_back({static_cast<uint16_t>(labels[q].d + dd), static_cast<uint16_t>(labels[q].m + dm)});
 }
@@ -857,6 +860,7 @@ void GappedAligner::Impl::traceback_rule_b(int k_end, int l_end, Label x, const 
 void GappedAligner::Impl::add_plabels(size_t from, int st, int dd, int dm, int dc, double p_site) {
     const size_t K = static_cast<size_t>(pK);
     const uint32_t q_end = range[2 * from + 1];
+    n_labels += static_cast<uint64_t>(q_end - range[2 * from]) * (K + 1);
     for (uint32_t q = range[2 * from]; q < q_end; ++q) {
         const PLabel& x = plabels[q];
         if (x.d + dd > pK) continue;
@@ -1145,6 +1149,8 @@ void GappedAligner::Impl::traceback_pos(int k_end, int l_end, uint32_t q, const 
 
 GappedAligner::GappedAligner() : impl_(std::make_unique<Impl>()) {}
 GappedAligner::~GappedAligner() = default;
+uint64_t GappedAligner::work_cells() const { return impl_->n_cells; }
+uint64_t GappedAligner::work_labels() const { return impl_->n_labels; }
 
 // Myers (J. ACM 46:395-415, 1999) in Hyyrö's block form: bit r of block b holds the vertical
 // delta between DP rows 64b+r+1 and 64b+r of the current column. Row 0 is 0 in every column
@@ -1178,6 +1184,7 @@ int GappedAligner::min_unit_differences(const GappedProblem& pb, int mode) {
     }
     m.pv.assign(words, ~uint64_t{0});
     m.mv.assign(words, 0);
+    m.n_cells += static_cast<uint64_t>(pb.tlen) * words;
     const uint64_t last_high = uint64_t{1} << ((len - 1) & 63);
     int score = len, best = len;
     for (int j = 0; j < pb.tlen; ++j) {

@@ -42,6 +42,8 @@ struct EngineStats {
     uint64_t aborted = 0;            ///< search stopped by the -m queue limit
     uint64_t sampled = 0;            ///< more candidate rows than --max-verify: rows were sampled
     uint64_t early_stops = 0;        ///< reads whose verification stopped early (AlnOptions::early_stop)
+    uint64_t capped = 0;             ///< reads that ran out of --max-work (MAPQ 0)
+    uint64_t capped_mapped = 0;      ///< of those, reported at their best locus so far
     uint64_t verified = 0;           ///< candidate rows verified in DNA space
     uint64_t window_queries = 0;     ///< loci asked for an alignment within the window's differences
     uint64_t popped = 0;             ///< search entries expanded

@@ -141,6 +141,13 @@ struct GappedRejects {
     }
 };
 
+/// The calling thread's verification work so far (GappedAligner::work_cells / work_labels of its
+/// per-thread DP space): counters that only grow; a read's work is the difference across it.
+struct VerifyWork {
+    uint64_t cells = 0, labels = 0;
+};
+VerifyWork thread_verify_work();
+
 class Verifier {
 public:
     Verifier(const Reference& ref, const VerifyParams& p);

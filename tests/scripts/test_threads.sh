@@ -141,4 +141,31 @@ same_everywhere auto_pairs no "$G" "$TMP/pairs.fq" -- -p --damage-est-min 1500
 same_everywhere auto_const yes "$G" "$TMP/merged.fq" -- --damage auto-const --damage-est-min 1500
 pass "estimated models: the same estimate in @PG DS at every thread count and batch size"
 
+# --max-work: a small budget caps reads deterministically (same records at every thread count and
+# batch size); every record that differs from the uncapped run has MAPQ 0 there, or is unmapped.
+same_everywhere capped yes "$G" "$TMP/merged.fq" -- --damage 0.3 --max-work 20
+n_capped=$(grep -o '[0-9]* reads ran out of --max-work' "$TMP/stderr" | cut -d' ' -f1)
+[[ -n $n_capped && $n_capped -gt 0 ]] || die "capped: no read ran out of --max-work: $(cat "$TMP/stderr")"
+aln "$TMP/uncapped.sam" -t 2 --damage 0.3 --max-work 0 "$G" "$TMP/merged.fq"
+grep -q 'ran out of --max-work' "$TMP/stderr" && die "uncapped: --max-work 0 capped reads"
+cat > "$TMP/capdiff.py" <<'EOF2'
+import sys
+def recs(path):
+    return [l.rstrip("\n").split("\t") for l in open(path) if not l.startswith("@")]
+a, b = recs(sys.argv[1]), recs(sys.argv[2])
+assert len(a) == len(b) and all(x[0] == y[0] for x, y in zip(a, b)), "different read order"
+n = 0
+for x, y in zip(a, b):
+    if x != y:
+        n += 1
+        if not int(y[1]) & 4 and int(y[4]) != 0:
+            print("BAD", y[0])
+            sys.exit()
+print(n)
+EOF2
+n_diff=$("$PYTHON" -I "$TMP/capdiff.py" "$TMP/uncapped.sam" "$TMP/capped.default.t1.sam")
+[[ $n_diff != BAD* ]] || die "capped: a record that differs from the uncapped run has MAPQ > 0: $n_diff"
+[[ $n_diff -le $n_capped && $n_diff -gt 0 ]] || die "capped: $n_diff records differ, $n_capped reads capped"
+pass "--max-work 20: $n_capped of 5000 reads capped, $n_diff records changed, each to MAPQ 0 or unmapped"
+
 echo "all $N_CHECKS checks passed"
