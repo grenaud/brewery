@@ -928,7 +928,9 @@ fixed floor (0.1) than with the estimate's (0.027), whose positional pre-checks 
 2.2 / 1.7 us per row, 3.1 / 2.8 ns per cell and 15 / 14 ns per label; the fit predicts the time of the
 reads over 1 s within -30%/+40% (10th-90th percentile). One unit is about 1.5-2 us. A read that exceeds
 `--max-work` units stops its search and is reported at its best locus so far with MAPQ 0 and XT:A:R (no
-XA; a mate is too repetitive for sampe's pairing), or unmapped if it has none. The count comes from the
+XA), or unmapped if it has none. A capped mate is too repetitive for sampe's pairing, as bwa's mates with too
+many hits: a unique partner can still rescue it (SW in its window, MAPQ from the partner, XT:A:M), and the
+partner then gets no XA and no pair-adjusted MAPQ (bwape.c). The count comes from the
 thread's DP work space, not from a clock: the records do not depend on `-t` or the batch size
 (`cli.threads`: `--max-work 20`, 135 of 5,000 reads capped, every changed record MAPQ 0).
 `BREWERY_WORK_DIAG=1` prints one line per read (name, length, ns, search ns, rows, cells, labels,

@@ -20,9 +20,9 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
-#include <cstdlib>
-#include <cstdio>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <mutex>
@@ -791,6 +791,7 @@ void Engine::Impl::align_read(Worker& w, const Read& read, AlnResult& out, MateS
     w.stats.capped += w.capped;
     w.stats.capped_mapped += w.capped && w.n_loci > 0;
     if (w.n_loci > 0) report(w, len, full_len, max_diff, ry_max_diff, damage, ctl, out, mate);
+    // BREWERY_WORK_DIAG: one line per read with its time and work (calibration of --max-work, STATUS §6.13).
     static const bool kWorkDiag = std::getenv("BREWERY_WORK_DIAG") != nullptr;
     if (kWorkDiag) {
         const VerifyWork now = thread_verify_work();

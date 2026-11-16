@@ -130,7 +130,10 @@ struct AlnOptions {
     /// (locate plus an ungapped comparison): each verified row counts 1, the gapped DP passes
     /// count their cells (kWorkCellsPerUnit) and rule (b) labels (kWorkLabelsPerUnit). A read
     /// that runs out stops its search and is reported at its best locus so far with MAPQ 0
-    /// (X0/X1: the loci verified so far; no XA). The cost per read is heavy-tailed: a few reads
+    /// (X0/X1: the loci verified so far; no XA). A capped mate is too repetitive for sampe's
+    /// pairing, as bwa's mates with too many hits: a unique partner can still rescue it (SW in the
+    /// partner's window, MAPQ from the partner, XT:A:M), and the partner then gets no XA and no
+    /// pair-adjusted MAPQ. The cost per read is heavy-tailed: a few reads
     /// in 10,000 (near-homopolymers in RY, i.e. almost all purines or all pyrimidines, and
     /// repeat copies that differ mostly by transitions) have 10^5-10^7 candidates that need the
     /// gapped DP, and take most of the CPU time. Deterministic (counts, not time). 0: no limit.
