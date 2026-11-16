@@ -7,18 +7,33 @@ deamination is invisible to the backward search. Candidate hits are then verifie
 that depends on the distance from the molecule end, estimated from the input by default; all other
 substitutions are scored as ordinary mismatches.
 
-Goals:
+## Features
 
-- Find every hit that `bwa aln -n 0.01 -o 2 -l 16500` finds.
-- Also rescue highly damaged fragments.
-- Be faster than that bwa command.
+- **Damage-blind search.** The FM-index is built over the RY alphabet, so C→T and G→A deamination never
+  costs a difference in the backward search; every candidate is then verified in DNA space.
+- **Damage-aware scoring and acceptance.** Substitutions that damage can explain are scored by their
+  distance from the molecule end. A read with more differences than bwa's budget is still accepted when
+  its C→T/G→A count is plausible under the damage model. The `YD:i` tag counts the damage events.
+- **Damage model estimated from your reads.** By default the rate at the molecule ends, its decay and the
+  interior floor are fitted on the input itself (`--damage auto`), for double- and single-stranded
+  (`--ss-library`) libraries. The estimate is logged and written to `@PG`.
+- **Faster than `bwa aln` with aDNA settings.** On 524,288 reads of a real tooth (hg38, 2 threads, measured
+  2026-11-16), BreWeRY used 0.44x the CPU time of `bwa aln -n 0.01 -o 2 -l 16500` with the estimated model
+  and 0.25x with the fixed one (`--damage 0.3`).
+- **bwa-compatible.** It takes `bwa aln`'s options, with the same meanings and defaults. `--adna` sets the
+  usual aDNA settings. `--bwa-compat` reproduces `bwa aln` + `samse`/`sampe` record by record. Pairs get
+  bwa sampe's insert-size model, pairing and mate rescue.
+- **One pass, any input.** It reads BAM/SAM/CRAM/FASTQ(.gz) from a file, `-` or `/dev/fd/N` and writes
+  SAM, BAM or uncompressed BAM directly, with no `.sai` step. A single input may mix merged reads and
+  paired-end reads, as leeHom writes them. Aux tags (XI/YI/XJ/YJ, FF, RG, ZQ, ...) and the
+  QC-fail/duplicate flags are passed through, and records are written in input order.
+- **Multithreaded, deterministic.** Batches are pipelined over all threads, and the records are the same
+  for any thread count. A per-read work budget (`--max-work`) keeps a few near-homopolymer and repeat
+  reads from dominating the run time; such a read gets MAPQ 0.
 
-BreWeRY runs in a single pass: it reads BAM/SAM/CRAM/FASTQ(.gz) from a file, `-` or `/dev/fd/N` and writes
-SAM/BAM directly, with no `.sai` step. A single input BAM may mix merged reads and paired-end reads, as
-leeHom writes them. Aux tags (XI/YI/XJ/YJ, FF, RG, ZQ, ...) and the QC-fail/duplicate flags are passed
-through, and output records are written in input order.
+## Status
 
-**Status:** `brewery index`, the single-end engine and bwa sampe's paired-end logic work. On rCRS
+`brewery index`, the single-end engine and bwa sampe's paired-end logic work. On rCRS
 simulations the engine equals an exact oracle, and `--bwa-compat` reproduces `bwa aln` + `samse`/`sampe`
 record by record up to documented bwa quirks. With bwa's aDNA settings (`--adna`) BreWeRY rescues damaged
 reads bwa misses and is faster than bwa: on simulated hg38 chr1 sets it places 85.4% of the endogenous
@@ -60,6 +75,50 @@ Options:
 - `-DCMAKE_BUILD_TYPE=ASan` builds with AddressSanitizer + LeakSanitizer + UBSan.
 - `-DCMAKE_BUILD_TYPE=UBSan` builds with UBSan only.
 - `Debug` and `RelWithDebInfo` work as usual.
+
+## Quick start
+
+The repository ships a tiny dataset in `tests/data`: the human mitochondrial genome (rCRS, 16.6 kb), 160
+simulated ancient reads (merged, endogenous, NuMT and bacterial) and 122 simulated read pairs. From the
+repository root, after the build:
+
+```sh
+mkdir -p qs
+./build/brewery index -p qs/rCRS tests/data/rCRS.fa                       # well under a second
+./build/brewery aln qs/rCRS tests/data/rcrs_reads.fq.gz > qs/reads.sam    # single-end / merged reads
+samtools view -c -q 25 qs/reads.sam                                        # 114 reads at MAPQ >= 25
+./build/brewery aln -f qs/pairs.bam qs/rCRS tests/data/rcrs_pairs_r1.fq.gz tests/data/rcrs_pairs_r2.fq.gz
+samtools flagstat qs/pairs.bam                                             # 232 of 244 mates mapped
+```
+
+Such a small input has too few reads to estimate the damage model (10,000 informative reads are needed), so
+the log says so and the fixed default model (`--damage 0.3`) is used. Real libraries get the estimate.
+
+## From leeHom to an uncompressed BAM
+
+BreWeRY reads a stream and writes uncompressed BAM with `--ubam`, so read merging, alignment and sorting
+can run as one pipe, with no intermediate files.
+
+From two FASTQ files: leeHom writes FASTQ when its input is FASTQ. `-fqt` writes the merged reads and the
+pairs it could not merge as one interleaved (gzipped) FASTQ, and `-p` tells BreWeRY that mates are adjacent
+and share a name; merged reads are aligned as single reads.
+
+```sh
+leeHom --ancientdna -fq1 reads_r1.fq.gz -fq2 reads_r2.fq.gz -fqt /dev/stdout \
+  | brewery aln -p --ubam ref.fa - \
+  | samtools sort -o aligned.bam -
+```
+
+From an unaligned BAM (for example raw MPI data): `-u` makes leeHom write uncompressed BAM, which keeps the
+merged-read flags and leeHom's tags (FF, XI/YI, ...).
+
+```sh
+leeHom --ancientdna -u -o /dev/stdout raw.bam \
+  | brewery aln --ubam ref.fa - \
+  | samtools sort -o aligned.bam -
+```
+
+Drop `samtools sort` and write `-f aligned.bam --ubam` (or `> aligned.bam`) to keep the input order.
 
 ## Usage
 
@@ -155,7 +214,11 @@ Without a mode, BreWeRY uses `--fast` (`-n 0.02 -o 2 -l 16500`) with the estimat
   bwa's for the same reads. A read whose MAPQ is settled at 0 with no XA to print stops verifying candidates
   (lossless for position class, CIGAR and MAPQ; its X0/X1 then count the hits verified so far);
   `--full-counts` verifies every candidate for exact X0/X1 (implied by `--bwa-compat`). `--max-verify N` caps the candidate positions verified per read (default 0:
-  all; a cap makes X0/X1 estimates and can miss the best hit of an RY-repetitive read). `--text-mode
+  all; a cap makes X0/X1 estimates and can miss the best hit of an RY-repetitive read). `--max-work N`
+  bounds each read's verification work (default 4,194,304 units of about one candidate position; DP work
+  converted; docs/STATUS.md §6.13): a read beyond it, typically a near-homopolymer in RY or a repeat copy
+  with millions of candidates, is reported at its best locus so far with MAPQ 0 (about 0.02% of the reads
+  at MAPQ ≥ 25 on development data); `--max-work 0` removes the bound. `--text-mode
   auto|on|off` never changes results with `-l` at least the read length (seeding off, as in aDNA runs;
   with seeding, rarely, docs/HIPLANE.md §3.1); auto turns it on where it pays; it is off with `-e`. `--hi-rows T` (row mode,
   off by default) filters SA intervals of at most T rows with the index's hi-plane; it never changes
