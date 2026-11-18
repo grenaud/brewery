@@ -19,6 +19,7 @@ adjacent R1/R2 records with flags 77/141, and XI/YI/XJ/YJ index tags.
 | `rcrs_reads.oracle_compat.tsv.gz` | the same with `--bwa-compat` | same script |
 | `rcrs_reads.bwa.sam.gz` | bwa 0.7.17 `aln -n 0.01 -o 2 -l 16500` + `samse` on those reads | same script (bwa run in a temporary directory with relative names) |
 | `rcrs_pairs_r1.fq.gz`, `rcrs_pairs_r2.fq.gz` | 122 pairs for `cli.align`: 2x50 bp rCRS pairs simulated by `bench/sim_adna.py` (60-400 bp molecules, 20% *C. coli*, moderate (`hi.`) and extreme (`ex.`) damage) picked by bwa sampe class (proper, mate-rescued XT:A:M, singleton, unmapped, discordant), plus 30 synthetic `syn.` pairs cut from `rCRS.fa` (chimeras, FF/RF orientations, far inserts, mate 2 with five transversions, mate 2 with Ns) | `python3 -I tools/validate/make_pe_fixture.py` (seed 11) |
+| `rcrs_raw_r1.fq.gz`, `rcrs_raw_r2.fq.gz` | 500 raw 2x75 bp pairs for the README quick start (leeHom, then BreWeRY): 450 damaged rCRS molecules (25-200 bp, so most reads run into leeHom's default Illumina adapters; about one in ten too long to merge) and 50 random-sequence molecules (`rawX`, unmapped), 0.3% sequencing errors | `python3 -I tools/validate/make_raw_pairs_fixture.py` (seed 5) |
 | `rcrs_pairs.bwa.sam.gz` | bwa 0.7.17 `aln -n 0.01 -o 2 -l 16500` + `sampe` on those pairs (its insert-size model comes from these pairs alone) | same script (bwa run in a temporary directory with relative names) |
 
 Do not regenerate the FASTQ files from leeHom's `rawAncientDNA.f1/f2.gz`. In 20 of these 100 reads, the

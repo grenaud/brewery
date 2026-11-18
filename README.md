@@ -79,8 +79,9 @@ Options:
 ## Quick start
 
 The repository ships a tiny dataset in `tests/data`: the human mitochondrial genome (rCRS, 16.6 kb), 160
-simulated ancient reads (merged, endogenous, NuMT and bacterial) and 122 simulated read pairs. From the
-repository root, after the build:
+simulated ancient reads (merged, endogenous, NuMT and bacterial), 122 simulated read pairs, and 500 raw
+2x75 bp pairs straight off the sequencer (adapters still in the reads, not merged yet). From the repository
+root, after the build:
 
 ```sh
 mkdir -p qs
@@ -90,6 +91,22 @@ samtools view -c -q 25 qs/reads.sam                                        # 114
 ./build/brewery aln -f qs/pairs.bam qs/rCRS tests/data/rcrs_pairs_r1.fq.gz tests/data/rcrs_pairs_r2.fq.gz
 samtools flagstat qs/pairs.bam                                             # 232 of 244 mates mapped
 ```
+
+Merging with leeHom while mapping, from the raw pairs (needs [leeHom](https://github.com/grenaud/leeHom)
+and samtools in the `PATH`):
+
+```sh
+leeHom --ancientdna -fq1 tests/data/rcrs_raw_r1.fq.gz -fq2 tests/data/rcrs_raw_r2.fq.gz -fqt /dev/stdout \
+  | ./build/brewery aln -p --ubam qs/rCRS - \
+  | samtools sort -o qs/raw.bam -
+samtools view -c -q 25 qs/raw.bam                                          # 461 reads at MAPQ >= 25
+```
+
+leeHom reports `Merged (trimming) 372; Merged (overlap) 115; Kept PE/SR 13`: 487 molecules merged into one
+read each, and 13 too long for their mates to overlap, which stay pairs. All 461 reads from rCRS molecules
+map; the 52 reads from random-sequence molecules stay unmapped. The reads were simulated with
+`tools/validate/make_raw_pairs_fixture.py` (rCRS molecules of 25-200 bp with C→T/G→A damage, adapters,
+sequencing errors).
 
 Such a small input has too few reads to estimate the damage model (10,000 informative reads are needed), so
 the log says so and the fixed default model (`--damage 0.3`) is used. Real libraries get the estimate.
