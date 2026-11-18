@@ -99,7 +99,7 @@ and samtools in the `PATH`):
 leeHom --ancientdna -fq1 tests/data/rcrs_raw_r1.fq.gz -fq2 tests/data/rcrs_raw_r2.fq.gz -fqt /dev/stdout \
   | ./build/brewery aln -p --ubam qs/rCRS - \
   | samtools sort -o qs/raw.bam -
-samtools view -c -q 25 qs/raw.bam                                          # 461 reads at MAPQ >= 25
+samtools view -c -F 4 qs/raw.bam                                           # 461 reads mapped
 ```
 
 leeHom reports `Merged (trimming) 372; Merged (overlap) 115; Kept PE/SR 13`: 487 molecules merged into one
