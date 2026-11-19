@@ -257,7 +257,7 @@ design is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Acknowledgements
 
-Many of the ideas in BreWeRY came from Udo Stenzel (Max Planck Institute for Evolutionary Anthropology,
+Some of the ideas in BreWeRY came from Udo Stenzel (Max Planck Institute for Evolutionary Anthropology,
 Leipzig), for example converting the reads to BAM and trimming them while mapping.
 
 ## License
