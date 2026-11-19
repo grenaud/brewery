@@ -99,7 +99,6 @@ Merging with leeHom while mapping, from the raw pairs (needs [leeHom](https://gi
 leeHom --ancientdna -fq1 tests/data/rcrs_raw_r1.fq.gz -fq2 tests/data/rcrs_raw_r2.fq.gz -u \
   | ./build/brewery aln --ubam qs/rCRS - \
   | samtools sort -o qs/raw.bam -
-samtools view -c -F 4 qs/raw.bam                                           # 461 reads mapped
 ```
 
 leeHom reports `Merged (trimming) 372; Merged (overlap) 115; Kept PE/SR 13`: 487 molecules merged into one
@@ -255,6 +254,11 @@ Without a mode, BreWeRY uses `--fast` (`-n 0.02 -o 2 -l 16500`) with the estimat
 
 Developer documentation (layout, module contracts, tests) is in [docs/DEV.md](docs/DEV.md). The algorithm
 design is in [docs/DESIGN.md](docs/DESIGN.md).
+
+## Acknowledgements
+
+Many of the ideas in BreWeRY came from Udo Stenzel (Max Planck Institute for Evolutionary Anthropology,
+Leipzig), for example converting the reads to BAM and trimming them while mapping.
 
 ## License
 
