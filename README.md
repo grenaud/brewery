@@ -93,11 +93,11 @@ samtools flagstat qs/pairs.bam                                             # 232
 ```
 
 Merging with leeHom while mapping, from the raw pairs (needs [leeHom](https://github.com/grenaud/leeHom)
-and samtools in the `PATH`):
+1.3.1 or later and samtools in the `PATH`):
 
 ```sh
-leeHom --ancientdna -fq1 tests/data/rcrs_raw_r1.fq.gz -fq2 tests/data/rcrs_raw_r2.fq.gz -fqt /dev/stdout \
-  | ./build/brewery aln -p --ubam qs/rCRS - \
+leeHom --ancientdna -fq1 tests/data/rcrs_raw_r1.fq.gz -fq2 tests/data/rcrs_raw_r2.fq.gz -u \
+  | ./build/brewery aln --ubam qs/rCRS - \
   | samtools sort -o qs/raw.bam -
 samtools view -c -F 4 qs/raw.bam                                           # 461 reads mapped
 ```
@@ -116,15 +116,19 @@ the log says so and the fixed default model (`--damage 0.3`) is used. Real libra
 BreWeRY reads a stream and writes uncompressed BAM with `--ubam`, so read merging, alignment and sorting
 can run as one pipe, with no intermediate files.
 
-From two FASTQ files: leeHom writes FASTQ when its input is FASTQ. `-fqt` writes the merged reads and the
-pairs it could not merge as one interleaved (gzipped) FASTQ, and `-p` tells BreWeRY that mates are adjacent
-and share a name; merged reads are aligned as single reads.
+From two FASTQ files (leeHom 1.3.1 or later): `-u` makes leeHom write an uncompressed, unaligned BAM to
+standard output, with the merged reads (flag 4, FF tag) and the pairs it could not merge (flags 77/141, mates
+adjacent), which BreWeRY reads from `-`.
 
 ```sh
-leeHom --ancientdna -fq1 reads_r1.fq.gz -fq2 reads_r2.fq.gz -fqt /dev/stdout \
-  | brewery aln -p --ubam ref.fa - \
+leeHom --ancientdna -fq1 reads_r1.fq.gz -fq2 reads_r2.fq.gz -u \
+  | brewery aln --ubam ref.fa - \
   | samtools sort -o aligned.bam -
 ```
+
+With an older leeHom, which writes FASTQ when its input is FASTQ, use its interleaved FASTQ output instead:
+`leeHom --ancientdna -fq1 reads_r1.fq.gz -fq2 reads_r2.fq.gz -fqt /dev/stdout | brewery aln -p --ubam ref.fa -`
+(`-p`: mates are adjacent and share a name; merged reads are then aligned as single reads).
 
 From an unaligned BAM (for example raw MPI data): `-u` makes leeHom write uncompressed BAM, which keeps the
 merged-read flags and leeHom's tags (FF, XI/YI, ...).
