@@ -1110,10 +1110,11 @@ void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, int ry
     const auto counted_mm = [&](const DnaAln& x) { return opt.bwa_compat ? x.diffs.mismatches() : x.diffs.n_mm_other; };
     out.mapq = static_cast<uint8_t>(approx_mapq(c1, c2, counted_mm(a), max_diff));
     // bwa gives a unique hit whose mismatches use up the whole budget D MAPQ 25 (a better locus may lie
-    // just beyond the search). In damage-aware mode only the non-damage mismatches count against D, so
+    // just beyond the search). Outside --bwa-compat only the non-damage mismatches count against D, so
     // the genuine damaged reads of that class are at 37 here, and what is left at the edge of the budget
     // is mostly spurious: on development data (hg38 step sets, docs/STATUS.md 6.14) none of these reads
-    // was placed correctly (8 wrong, 1,466 bacterial). Such a hit gets MAPQ 0; --bwa-compat keeps 25.
+    // was placed correctly (8 wrong, 1,466 bacterial). Such a hit gets MAPQ 0 (so, for a mate, no rescue and no
+    // insert-size sample); --bwa-compat keeps 25.
     if (!opt.bwa_compat && c1 == 1 && counted_mm(a) == max_diff) out.mapq = 0;
     // Out of --max-work: the loci not verified may include better ones or many more copies.
     if (w.capped) {

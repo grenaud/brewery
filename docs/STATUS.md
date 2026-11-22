@@ -968,7 +968,7 @@ spurious.
 
 Development data only (hg38 step sets, 100,000 molecules, endogenous and decoy reads; default settings): the
 class held no correctly placed read (8 wrong endogenous, 1,466 decoys). **Change: in damage-aware mode such a hit
-gets MAPQ 0** (`--bwa-compat` keeps 25). Effect (MAPQ >= 25):
+gets MAPQ 0** whenever `--bwa-compat` is off (it keeps 25 and bwa's records). For pairs, such an end no longer triggers the mate rescue (MAPQ >= 17) and is left out of the insert-size estimate, as any low-MAPQ end. Effect (MAPQ >= 25):
 
 | set | endogenous correct | decoys (ccoli / ecoli / random), before -> after |
 |---|---|---|
