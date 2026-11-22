@@ -956,6 +956,29 @@ MAPQ 37 whose RY sequence has millions of candidates (0.5-9 s each). **Decision:
 is bounded (V7T, per-read times of the diagnosis: capping every read at about 10 s cuts the CPU time 2-3x).
 `--max-work 0` gives the previous records. Off with `--bwa-compat`.
 
+### 6.14 MAPQ of a unique hit that uses the whole difference budget (2026-11-21)
+
+bwa gives a unique hit whose mismatches equal the budget D MAPQ 25 (approx_mapq): a better locus may lie just
+beyond the search. BreWeRY kept the rule, counting only the non-damage mismatches against D. The calibration of
+MAPQ on the paper's GRCh38 runs (manuscript 34_bias_checks.py) showed that class to be badly over-confident in
+BreWeRY: 357 endogenous reads at MAPQ 25 over the nine datasets, 224 of them wrong, plus 456 of the 1,068
+bacterial reads at MAPQ >= 25. In bwa the class is mostly genuine damaged reads (102,526 correct, 692 wrong),
+whose damage uses the budget; BreWeRY places those at 37, so what is left at the edge of the budget is mostly
+spurious.
+
+Development data only (hg38 step sets, 100,000 molecules, endogenous and decoy reads; default settings): the
+class held no correctly placed read (8 wrong endogenous, 1,466 decoys). **Change: in damage-aware mode such a hit
+gets MAPQ 0** (`--bwa-compat` keeps 25). Effect (MAPQ >= 25):
+
+| set | endogenous correct | decoys (ccoli / ecoli / random), before -> after |
+|---|---|---|
+| vi_none | 0.7800 -> 0.7800 | 196 / 92 / 15 -> 129 / 62 / 11 |
+| vi_dhigh | 0.7578 -> 0.7578 | 745 / 402 / 112 -> 394 / 207 / 57 |
+| vi_extreme | 0.7411 -> 0.7411 | 853 / 620 / 138 -> 471 / 316 / 60 |
+
+Dev tooth M2_T: 167,062 -> 166,837 reads at MAPQ >= 25 (the 224 reads of the class), estimate 0.0769 / 0.26 /
+0.0058 -> 0.0765 / 0.26 / 0.0057.
+
 ## 7. Known gaps and open decisions
 
 * **`--damage auto-const` (§6.11; `--damage auto` at the time).** The constant rate at the library mean loses damaged reads against the
