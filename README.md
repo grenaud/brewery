@@ -17,9 +17,11 @@ substitutions are scored as ordinary mismatches.
 - **Damage model estimated from your reads.** By default the rate at the molecule ends, its decay and the
   interior floor are fitted on the input itself (`--damage auto`), for double- and single-stranded
   (`--ss-library`) libraries. The estimate is logged and written to `@PG`.
-- **Faster than `bwa aln` with aDNA settings.** On 524,288 reads of a real tooth (hg38, 2 threads, measured
-  2026-11-16), BreWeRY used 0.44x the CPU time of `bwa aln -n 0.01 -o 2 -l 16500` with the estimated model
-  and 0.25x with the fixed one (`--damage 0.3`).
+- **Faster than `bwa aln` with aDNA settings.** On 524,288 reads of a real tooth (hg38, 2 threads, idle machine,
+  measured 2026-11-23 with the paper binary), BreWeRY used 0.43x the CPU time of `bwa aln -n 0.01 -o 2 -l 16500`
+  with the estimated damage model and 0.25x with the fixed one (`--damage 0.3`), and aligned 10% more reads with
+  MAPQ >= 25. On 10 million simulated molecules per dataset it used 0.37x on human (GRCh38) and 0.14x on the giant
+  sequoia genome, placing more reads correctly with fewer wrong placements (manuscript Supplement).
 - **bwa-compatible.** It takes `bwa aln`'s options, with the same meanings and defaults. `--adna` sets the
   usual aDNA settings. `--bwa-compat` reproduces `bwa aln` + `samse`/`sampe` record by record. Pairs get
   bwa sampe's insert-size model, pairing and mate rescue.
