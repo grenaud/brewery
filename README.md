@@ -24,7 +24,8 @@ substitutions are scored as ordinary mismatches.
   sequoia genome, placing more reads correctly with fewer wrong placements (manuscript Supplement).
 - **bwa-compatible.** It takes `bwa aln`'s options, with the same meanings and defaults. `--adna` sets the
   usual aDNA settings. `--bwa-compat` reproduces `bwa aln` + `samse`/`sampe` record by record. Pairs get
-  bwa sampe's insert-size model, pairing and mate rescue.
+  bwa sampe's pairing and mate rescue; outside `--bwa-compat` the insert sizes come from merged reads and
+  pairs together (below).
 - **One pass, any input.** It reads BAM/SAM/CRAM/FASTQ(.gz) from a file, `-` or `/dev/fd/N` and writes
   SAM, BAM or uncompressed BAM directly, with no `.sai` step. A single input may mix merged reads and
   paired-end reads, as leeHom writes them. Aux tags (XI/YI/XJ/YJ, FF, RG, ZQ, ...) and the
@@ -187,6 +188,12 @@ Without a mode, BreWeRY uses `--fast` (`-n 0.02 -o 2 -l 16500`) with the estimat
   and the Smith-Waterman mate rescue (`XT:A:M`; damage-aware scores unless `--bwa-compat`). sampe's
   options are long options here: `--max-insert` (`-a`), `--max-pair-occ` (`-o`), `--ap-prior` (`-c`),
   `--xa-hits` (`-n`), `--xa-hits-disc` (`-N`), `--no-mate-sw` (`-s`), `--force-isize` (`-A`).
+- **Insert sizes** (docs/DESIGN.md §7.1): by default merged reads and pairs are samples of one empirical
+  molecule-length distribution, pooled over the batches so far. leeHom merges every molecule whose mates
+  overlap, so the pairs are its long tail: a pair is scored against the distribution conditional on the
+  molecule being longer than the longest merged read (at most the two mates' length), and is proper up
+  to sampe's Bayesian bound on that conditional distribution (`--ap-prior`), or up to its
+  `--proper-quantile`. `--bwa-compat` keeps sampe's Gaussian of each batch's pairs.
 - **Read group:** `-r '@RG\tID:..'`.
 - **Damage:** the model is positional (docs/DESIGN.md §5.6): the C→T / G→A rate is
   `--damage` at the molecule ends and decays by `--damage-decay` per base towards

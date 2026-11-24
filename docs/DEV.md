@@ -478,8 +478,12 @@ and is rethrown.
 default 262,144 units = sampe's 0x40000 reads):
 
 1. Every read single-end (steps 1-6); a mate keeps every window locus (`MateHit`) for pairing.
-2. `infer_insert_size` (bwa's `infer_isize`) over the batch's pairs; without an estimate the previous
-   batch's model is used, else pairs are bounded by `--max-insert` and nothing is rescued.
+2. With `--bwa-compat`, `infer_insert_size` (bwa's `infer_isize`) over the batch's pairs; without an
+   estimate the previous batch's model is used, else pairs are bounded by `--max-insert` and nothing is
+   rescued. Otherwise the batch's merged reads and pairs join the molecule-length pool
+   (`MoleculeLengthPool`, every batch so far) and the batch gets its `MoleculeLengthModel` (DESIGN §7.1;
+   fewer than 20 samples: the `--max-insert` fallback). A batch with merged reads but no pairs runs this
+   pass too, to add its samples.
 3. Per pair, `pair_ends` (bwa's `pairing`: FR orientation, best pair score = both scores + insert
    penalty, sampe's MAPQ rules; an end moves to its hit in the best pair), XA as sampe chooses it, then
    the mate rescue (`bwa_paired_sw`: local SW in the window the insert-size model gives, damage-aware

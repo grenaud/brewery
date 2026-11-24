@@ -543,3 +543,18 @@ TEST_CASE("cli.damage_auto_default") {
     CHECK(u.find("rate --damage-decay decays towards [fixed model: 0.1]") != std::string::npos);
     CHECK(u.find("  --damage auto         (default) estimate the positional model") != std::string::npos);
 }
+
+TEST_CASE("cli.proper_quantile") {
+    CHECK_EQ(parse({"ref", "in"}).aln.proper_quantile, 0.0);  // bwa's Bayesian bound
+    AlnCommandLine c = parse({"--proper-quantile", "0.999", "ref", "in"});
+    CHECK_EQ(c.aln.proper_quantile, 0.999);
+    CHECK(c.warnings.empty());
+    CHECK_THROWS_AS(parse({"--proper-quantile", "0", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--proper-quantile", "1", "ref", "in"}), UsageError);
+    CHECK_THROWS_AS(parse({"--proper-quantile", "x", "ref", "in"}), UsageError);
+    // --bwa-compat keeps sampe's Gaussian model: ignored, with a warning.
+    c = parse({"--bwa-compat", "--proper-quantile", "0.99", "ref", "in"});
+    CHECK_EQ(c.aln.proper_quantile, 0.0);
+    REQUIRE_EQ(c.warnings.size(), size_t{1});
+    CHECK(c.warnings[0].find("--proper-quantile ignored") != std::string::npos);
+}

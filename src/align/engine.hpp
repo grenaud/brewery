@@ -8,9 +8,11 @@
 //
 // Paired units follow bwa sampe (pairing.hpp) in three passes over a batch: both mates are
 // aligned single-end and keep their window loci; the batch's insert-size model is inferred
-// from the pairs with both MAPQs >= 20 (or the previous batch's model is kept); then each
-// pair is paired (FR, best pair score, pair MAPQ, mates moved to the best pair), gets its
-// XA, and an unpaired pair gets the Smith-Waterman mate rescue (damage-aware by default).
+// (--bwa-compat: sampe's Gaussian of the pairs with both MAPQs >= 20, or the previous batch's
+// model is kept; otherwise the molecule-length model of the merged reads and pairs of every batch
+// so far, DESIGN §7.1); then each pair is paired (FR, best pair score, pair MAPQ, mates moved to
+// the best pair), gets its XA, and an unpaired pair gets the Smith-Waterman mate rescue
+// (damage-aware by default).
 //
 // Threads (DESIGN §8): a pool of opt.n_threads threads aligns the submitted batches in chunks of 64
 // units, the oldest batch first, several batches in flight; pass 2 runs in submission order.
@@ -79,7 +81,8 @@ public:
     /// Splits the batch over opt.n_threads threads; each read is aligned deterministically
     /// (ties are broken with an RNG seeded from the read name), so the output does not depend
     /// on the number of threads. Single and merged reads do not depend on the batch either;
-    /// pairs do, through the batch's insert-size model, as in bwa sampe. Throws std::logic_error
+    /// pairs do, through the batch's insert-size model, as in bwa sampe (outside --bwa-compat
+    /// the model of the molecule lengths of this batch and the ones before it, DESIGN §7.1). Throws std::logic_error
     /// if a submitted batch is pending.
     void align_batch(const std::vector<ReadUnit>& units, std::vector<UnitResult>& results) override;
 
@@ -119,10 +122,17 @@ public:
     /// none; then the model of the batch before is used, if any); not while a batch is pending.
     InsertSizeEstimate last_insert_size() const;
 
+    /// Aligner::add_molecule_lengths (ignored with --bwa-compat).
+    void add_molecule_lengths(std::vector<int32_t> lengths) override;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+/// The molecule-length sample of an unpaired unit (DESIGN §7.1): for a merged read mapped with
+/// MAPQ >= 20, the reference span of its alignment with its soft-clipped ends; else -1.
+int64_t molecule_length_sample(const ReadUnit& unit, const UnitResult& result);
 
 /// bwa's -q trimming (bwa_trim_read, spec §3.1): the length kept for `qual` (raw Phred,
 /// capped at 93 as bwa caps BAM qualities) with threshold `trim_qual`; never below 35 bp

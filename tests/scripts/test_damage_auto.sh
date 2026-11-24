@@ -244,6 +244,29 @@ diff <(records "$TMP/mixedsmall.sam") <(records "$TMP/mixedsmall_plain.sam") > /
 diff <(engine_stats "$TMP/mixedsmall.err") <(engine_stats "$TMP/stderr") > /dev/null || die "mixed: --batch-size 300 statistics"
 pass "auto, single reads + pairs: $MX; single reads kept, pairs aligned again; records and statistics = the plain run"
 
+# 4c. The same with the unpaired reads marked merged (FF:i:3, as leeHom): their molecule lengths are
+# samples of the pairs' model (DESIGN 7.1), and those of the kept merged reads reach it without
+# aligning them again (Aligner::add_molecule_lengths): records = the plain run, also in batches.
+awk -F'\t' 'BEGIN { OFS = "\t" } /^@/ || $2 != 4 { print; next } { print $0, "FF:i:3" }' "$TMP/mixed.sam" > "$TMP/mixedm.sam"
+aln "$TMP/mixedm.sam.out" -t 1 --damage auto --damage-est-min 1500 --damage-est-first 400 "$G" "$TMP/mixedm.sam"
+cp "$TMP/stderr" "$TMP/mixedm.err"
+grep -q 'units = 0 single + 4800 merged + 1200 pairs' "$TMP/mixedm.err" || die "mixed merged: input"
+grep -q "keeping the alignments of the last iteration's [0-9]* unpaired read units" "$TMP/mixedm.err" || die "mixed merged: no reuse"
+grep -q 'molecule lengths: .* merged reads' "$TMP/mixedm.err" || die "mixed merged: no molecule-length model"
+MM=$(model_of "$TMP/mixedm.sam.out")
+# shellcheck disable=SC2086
+aln "$TMP/mixedm_plain.sam" -t 1 $MM "$G" "$TMP/mixedm.sam"
+diff <(records "$TMP/mixedm.sam.out") <(records "$TMP/mixedm_plain.sam") > /dev/null || die "mixed merged: records != $MM"
+diff <(grep 'molecule lengths' "$TMP/mixedm.err") <(grep 'molecule lengths' "$TMP/stderr") > /dev/null ||
+    die "mixed merged: molecule-length model != the plain run's"
+aln "$TMP/mixedmsmall.sam" -t 2 --batch-size 300 --damage auto --damage-est-min 1500 --damage-est-first 400 "$G" "$TMP/mixedm.sam"
+cp "$TMP/stderr" "$TMP/mixedmsmall.err"
+MMS=$(model_of "$TMP/mixedmsmall.sam")
+# shellcheck disable=SC2086
+aln "$TMP/mixedmsmall_plain.sam" -t 2 --batch-size 300 $MMS "$G" "$TMP/mixedm.sam"
+diff <(records "$TMP/mixedmsmall.sam") <(records "$TMP/mixedmsmall_plain.sam") > /dev/null || die "mixed merged: --batch-size 300 records"
+pass "auto, merged reads + pairs: $MM; merged reads kept and their lengths pooled; records = the plain run"
+
 # 5. Single-stranded library: C->T from both ends.
 aln "$TMP/posss.sam" -t 4 --ss-library --damage auto --damage-est-min 1500 "$G" "$TMP/posss.fq"
 grep -q -- '--damage auto: positional damage model (single-stranded library)' "$TMP/stderr" || die "ss log"

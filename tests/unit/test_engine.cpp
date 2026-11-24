@@ -773,13 +773,44 @@ TEST_CASE("align.engine.pairs_follow_sampe") {
     add_pair("discordant", f.chr_a.substr(400, 40), f.chr_b.substr(200, 40));
     add_pair("lone", f.chr_a.substr(800, 40), random_dna(rng, 40));
 
+    // --bwa-compat: sampe's Gaussian model of the batch's pairs.
+    {
+        AlnOptions compat = adna_options();
+        compat.bwa_compat = true;
+        Engine ec(f.prefix, compat);
+        std::vector<UnitResult> rc;
+        std::vector<ReadUnit> copy;
+        for (const ReadUnit& u : units) {
+            ReadUnit c;
+            c.id = u.id;
+            c.paired = true;
+            c.r1 = make_read(u.r1.name, u.r1.seq, u.r1.kind);
+            c.r2 = make_read(u.r2.name, u.r2.seq, u.r2.kind);
+            copy.push_back(std::move(c));
+        }
+        ec.align_batch(copy, rc);
+        const InsertSizeEstimate est = ec.last_insert_size();
+        REQUIRE(est.ok);
+        CHECK(!est.model.lengths);
+        CHECK(est.model.avg > 240 && est.model.avg < 260);
+        CHECK(est.model.std > 5 && est.model.std < 20);
+        for (size_t i = 0; i < truth.size(); ++i) CHECK(rc[i].pair.proper);
+    }
+
+    // Default: the molecule-length model of the 50 good pairs (no merged reads: no conditioning
+    // beyond the mates' own length).
     Engine e(f.prefix, adna_options());
     std::vector<UnitResult> res;
     e.align_batch(units, res);
     const InsertSizeEstimate est = e.last_insert_size();
     REQUIRE(est.ok);
-    CHECK(est.model.avg > 240 && est.model.avg < 260);
-    CHECK(est.model.std > 5 && est.model.std < 20);
+    REQUIRE(est.model.lengths);
+    const MoleculeLengthModel& ml = *est.model.lengths;
+    CHECK_EQ(ml.n_pairs(), uint64_t{50});
+    CHECK_EQ(ml.n_merged(), uint64_t{0});
+    CHECK_EQ(ml.threshold(40, 40), int64_t{40});
+    CHECK(est.p50 >= 240 && est.p50 <= 260);
+    CHECK(ml.bound(40) > 270);
     for (size_t i = 0; i < truth.size(); ++i) {
         const UnitResult& r = res[i];
         REQUIRE(r.r1.mapped && r.r2.mapped);
@@ -857,6 +888,128 @@ TEST_CASE("align.engine.pairs_follow_sampe") {
     CHECK(!e2.last_insert_size().ok);
     CHECK(!res[5].r2.mapped);
     for (size_t i = 0; i < 5; ++i) CHECK_EQ(res[i].pair.proper, truth[i].second + 40 - truth[i].first <= 200);
+}
+
+TEST_CASE("align.engine.merged_reads_and_pairs_share_one_length_model") {
+    // Merged reads of 35-60 bp and 2x40 pairs of 100-200 bp molecules from chrA's unique parts: the
+    // pairs are scored conditional on molecules longer than the longest merged read (DESIGN §7.1).
+    const Fixture& f = fixture();
+    std::mt19937 rng(1357);
+    const auto unique_at = [](size_t b, size_t e) {
+        for (const size_t r : {size_t{300}, size_t{1200}, size_t{700}, size_t{1500}})
+            if (b < r + 70 && e + 10 > r) return false;
+        return true;
+    };
+    std::vector<ReadUnit> merged, pairs;
+    std::vector<int32_t> merged_lengths;
+    std::vector<std::pair<int64_t, int64_t>> truth;
+    while (merged.size() < 150) {
+        const size_t len = 35 + std::min<size_t>(25, static_cast<size_t>(std::geometric_distribution<int>(0.12)(rng)));
+        const size_t start = rng() % (f.chr_a.size() - len);
+        if (!unique_at(start, start + len)) continue;
+        ReadUnit u;
+        u.r1 = make_read("m" + std::to_string(merged.size()), f.chr_a.substr(start, len), ReadKind::Merged);
+        merged.push_back(std::move(u));
+        merged_lengths.push_back(static_cast<int32_t>(len));
+    }
+    while (pairs.size() < 30) {
+        const size_t len = 100 + rng() % 101, start = rng() % (f.chr_a.size() - len);
+        if (!unique_at(start, start + 40) || !unique_at(start + len - 40, start + len)) continue;
+        ReadUnit u;
+        u.paired = true;
+        u.r1 = make_read("p" + std::to_string(pairs.size()), f.chr_a.substr(start, 40), ReadKind::Mate1);
+        u.r2 = make_read(u.r1.name, dna::reverse_complement_copy(f.chr_a.substr(start + len - 40, 40)), ReadKind::Mate2);
+        pairs.push_back(std::move(u));
+        truth.emplace_back(start, start + len - 40);
+    }
+    const auto copy_of = [](const std::vector<ReadUnit>& v) {
+        std::vector<ReadUnit> out;
+        for (const ReadUnit& u : v) {
+            ReadUnit c;
+            c.id = out.size();
+            c.paired = u.paired;
+            c.r1 = make_read(u.r1.name, u.r1.seq, u.r1.kind);
+            if (u.paired) c.r2 = make_read(u.r2.name, u.r2.seq, u.r2.kind);
+            out.push_back(std::move(c));
+        }
+        return out;
+    };
+    std::vector<ReadUnit> mixed = copy_of(merged);
+    for (ReadUnit& u : copy_of(pairs)) mixed.push_back(std::move(u));
+    const auto pair_results = [&](const std::vector<UnitResult>& r) {
+        return std::vector<UnitResult>(r.end() - static_cast<std::ptrdiff_t>(pairs.size()), r.end());
+    };
+    const auto same_pairs = [](const std::vector<UnitResult>& a, const std::vector<UnitResult>& b) {
+        REQUIRE_EQ(a.size(), b.size());
+        for (size_t i = 0; i < a.size(); ++i) {
+            CHECK_EQ(a[i].pair.proper, b[i].pair.proper);
+            for (int m = 0; m < 2; ++m) {
+                const AlnResult& x = m ? a[i].r2 : a[i].r1;
+                const AlnResult& y = m ? b[i].r2 : b[i].r1;
+                CHECK_EQ(x.mapped, y.mapped);
+                CHECK_EQ(x.pos, y.pos);
+                CHECK_EQ(int{x.mapq}, int{y.mapq});
+                CHECK_EQ(x.sm, y.sm);
+                CHECK_EQ(x.xt, y.xt);
+            }
+        }
+    };
+
+    Engine e(f.prefix, adna_options());
+    std::vector<UnitResult> res;
+    e.align_batch(mixed, res);
+    const InsertSizeEstimate est = e.last_insert_size();
+    REQUIRE(est.ok);
+    REQUIRE(est.model.lengths);
+    const MoleculeLengthModel& ml = *est.model.lengths;
+    CHECK_EQ(ml.n_merged(), uint64_t{150});
+    CHECK_EQ(ml.n_pairs(), uint64_t{30});
+    CHECK(ml.max_merged() >= 50 && ml.max_merged() <= 60);
+    CHECK_EQ(ml.threshold(40, 40), int64_t{ml.max_merged()} + 1);
+    const std::vector<UnitResult> mixed_pairs = pair_results(res);
+    for (size_t i = 0; i < pairs.size(); ++i) {
+        const UnitResult& r = mixed_pairs[i];
+        REQUIRE(r.r1.mapped && r.r2.mapped);
+        CHECK_EQ(r.r1.pos, truth[i].first);
+        CHECK_EQ(r.r2.pos, truth[i].second);
+        CHECK(r.pair.proper);
+    }
+    for (size_t i = 0; i < merged.size(); ++i) CHECK_EQ(molecule_length_sample(mixed[i], res[i]), int64_t{merged_lengths[i]});
+
+    // The merged reads in a batch of their own before the pairs, or only their lengths
+    // (add_molecule_lengths, as --damage auto's reused results): the same model and pairs.
+    {
+        Engine e2(f.prefix, adna_options());
+        std::vector<ReadUnit> m = copy_of(merged), p = copy_of(pairs);
+        e2.submit(m);
+        e2.submit(p);
+        std::vector<ReadUnit> back;
+        std::vector<UnitResult> r1, r2;
+        e2.collect(back, r1);
+        e2.collect(back, r2);
+        same_pairs(mixed_pairs, r2);
+        CHECK_EQ(e2.last_insert_size().model.lengths->n(), ml.n());
+    }
+    {
+        Engine e3(f.prefix, adna_options());
+        e3.add_molecule_lengths(merged_lengths);
+        std::vector<UnitResult> r;
+        e3.align_batch(copy_of(pairs), r);
+        same_pairs(mixed_pairs, r);
+        CHECK_EQ(e3.last_insert_size().model.lengths->n_merged(), uint64_t{150});
+    }
+    // --bwa-compat: merged reads are no samples of sampe's model.
+    {
+        AlnOptions compat = adna_options();
+        compat.bwa_compat = true;
+        Engine c1(f.prefix, compat), c2(f.prefix, compat);
+        std::vector<UnitResult> a, b;
+        c1.align_batch(copy_of(mixed), a);
+        c2.align_batch(copy_of(pairs), b);
+        same_pairs(pair_results(a), b);
+        CHECK(!c1.last_insert_size().model.lengths);
+        CHECK_EQ(c1.last_insert_size().n_good, c2.last_insert_size().n_good);
+    }
 }
 
 // Random reads over the fixture: damage, other transitions, transversions, a few deletions and

@@ -85,17 +85,21 @@
 // matters (-t 1 = -t 4); the verifier, the banded aligner and the pairing code keep only per-thread
 // scratch buffers (thread_local), cleared before use; the search parameters do not depend on the
 // damage model; restart_with_damage recomputes everything derived from it. The batch-dependent
-// state is that of PAIRS: the insert-size model is inferred per batch from the batch's pairs (and
-// falls back to the previous batch's), and pairing and the mate rescue use it, so a pair aligned in
-// an estimation sub-chunk may differ from the same pair in its input batch. Hence pairs are never
-// reused: only the unpaired units (single, merged, lone mates) of the iteration are, and the pairs
-// are aligned again. The units that are not reused are aligned in sub-batches of their input batch,
-// which keep all of its pairs in their order (an input batch without pairs leaves the insert-size
-// state alone), so the insert-size models, and the pairs' results, are those of the plain run.
+// state is that of PAIRS: the insert-size model is inferred per batch (--bwa-compat: from the
+// batch's pairs, falling back to the previous batch's; otherwise from the molecule lengths of the
+// merged reads and pairs of this batch and the ones before it, DESIGN §7.1), and pairing and the
+// mate rescue use it, so a pair aligned in an estimation sub-chunk may differ from the same pair in
+// its input batch. Hence pairs are never reused: only the unpaired units (single, merged, lone mates)
+// of the iteration are, and the pairs are aligned again. The units that are not reused are aligned
+// in sub-batches of their input batch, which keep all of its pairs in their order, and the molecule
+// lengths of its reused merged reads go with them (Aligner::add_molecule_lengths; an input batch
+// without pairs or merged reads leaves the insert-size state alone), so the insert-size models, and
+// the pairs' results, are those of the plain run.
 // The engine's statistics (log_summary) count every output read once: the aligner is restarted
 // before every iteration, and in an iteration that may be reused the pairs of each sub-chunk are
-// aligned on their own call with the statistics off (Aligner::count_statistics; same results, as
-// the insert-size model comes from the pairs alone), so at convergence the statistics are exactly
+// aligned on their own call after its unpaired units, with the statistics off
+// (Aligner::count_statistics; same results, as the molecule lengths of the sub-chunk's merged reads
+// are pooled before the pairs' model is built), so at convergence the statistics are exactly
 // those of the reused units; the caller restarts the aligner keeping them
 // (Aligner::restart_with_damage(..., keep_statistics)). The statistics of the earlier iterations
 // are dropped, as before.

@@ -1,6 +1,7 @@
 // `brewery aln` driver: ReadSource -> Aligner (pipelined batches) -> AlignmentWriter.
 #include "align/aligner.hpp"
 #include "align/damage_auto.hpp"
+#include "align/engine.hpp"
 #include "cli/aln_cli.hpp"
 #include "cli/commands.hpp"
 #include "io/output.hpp"
@@ -11,6 +12,9 @@
 
 #include "brewery_version.hpp"
 
+#include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <stdexcept>
@@ -209,14 +213,22 @@ int aln_main(int argc, char** argv, const std::string& command_line) {
         h.from_buffer = true;
         if (!est.reuse.empty()) {
             std::vector<ReadUnit> todo;
+            std::vector<int32_t> kept_lengths;  // the kept merged reads' molecule lengths (DESIGN §7.1)
             h.kept.resize(b.size());
             for (size_t i = 0; i < b.size(); ++i) {
                 h.kept[i] = est.reuse_index(set_pos + i);
-                if (h.kept[i] < 0) todo.push_back(std::move(b[i]));
+                if (h.kept[i] < 0) {
+                    todo.push_back(std::move(b[i]));
+                } else {
+                    const int64_t len = molecule_length_sample(b[i], est.reuse[static_cast<size_t>(h.kept[i])]);
+                    if (len > 0) kept_lengths.push_back(static_cast<int32_t>(std::min<int64_t>(len, INT32_MAX)));
+                }
             }
             set_pos += b.size();
             h.kept_units = std::move(b);
-            h.submitted = !todo.empty();
+            // A batch whose units are all kept is still submitted (empty) when it has lengths to add.
+            h.submitted = !todo.empty() || !kept_lengths.empty();
+            if (!kept_lengths.empty()) aligner->add_molecule_lengths(std::move(kept_lengths));
             if (h.submitted) aligner->submit(todo);
         } else {
             aligner->submit(b);

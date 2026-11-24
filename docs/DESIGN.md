@@ -486,13 +486,15 @@ above that of most libraries and lets contaminant reads align through interior C
   RNG from the read name; the verifier, banded aligner and pairing code keep only `thread_local`
   scratch buffers cleared before use; the search parameters do not depend on the damage model
   (`restart_with_damage` recomputes everything that does). The batch-dependent state is the
-  insert-size model of **pairs** (inferred per batch from the batch's pairs, falling back to the
-  previous batch's; pairing and the mate rescue use it), so pairs are never kept: in an iteration that
-  may be reused, each sub-chunk's pairs are aligned in their own call with the engine statistics off
-  (`Aligner::count_statistics`; same results, the model comes from the pairs alone), and for the output
-  the units without a kept result are aligned in a sub-batch of their input batch that holds all of its
-  pairs in order (a batch without pairs leaves the insert-size state alone), so pairs get the insert-size
-  models of the plain run. The engine statistics count every output read once: the aligner is
+  insert-size model of **pairs** (`--bwa-compat`: inferred per batch from the batch's pairs, falling back
+  to the previous batch's; otherwise the molecule lengths of merged reads and pairs pooled over the
+  batches so far, §7.1; pairing and the mate rescue use it), so pairs are never kept: in an iteration
+  that may be reused, each sub-chunk's pairs are aligned in their own call, after its unpaired units,
+  with the engine statistics off (`Aligner::count_statistics`; same results, since the pool then holds
+  the sub-chunk's merged reads too), and for the output the units without a kept result are aligned in
+  a sub-batch of their input batch that holds all of its pairs in order, with the molecule lengths of
+  its kept merged reads (`Aligner::add_molecule_lengths`; a batch without pairs or merged reads leaves
+  the insert-size state alone), so pairs get the insert-size models of the plain run. The engine statistics count every output read once: the aligner is
   restarted before every iteration, so at convergence it holds exactly the statistics of the kept
   units, and the final restart keeps them (`restart_with_damage(..., keep_statistics)`). The coarse
   iteration is never kept (it cannot converge).
@@ -639,8 +641,84 @@ chosen with sampe's pair score and MAPQ rules, flags, mate fields, TLEN, SM/AM a
 ends are rescued by bwa's Smith-Waterman (`bwa_paired_sw`), whose scores are damage-aware by default
 (a C→T/G→A costs round(3·s_dmg/s_mm) instead of 3). `--bwa-compat` reproduces bwa sampe's records.
 * For aDNA, overlapping pairs are normally merged upstream (leeHom), so unmerged pairs are long inserts.
+  Outside `--bwa-compat` the insert-size model is therefore not sampe's (§7.1).
 * Damage on unmerged mates is C→T near each mate's 5' end. Under the constant-δ model this needs no
   special handling.
+
+### 7.1 Insert sizes: merged reads and pairs as one molecule-length distribution (2026-11-24)
+
+**Decision (the author's).** Outside `--bwa-compat` the insert-size model treats merged reads and pairs as
+samples of one distribution of molecule lengths, estimated empirically (not a Gaussian). leeHom merges every
+molecule short enough for its mates to overlap, so the merged reads are the short molecules (their length is
+the molecule length) and the pairs that remain are the long tail. `--bwa-compat` keeps sampe's per-batch
+Gaussian of the pairs (`infer_isize`) and its records byte for byte; merged reads take no part in it.
+
+**Why not sampe's model.** On the cth842 length distribution (gargammel's `cth842.isize.gz`: median 52 bp,
+99.9% quantile 145 bp, maximum 291 bp) the pairs of a 2x125 library are the molecules beyond about 239 bp
+(0.01% of them), those of a 2x75 library the molecules beyond about 139 bp. sampe's Gaussian of the pairs
+alone needs 20 good pairs per batch, else the batch has no estimate (pairs bounded by `-a`, no rescue); a
+Gaussian of all lengths bounds proper pairs at about 159 bp, which makes every 2x125 pair and a third of the
+2x75 pairs improper. Hence the key rule: **a pair is scored with the distribution conditional on the molecule
+being long enough to be a pair**, and the merged reads inform the shape where the pairs are too few.
+
+**Samples (pass 2 of a batch).** The reference span (soft-clipped ends included) of every merged read mapped
+with MAPQ ≥ 20 (`molecule_length_sample`), and the insert of every pair whose ends both have MAPQ ≥ 20 and lie
+on one contig in FR orientation (as `infer_isize`: the later start plus its trimmed length minus the earlier
+start). Lengths of 100,000 or more are left out. The samples are **pooled over the batches in submission
+order** (`MoleculeLengthPool` in the pair state): the model of a batch comes from its own samples and those of
+every batch before it. So, as in sampe, a batch's pairs depend on the batches up to theirs and on the batch
+boundaries, never on `-t`. A batch with merged reads but no pairs also has a pass 2 (it only adds its samples);
+`Aligner::cancel_pending` restores the pool with the rest of the pair state. The merged reads whose results
+`--damage auto` reuses are not aligned again: their lengths join the pool with the sub-batch that holds the
+rest of their input batch (`Aligner::add_molecule_lengths`), so the pool is that of the plain run.
+
+**The model (`MoleculeLengthModel`).** n samples; K = max(80, ⌈√n⌉) and k_e = max(20, K/4); x_K and x_e are
+the K-th and k_e-th longest samples. The survival S(l) = P(L ≥ l) is the empirical one up to x_e, and beyond
+it a geometric tail S(x_e + d) = S(x_e) e^(−λd) with λ = ln(S(x_K)/S(x_e)) / (x_e − x_K), clamped to
+[10⁻⁴, 2]. Rationale: aDNA fragment lengths decay exponentially above the mode (random strand breaks), so
+the tail is well described by one rate, and the memoryless tail makes the conditional distribution beyond the
+data well defined. The rate is a quantile estimate (it uses two order statistics, not the mean excess), so a
+few chimeric inserts in the pool move neither λ nor the bound (unit test); with more data K/n falls and the
+tail estimate moves further out, as far as the data allow.
+
+**Conditioning.** For mates of full lengths r1, r2 the threshold is
+T = max(max(r1, r2), min(M + 1, r1 + r2)), M the longest merged read in the pool (no merged reads: T =
+max(r1, r2), sampe's own lower bound on an insert). M estimates the merger's limit (r1 + r2 minus its
+minimum overlap: 239 bp for leeHom with 2x125 reads); the cap r1 + r2 holds because mates that do not
+overlap cannot be merged (it also keeps a short-read pair from being conditioned on the longest merged reads
+of longer reads in the same input). The conditional distribution is S_G(l) = S(l)/S(T) for l ≥ T. A T that is
+too high only makes the bound more permissive; a T that is too low (few molecules near the merge limit)
+lowers the bound by at most the gap.
+
+**Pair score.** sampe's form, score_u + score_v − 4.343 ln p (rounded), with p the smaller tail of the
+conditional distribution at the insert l: p = min(P(L ≤ l | L ≥ T), P(L ≥ l | L ≥ T)). For a Gaussian this is
+sampe's penalty; it is about 3 at the conditional median and rises on both sides (monotone, unit test). An
+insert below T (mates that should have been merged, a failed merge) costs as much as T: the model has no
+merge-failure rate to say how much less likely it is. Candidates are FR inserts in [max(r1, r2), B], as sampe.
+
+**Proper-pair bound.** B = the smallest l ≥ T at which the conditional tail drops below the prior of a
+chimeric pair at that distance, S_G(l) < ap_prior · l / l_pac (sampe's `high_bayesian` rule, `-c`), at most
+100,000. `--proper-quantile q` replaces it by the q quantile of the conditional distribution
+(S_G(l) < 1 − q); it is meant for libraries where the Bayesian bound is too permissive.
+
+**Mate rescue.** The Smith-Waterman window covers the mate's place for every insert in [max(r1, r2), B] (on
+the strand sampe looks at), clipped to the anchor's contig. The chimeric prior of the rescue's re-evaluation
+is estimated as in `infer_isize`: max(0.01 (n_ap + 0.01)/n_good, `-c`), n_ap the batch's good pairs beyond
+their bound.
+
+**Fallback.** With fewer than 20 samples in the pool (sampe's minimum of good pairs) there is no model: pairs
+are bounded by `--max-insert`, with no insert penalty and no rescue, as sampe without an estimate.
+`--force-isize` (sampe `-A`) does the same. Since the pool only grows, sampe's "previous batch's model" is
+part of it.
+
+**Log.** Each batch with pairs logs the pool (samples, merged reads, pairs), its quartiles and 99th
+percentile, M, x_e and λ, and the threshold and bound of the batch's first pair.
+
+Validation on simulated leeHom libraries of 100,000 cth842 molecules (STATUS §6.15): every pair proper on
+2x50, 2x75 and 2x125 (sampe's model: 99.42% and 97.62% on 2x50 and 2x75, where the improper pairs are the
+long tail its Gaussian cannot describe, and no estimate at all on 2x125, where 100,000 molecules leave 3
+pairs), slightly more pairs placed correctly, no wrong end at MAPQ ≥ 20, the same CPU time; merged reads and
+`--bwa-compat` byte for byte unchanged.
 
 ## 8. I/O, threads
 
@@ -660,9 +738,11 @@ batches are therefore pipelined (`Aligner::submit` / `collect`, `Engine`'s worke
   oldest, writes it in input order, then reads and submits the next, while the pool works on the others.
   Reading and writing (about 0.4 s per 262,144-unit batch each) overlap the alignment.
 * Pairs keep bwa sampe's per-batch semantics: pass 1 (both mates single-end) is chunked like single
-  reads; pass 2 (the batch's insert-size model, which falls back to the previous batch's) runs strictly
-  in submission order, on the thread that ends the batch's pass 1; pass 3 (pairing, rescue) uses the
-  model copied into its job, so the next batch's pass 2 cannot change it underneath.
+  reads; pass 2 (the batch's insert-size model, which falls back to the previous batch's; outside
+  `--bwa-compat` the model of the molecule lengths pooled so far, §7.1, and also run for a batch with
+  merged reads but no pairs, to add its samples) runs strictly in submission order, on the thread that
+  ends the batch's pass 1; pass 3 (pairing, rescue) uses the model copied into its job, so the next
+  batch's pass 2 cannot change it underneath.
 * `--damage auto` aligns its 4,096-unit estimation sub-chunks through the same pipeline and, with more
   than one thread, submits up to 16 of the sub-chunks that would follow in the same iteration
   speculatively (not beyond where the units in flight should complete the iteration, at the observed

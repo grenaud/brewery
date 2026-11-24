@@ -12,15 +12,90 @@
 // Deliberate differences from bwa: two hits on different contigs never form a pair, and a
 // rescue window is clipped to the anchor's contig (bwa pairs and rescues across the
 // boundary of adjacent contigs and then flags the read unmapped).
+//
+// Outside --bwa-compat the Gaussian insert-size model is replaced by the molecule-length model
+// (MoleculeLengthModel, DESIGN §7.1): merged reads and pairs are samples of one distribution of
+// molecule lengths, and a pair is scored against that distribution conditional on the molecule
+// being too long to have been merged.
 #pragma once
 
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace brewery {
 
 class Reference;
+
+/// The molecule-length samples of the batches so far (outside --bwa-compat; DESIGN §7.1): the
+/// reference span of each merged read with MAPQ >= 20, and the insert of each pair whose ends both
+/// have MAPQ >= 20 and lie on one contig in FR orientation; lengths of 100,000 or more are left
+/// out, as in infer_isize. The engine adds a batch's samples in pass 2, in submission order.
+struct MoleculeLengthPool {
+    std::map<int32_t, uint64_t> counts;  ///< length -> samples
+    uint64_t n = 0;
+    uint64_t n_merged = 0;
+    uint64_t n_pairs = 0;
+    int32_t max_merged = 0;              ///< the longest merged read sampled (0: none)
+
+    /// Adds one sample (ignored if not in [1, 100000)).
+    void add(int64_t len, bool merged);
+};
+
+/// The empirical distribution of molecule lengths L of a pool, and the pair model derived from it
+/// (DESIGN §7.1). S(l) = P(L >= l) is the empirical survival up to x_e, the k_e-th longest sample
+/// (k_e = max(20, K / 4), K = max(80, sqrt(n))), and a geometric tail beyond it,
+/// S(x_e + d) = S(x_e) exp(-lambda d), whose rate comes from the empirical survival between the
+/// K-th and the k_e-th longest samples: lambda = ln(S(x_K) / S(x_e)) / (x_e - x_K) (aDNA fragment
+/// lengths decay exponentially above the mode; a quantile estimate, which a few chimeric inserts
+/// do not move). A pair of mates of full lengths r1, r2 is scored with the distribution of L
+/// conditional on L >= T, T = threshold(r1, r2).
+class MoleculeLengthModel {
+public:
+    static constexpr int64_t kMinSamples = 20;  ///< fewer: no model (as infer_isize's 20 good pairs)
+
+    /// `ap_prior` and `l_pac` give bwa's Bayesian bound (bound()); `quantile` in (0, 1) replaces it
+    /// by that quantile of the conditional distribution (--proper-quantile; 0 = Bayesian).
+    MoleculeLengthModel(const MoleculeLengthPool& pool, double ap_prior, int64_t l_pac, double quantile = 0.0);
+
+    bool ok() const { return ok_; }
+    /// ln S(l), S(l) = P(L >= l).
+    double log_survival(int64_t l) const;
+    /// T: a pair of mates of full lengths r1, r2 is a molecule of at least max(r1, r2) bp (sampe's
+    /// own lower bound) and, when the pool has merged reads, one too long to have been merged: longer
+    /// than the longest merged read, at most r1 + r2 (mates that do not overlap cannot be merged).
+    int64_t threshold(int full_len0, int full_len1) const;
+    /// The maximum insert of a proper pair with threshold t: the smallest l >= t at which the
+    /// conditional tail S(l) / S(t) drops below ap_prior * l / l_pac (bwa's high_bayesian rule), or
+    /// below 1 - quantile; at most 100,000.
+    int64_t bound(int64_t t) const;
+    /// The pair score's insert penalty, bwa's form -4.343 ln(p) (rounded), p the smaller tail of the
+    /// conditional distribution at l: min(P(L <= l | L >= t), P(L >= l | L >= t)). Inserts below t
+    /// (mates that should have been merged) cost as much as t.
+    int penalty(int64_t l, int64_t t) const;
+
+    // Diagnostics (log, tests).
+    uint64_t n() const { return n_; }
+    uint64_t n_merged() const { return n_merged_; }
+    uint64_t n_pairs() const { return n_pairs_; }
+    int32_t max_merged() const { return max_merged_; }
+    int64_t tail_start() const { return x_e_; }       ///< x_e
+    double tail_rate() const { return lambda_; }      ///< lambda
+    int64_t percentile(int q) const;                  ///< 25, 50, 75 or 99 (empirical)
+
+private:
+    bool ok_ = false;
+    uint64_t n_ = 0, n_merged_ = 0, n_pairs_ = 0;
+    int32_t max_merged_ = 0;
+    int64_t x_e_ = 0;
+    double lambda_ = 0.0;
+    std::vector<double> log_surv_;  ///< ln S(l) for l in [0, x_e]
+    double log_prior_ = 0.0;        ///< ln(ap_prior / l_pac); unused with a quantile
+    double log_quantile_tail_ = 0.0;  ///< ln(1 - quantile), or 0: the Bayesian rule
+    int64_t pct_[4] = {0, 0, 0, 0};
+};
 
 /// isize_info_t. avg < 0: no estimate, so no mate rescue; high == 0: pairs are bounded by
 /// --max-insert instead of high_bayesian. infer_insert_size() leaves high set without an
@@ -32,6 +107,9 @@ struct InsertSizeModel {
     int64_t low = 0;
     int64_t high = 0;
     int64_t high_bayesian = 0;  ///< the maximum insert size of a proper pair
+    /// Outside --bwa-compat: the molecule-length model, which replaces avg, std, low, high and
+    /// high_bayesian (null: none, as bwa's no-estimate case; then avg < 0 and high == 0).
+    std::shared_ptr<const MoleculeLengthModel> lengths;
 };
 
 /// infer_insert_size() with the diagnostics bwa prints.
@@ -97,7 +175,9 @@ struct PairParams {
 /// combination of a forward occurrence u and a later reverse occurrence v of the other end
 /// (bwa tests each v against the last two forward occurrences only) with insert
 /// v + len(v) - u in [max full_len, high_bayesian or -a]. The best pair score is
-/// score_u + score_v + the insert-size penalty, ties broken by bwa's position hash. On
+/// score_u + score_v + the insert-size penalty, ties broken by bwa's position hash. With
+/// ii.lengths the bound is lengths->bound(T) and the penalty lengths->penalty(l, T), T =
+/// lengths->threshold(full_len0, full_len1). On
 /// success both ends become proper, the MAPQ rules of §5.5 apply and an end whose primary
 /// is not in the best pair is moved to it (hit, fpos, reverse, counts). Returns the number
 /// of ends moved that kept a MAPQ > 0 (bwa's cnt_chg), or -1 if no pair was found.
@@ -134,6 +214,12 @@ bool sw_align_mate(const uint8_t* seq, int len, const uint8_t* ref, int ref_len,
 /// __set_left_coor): downstream on the reverse strand of a forward anchor, upstream on the
 /// forward strand of a reverse one, [beg, end) in F, clipped to [contig_beg, contig_end).
 void rescue_window(const PairEnd& anchor, int mate_len, const InsertSizeModel& ii, int64_t contig_beg,
+                   int64_t contig_end, int64_t& beg, int64_t& end);
+
+/// The rescue window of the molecule-length model (DESIGN §7.1): the mate's place for every
+/// insert from max(full_len) up to the pair's bound(threshold()), on the strand bwa_paired_sw
+/// looks at, [beg, end) in F, clipped to [contig_beg, contig_end).
+void rescue_window(const PairEnd& anchor, const PairEnd& mate, const MoleculeLengthModel& m, int64_t contig_beg,
                    int64_t contig_end, int64_t& beg, int64_t& end);
 
 /// One end's rescue attempt, for resolve_rescue().

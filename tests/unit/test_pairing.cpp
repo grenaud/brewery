@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -875,4 +876,244 @@ TEST_CASE("align.pairing.rescue_at_the_first_base") {
     CHECK(!ours[1].reverse);
     CHECK_EQ(ours[1].mapq, 29);
     CHECK(ours[0].proper && ours[1].proper);
+}
+
+// ---------------------------------------------------------------------------------------
+// The molecule-length model (outside --bwa-compat; DESIGN §7.1)
+// ---------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr int64_t kChr21 = 46709983;  // l_pac of hg38 chr21
+
+/// An aDNA-like molecule-length distribution: N molecules with log-normal lengths (median 52 bp,
+/// sigma 0.35; cth842 has a median of 52 and a 99.9% quantile of 145), 35 to 300 bp, rounded
+/// counts. Molecules up to `merge_max` are merged reads, the longer ones pairs.
+MoleculeLengthPool adna_pool(double n_molecules, int merge_max) {
+    MoleculeLengthPool pool;
+    std::vector<double> w(301, 0.0);
+    double total = 0.0;
+    for (int l = 35; l <= 300; ++l) {
+        const double z = std::log(l / 52.0) / 0.35;
+        w[static_cast<size_t>(l)] = std::exp(-0.5 * z * z) / l;
+        total += w[static_cast<size_t>(l)];
+    }
+    for (int l = 35; l <= 300; ++l) {
+        const auto c = static_cast<uint64_t>(std::llround(n_molecules * w[static_cast<size_t>(l)] / total));
+        for (uint64_t k = 0; k < c; ++k) pool.add(l, l <= merge_max);
+    }
+    return pool;
+}
+
+}  // namespace
+
+TEST_CASE("align.pairing.molecule_model_empirical_part") {
+    MoleculeLengthPool pool;
+    for (int l = 1; l <= 100; ++l) pool.add(l, true);
+    pool.add(0, true);       // ignored
+    pool.add(100000, true);  // ignored, as infer_isize's inserts of 100,000 or more
+    CHECK_EQ(pool.n, uint64_t{100});
+    CHECK_EQ(pool.max_merged, 100);
+    const MoleculeLengthModel m(pool, 1e-5, kChr21);
+    REQUIRE(m.ok());
+    CHECK_EQ(m.percentile(25), int64_t{25});
+    CHECK_EQ(m.percentile(50), int64_t{50});
+    CHECK_EQ(m.percentile(75), int64_t{75});
+    CHECK_EQ(m.percentile(99), int64_t{99});
+    // K = 80, k_e = 20: x_K = 21, x_e = 81; S(l) = (101 - l) / 100 up to x_e, then geometric with
+    // the rate ln(S(21) / S(81)) / 60 = ln 4 / 60.
+    CHECK_EQ(m.tail_start(), int64_t{81});
+    CHECK(std::fabs(m.tail_rate() - std::log(4.0) / 60.0) < 1e-12);
+    for (const int l : {1, 10, 50, 81})
+        CHECK(std::fabs(m.log_survival(l) - std::log((101.0 - l) / 100.0)) < 1e-12);
+    CHECK(std::fabs(m.log_survival(91) - (std::log(0.2) - 10 * std::log(4.0) / 60.0)) < 1e-12);
+    CHECK_EQ(m.log_survival(0), 0.0);
+}
+
+TEST_CASE("align.pairing.molecule_model_geometric_tail") {
+    // Exponentially decaying lengths (aDNA above the mode): the tail rate is recovered.
+    MoleculeLengthPool pool;
+    const double p = 0.05;
+    for (int l = 30; l < 400; ++l) {
+        const auto c = static_cast<uint64_t>(std::llround(1e6 * p * std::pow(1 - p, l - 30)));
+        for (uint64_t k = 0; k < c; ++k) pool.add(l, false);
+    }
+    const MoleculeLengthModel m(pool, 1e-5, kChr21);
+    REQUIRE(m.ok());
+    CHECK(std::fabs(m.tail_rate() + std::log(1 - p)) < 0.003);
+    // A few chimeric inserts move neither the tail nor the bound by much.
+    MoleculeLengthPool with = pool;
+    for (int k = 0; k < 10; ++k) with.add(50000 + 1000 * k, false);
+    const MoleculeLengthModel w(with, 1e-5, kChr21);
+    CHECK(std::fabs(w.tail_rate() - m.tail_rate()) < 0.003);
+    CHECK(std::llabs(w.bound(100) - m.bound(100)) < 30);
+}
+
+TEST_CASE("align.pairing.molecule_model_fallback") {
+    MoleculeLengthPool pool;
+    for (int k = 0; k < 19; ++k) pool.add(60 + k, true);
+    CHECK(!MoleculeLengthModel(pool, 1e-5, kChr21).ok());
+    pool.add(200, false);
+    const MoleculeLengthModel m(pool, 1e-5, kChr21);
+    CHECK(m.ok());
+    CHECK_EQ(m.n_pairs(), uint64_t{1});
+    // Without a model, pairs fall back to sampe's no-estimate rule (--max-insert, no penalty).
+    PairEnd e[2];
+    for (int j = 0; j < 2; ++j) {
+        e[j].type = EndType::Unique;
+        e[j].hit = 0;
+        e[j].mapq = e[j].seq = 37;
+        e[j].len = e[j].full_len = 50;
+    }
+    e[0].fpos = 1000;
+    e[1].fpos = 1400;
+    e[1].reverse = true;
+    const std::vector<MateHit> h0{MateHit{1000, 0, 0, false, 0, 0, 0}};
+    const std::vector<MateHit> h1{MateHit{1400, 0, 0, true, 0, 0, 0}};
+    PairParams prm;
+    prm.max_insert = 400;
+    PairEnd a[2] = {e[0], e[1]};
+    CHECK_EQ(pair_ends(a, h0, h1, InsertSizeModel{}, prm), -1);  // 450 > --max-insert
+    prm.max_insert = 500;
+    PairEnd b[2] = {e[0], e[1]};
+    CHECK_EQ(pair_ends(b, h0, h1, InsertSizeModel{}, prm), 0);
+}
+
+TEST_CASE("align.pairing.molecule_model_threshold") {
+    MoleculeLengthPool pairs_only;
+    for (int k = 0; k < 30; ++k) pairs_only.add(200 + k, false);
+    const MoleculeLengthModel p(pairs_only, 1e-5, kChr21);
+    CHECK_EQ(p.threshold(50, 60), int64_t{60});  // no merged reads: the mates' own length
+    MoleculeLengthPool mixed = pairs_only;
+    mixed.add(89, true);
+    const MoleculeLengthModel m(mixed, 1e-5, kChr21);
+    CHECK_EQ(m.max_merged(), 89);
+    CHECK_EQ(m.threshold(50, 50), int64_t{90});   // longer than the longest merged read
+    CHECK_EQ(m.threshold(40, 40), int64_t{80});   // mates that do not overlap cannot be merged
+    CHECK_EQ(m.threshold(100, 30), int64_t{100});  // at least the longer mate
+}
+
+TEST_CASE("align.pairing.molecule_model_conditional_bound") {
+    // 100,000 aDNA molecules. With 2x75 reads leeHom merges up to 139 bp; with 2x125 up to 239 bp,
+    // so there are no 2x125 pairs here: three are added, at the lengths of the simulation.
+    const MoleculeLengthPool p75 = adna_pool(1e5, 139);
+    REQUIRE(p75.n_pairs > 20);
+    const MoleculeLengthModel m75(p75, 1e-5, kChr21);
+    REQUIRE(m75.ok());
+    const int64_t t75 = m75.threshold(75, 75);
+    CHECK_EQ(t75, int64_t{140});
+    const int64_t b75 = m75.bound(t75);
+    int64_t longest = 0;
+    for (const auto& [len, c] : p75.counts) longest = len;
+    CHECK(b75 > longest);  // every pair of the sample is proper
+    CHECK(b75 < 1000);
+    // The Bayesian rule at the bound: the conditional tail is below the chimeric prior there, and
+    // not one base before.
+    const auto cond = [&](const MoleculeLengthModel& m, int64_t l, int64_t t) { return std::exp(m.log_survival(l) - m.log_survival(t)); };
+    CHECK(cond(m75, b75, t75) < 1e-5 / kChr21 * static_cast<double>(b75));
+    CHECK(cond(m75, b75 - 1, t75) >= 1e-5 / kChr21 * static_cast<double>(b75 - 1));
+
+    MoleculeLengthPool p125 = adna_pool(1e5, 239);
+    for (const int l : {252, 269, 277}) p125.add(l, false);
+    const MoleculeLengthModel m125(p125, 1e-5, kChr21);
+    REQUIRE(m125.ok());
+    const int64_t t125 = m125.threshold(125, 125);
+    CHECK(t125 > 125 && t125 <= 250);
+    CHECK(m125.bound(t125) > 300);
+    CHECK(m125.bound(t125) < 1000);
+
+    // bwa's Gaussian on the same samples (as if every molecule were a pair) bounds proper pairs far
+    // below the shortest 2x125 pair, and below many 2x75 pairs: the pitfall the condition avoids.
+    std::vector<PairSample> all;
+    for (const auto& [len, c] : p125.counts)
+        for (uint64_t k = 0; k < c; ++k) {
+            PairSample s;
+            s.pos[0] = 1000000;
+            s.pos[1] = 1000000 + static_cast<uint64_t>(len) - 30;
+            s.len[0] = s.len[1] = 30;
+            s.mapq[0] = s.mapq[1] = 37;
+            all.push_back(s);
+        }
+    const InsertSizeEstimate g = infer_insert_size(all, 1e-5, kChr21);
+    REQUIRE(g.ok);
+    CHECK(g.model.high_bayesian < 200);
+
+    // --proper-quantile: the bound is that quantile of the conditional distribution.
+    const MoleculeLengthModel q(p75, 1e-5, kChr21, 0.99);
+    const int64_t bq = q.bound(t75);
+    CHECK(cond(q, bq, t75) < 0.01);
+    CHECK(cond(q, bq - 1, t75) >= 0.01);
+    CHECK(bq < b75);
+}
+
+TEST_CASE("align.pairing.molecule_model_penalty") {
+    const MoleculeLengthPool pool = adna_pool(1e5, 89);  // 2x50: pairs from 90 bp
+    const MoleculeLengthModel m(pool, 1e-5, kChr21);
+    REQUIRE(m.ok());
+    const int64_t t = m.threshold(50, 50), b = m.bound(t);
+    CHECK_EQ(t, int64_t{90});
+    // Inserts below the threshold (mates that should have been merged) cost as much as t.
+    for (int64_t l = 50; l < t; ++l) CHECK_EQ(m.penalty(l, t), m.penalty(t, t));
+    // Two-sided tail: down to the conditional median, then up; zero-ish at the median.
+    int64_t argmin = t;
+    for (int64_t l = t; l <= b; ++l)
+        if (m.penalty(l, t) < m.penalty(argmin, t)) argmin = l;
+    for (int64_t l = t; l < argmin; ++l) CHECK(m.penalty(l, t) >= m.penalty(l + 1, t));
+    for (int64_t l = argmin; l < b; ++l) CHECK(m.penalty(l, t) <= m.penalty(l + 1, t));
+    CHECK(m.penalty(argmin, t) <= 3);  // -4.343 ln(0.5), as bwa's penalty at the mean
+    CHECK(m.penalty(b, t) > 90);       // phred of the chimeric prior per base at the bound
+    // pair_ends: of two placements of the reverse mate, the likelier insert wins; one beyond the
+    // bound is not a pair.
+    InsertSizeModel ii;
+    ii.lengths = std::make_shared<const MoleculeLengthModel>(m);
+    PairEnd e[2];
+    for (int j = 0; j < 2; ++j) {
+        e[j].type = EndType::Repeat;
+        e[j].hit = 0;
+        e[j].mapq = e[j].seq = 0;
+        e[j].len = e[j].full_len = 50;
+    }
+    e[0].type = EndType::Unique;
+    e[0].mapq = e[0].seq = 37;
+    e[0].fpos = 100000;
+    const uint64_t near = 100000 + static_cast<uint64_t>(argmin) - 50;
+    const uint64_t far = 100000 + static_cast<uint64_t>(argmin + 150) - 50;
+    e[1].fpos = far;
+    e[1].reverse = true;
+    const std::vector<MateHit> h0{MateHit{100000, 0, 0, false, 0, 0, 0}};
+    const std::vector<MateHit> h1{MateHit{far, 0, 0, true, 0, 0, 0}, MateHit{near, 0, 0, true, 0, 0, 0}};
+    PairParams prm;
+    PairEnd a[2] = {e[0], e[1]};
+    CHECK_EQ(pair_ends(a, h0, h1, ii, prm), 1);
+    CHECK(a[0].proper && a[1].proper);
+    CHECK_EQ(a[1].fpos, near);
+    const uint64_t beyond = 100000 + static_cast<uint64_t>(b + 1) - 50;
+    const std::vector<MateHit> h2{MateHit{beyond, 0, 0, true, 0, 0, 0}};
+    PairEnd c[2] = {e[0], e[1]};
+    c[1].fpos = beyond;
+    CHECK_EQ(pair_ends(c, h0, h2, ii, prm), -1);
+    CHECK(!c[0].proper);
+}
+
+TEST_CASE("align.pairing.molecule_model_rescue_window") {
+    const MoleculeLengthModel m(adna_pool(1e5, 89), 1e-5, kChr21);
+    REQUIRE(m.ok());
+    PairEnd anchor, mate;
+    anchor.type = EndType::Unique;
+    anchor.fpos = 10000;
+    anchor.len = anchor.full_len = 50;
+    mate.len = 45;  // -q trimmed
+    mate.full_len = 50;
+    const int64_t b = m.bound(m.threshold(50, 50));
+    int64_t beg = 0, end = 0;
+    rescue_window(anchor, mate, m, 0, 1000000, beg, end);
+    CHECK_EQ(beg, int64_t{10000 + 50 - 45});  // the shortest molecule: max(full_len)
+    CHECK_EQ(end, 10000 + b);
+    anchor.reverse = true;
+    rescue_window(anchor, mate, m, 0, 1000000, beg, end);
+    CHECK_EQ(beg, 10050 - b);
+    CHECK_EQ(end, int64_t{10050 - 50 + 45});
+    rescue_window(anchor, mate, m, 9900, 10040, beg, end);  // clipped to the contig
+    CHECK_EQ(beg, int64_t{9900});
+    CHECK_EQ(end, int64_t{10040});
 }

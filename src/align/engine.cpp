@@ -314,17 +314,22 @@ struct Engine::Impl {
     };
 
     /// The pair state that batches leave to the next ones: the last insert-size estimate, the model
-    /// in use (that batch's, else the last one inferred) and the last one inferred.
+    /// in use (that batch's, else the last one inferred) and the last one inferred; outside
+    /// --bwa-compat, the molecule-length samples of every batch so far (DESIGN §7.1).
     struct PairState {
         InsertSizeEstimate last;
         InsertSizeModel model;
         InsertSizeModel prev;
+        MoleculeLengthPool pool;
     };
 
     /// A batch in the worker pool (submit / align_batch until collected). Its passes: 1 aligns every
     /// read single-end (the mates of paired units keep their window loci in `mates`); 2 infers the
     /// batch's insert-size model, in submission order (Impl::infer_in_order); 3 pairs every paired
-    /// unit with that model. A pass is cut into chunks of kUnitsPerChunk units (pairs in pass 3).
+    /// unit with that model. Outside --bwa-compat a batch without pairs but with merged reads (or
+    /// lengths of reused results, Engine::add_molecule_lengths) has a pass 2 too, which adds them to
+    /// the molecule-length samples (DESIGN §7.1). A pass is cut into chunks of kUnitsPerChunk units
+    /// (pairs in pass 3).
     /// Guarded by Impl::mutex, except what the chunks write: their own results and mates.
     struct Job {
         const std::vector<ReadUnit>* units = nullptr;  ///< &owned (submit) or the caller's (align_batch)
@@ -333,6 +338,9 @@ struct Engine::Impl {
         std::vector<size_t> paired;    ///< the paired units, in order
         std::vector<uint32_t> slot;    ///< each paired unit's index in `paired`
         std::vector<MateState> mates;  ///< the two mates of paired[p] at 2p, 2p + 1
+        std::vector<size_t> merged;    ///< the merged units, in order (outside --bwa-compat)
+        std::vector<int32_t> extra_lengths;  ///< Engine::add_molecule_lengths before its submission
+        bool needs_model() const { return !paired.empty() || !merged.empty() || !extra_lengths.empty(); }
         InsertSizeModel isize;         ///< pass 3's model (set by pass 2)
         PairState before;              ///< the pair state before pass 2 (cancel_pending restores it)
         bool inferred = false;         ///< pass 2 has run
@@ -372,6 +380,7 @@ struct Engine::Impl {
                 const SearchControl& ctl,
                 AlnResult& out, MateState* mate);
     void infer_insert_size_of_batch(Job& job);
+    void infer_molecule_lengths_of_batch(Job& job);
     void pair_unit(Worker& w, const ReadUnit& u, MateState* m, const InsertSizeModel& isize, UnitResult& res);
     void sampe_xa(const MateState& m, const MateState& mate, int full_len, AlnResult& out) const;
     void moved_alignment(Worker& w, const MateState& m, const std::vector<uint8_t>& fwd, const std::vector<uint8_t>& rc,
@@ -394,6 +403,7 @@ struct Engine::Impl {
     std::vector<int8_t> sw_matrix;    ///< mate rescue scores (damage-aware unless --bwa-compat)
     std::vector<std::unique_ptr<Worker>> workers;
     PairState pairs;          ///< after the last batch whose insert-size model was inferred
+    std::vector<int32_t> pending_lengths;  ///< Engine::add_molecule_lengths, for the next batch (submitter's thread)
     bool count_stats = true;  ///< Engine::count_statistics
     EngineStats totals;       ///< of the collected batches that count (Engine::stats)
 
@@ -560,8 +570,13 @@ std::unique_ptr<Engine::Impl::Job> Engine::Impl::new_job(const std::vector<ReadU
     job->units = units;
     job->count_stats = count_stats;
     job->results.assign(units->size(), UnitResult{});
-    for (size_t i = 0; i < units->size(); ++i)
-        if ((*units)[i].paired) job->paired.push_back(i);
+    for (size_t i = 0; i < units->size(); ++i) {
+        const ReadUnit& u = (*units)[i];
+        if (u.paired) job->paired.push_back(i);
+        else if (!opt.bwa_compat && u.r1.kind == ReadKind::Merged) job->merged.push_back(i);
+    }
+    job->extra_lengths = std::move(pending_lengths);
+    pending_lengths.clear();
     if (!job->paired.empty()) {
         job->slot.assign(units->size(), UINT32_MAX);
         for (size_t p = 0; p < job->paired.size(); ++p) job->slot[job->paired[p]] = static_cast<uint32_t>(p);
@@ -665,7 +680,7 @@ void Engine::Impl::run_chunk(Worker& w, Job& job, int pass, size_t c) {
 
 // Under the lock: every chunk of the job's pass is done.
 void Engine::Impl::end_pass(Job& job) {
-    if (job.pass == 1 && !job.cancelled && !job.paired.empty()) {
+    if (job.pass == 1 && !job.cancelled && job.needs_model()) {
         job.pass = 2;
         infer_in_order();
     } else {
@@ -675,15 +690,21 @@ void Engine::Impl::end_pass(Job& job) {
 }
 
 // Under the lock: pass 2 of the jobs waiting for it, in submission order. A job still in pass 1
-// with pairs holds up the jobs after it; jobs without pairs, cancelled jobs and finished ones
-// leave the pair state alone (as align_batch on a batch without pairs did).
+// with pairs (or, outside --bwa-compat, merged reads) holds up the jobs after it; jobs without
+// them, canceled jobs and finished ones leave the pair state alone (as align_batch on a batch
+// without pairs did). A job without pairs is done after its pass 2.
 void Engine::Impl::infer_in_order() {
     for (const auto& j : jobs) {
-        if (j->pass == 0 || j->cancelled || j->paired.empty() || j->inferred) continue;
+        if (j->pass == 0 || j->cancelled || !j->needs_model() || j->inferred) continue;
         if (j->pass == 1) break;
         j->before = pairs;
         infer_insert_size_of_batch(*j);
         j->inferred = true;
+        if (j->paired.empty()) {
+            j->pass = 0;
+            done_cv.notify_all();
+            continue;
+        }
         j->pass = 3;
         j->n_chunks = (j->paired.size() + kUnitsPerChunk - 1) / kUnitsPerChunk;
         j->next_chunk = j->chunks_done = 0;
@@ -1208,6 +1229,10 @@ void Engine::Impl::report(Worker& w, int len, int full_len, int max_diff, int ry
 // Pass 2 of a batch (under the pool's lock, in submission order): its insert-size model, from the
 // pair state the batches before it left, into job.isize; counted in the job's statistics.
 void Engine::Impl::infer_insert_size_of_batch(Job& job) {
+    if (!opt.bwa_compat) {
+        infer_molecule_lengths_of_batch(job);
+        return;
+    }
     const size_t n_pairs = job.paired.size();
     std::vector<PairSample> samples(n_pairs);
     for (size_t i = 0; i < n_pairs; ++i) {
@@ -1240,6 +1265,78 @@ void Engine::Impl::infer_insert_size_of_batch(Job& job) {
         isize.low = isize.high = 0;
         isize.avg = isize.std = -1.0;
     }
+    job.isize = isize;
+    ++job.stats.isize_batches;
+    job.stats.isize_failed += !e.ok;
+}
+
+// Pass 2 outside --bwa-compat (DESIGN §7.1): the batch's molecule-length samples join the pool,
+// and a batch with pairs gets the model of the pool (every batch so far, this one included).
+void Engine::Impl::infer_molecule_lengths_of_batch(Job& job) {
+    const auto ull = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    MoleculeLengthPool& pool = pairs.pool;
+    const uint64_t merged0 = pool.n_merged, pairs0 = pool.n_pairs;
+    for (const size_t i : job.merged) {
+        const int64_t len = molecule_length_sample((*job.units)[i], job.results[i]);
+        if (len > 0) pool.add(len, true);
+    }
+    for (const int32_t len : job.extra_lengths) pool.add(len, true);
+    // The pairs: both ends MAPQ >= 20, one contig, FR (the forward end first); as infer_isize, the
+    // insert is the later start plus its trimmed length minus the earlier start.
+    std::vector<std::pair<int64_t, std::pair<int, int>>> good;  // insert, full lengths
+    const size_t n_pairs = job.paired.size();
+    for (size_t i = 0; i < n_pairs; ++i) {
+        const PairEnd& a = job.mates[2 * i].end;
+        const PairEnd& b = job.mates[2 * i + 1].end;
+        if (!a.mapped() || !b.mapped() || a.mapq < 20 || b.mapq < 20 || a.tid != b.tid || a.reverse == b.reverse)
+            continue;
+        const PairEnd& fwd = a.reverse ? b : a;
+        const PairEnd& rev = a.reverse ? a : b;
+        if (rev.fpos < fwd.fpos) continue;
+        const int64_t insert = static_cast<int64_t>(rev.fpos - fwd.fpos) + rev.len;
+        pool.add(insert, false);
+        good.emplace_back(insert, std::make_pair(a.full_len, b.full_len));
+    }
+    if (n_pairs == 0) return;
+
+    InsertSizeModel& isize = pairs.model;
+    isize = InsertSizeModel{};
+    InsertSizeEstimate& e = pairs.last;
+    e = InsertSizeEstimate{};
+    e.n_good = static_cast<int>(good.size());
+    auto model = std::make_shared<const MoleculeLengthModel>(pool, opt.ap_prior, ref.l_pac(), opt.proper_quantile);
+    e.ok = model->ok() && !opt.force_isize;
+    if (model->ok()) {
+        // The prior of a chimeric pair for the rescue, as infer_isize: the batch's good pairs
+        // beyond their bound.
+        int n_ap = 0;
+        for (const auto& [insert, lens] : good) n_ap += insert > model->bound(model->threshold(lens.first, lens.second));
+        isize.ap_prior = good.empty() ? opt.ap_prior : std::max(.01 * (n_ap + .01) / static_cast<double>(good.size()), opt.ap_prior);
+        e.p25 = static_cast<int>(model->percentile(25));
+        e.p50 = static_cast<int>(model->percentile(50));
+        e.p75 = static_cast<int>(model->percentile(75));
+        // The bound of the batch's first pair, for the log.
+        const PairEnd& a = job.mates[0].end;
+        const PairEnd& b = job.mates[1].end;
+        const int64_t t = model->threshold(a.full_len, b.full_len);
+        log_info("molecule lengths: %llu samples so far (%llu merged reads, %llu pairs; this batch %llu and %llu): "
+                 "(25, 50, 75, 99) percentiles (%lld, %lld, %lld, %lld), longest merged read %d, tail beyond %lld "
+                 "decaying by %.4f per bp; %d+%d bp mates: molecules of at least %lld bp, proper up to %lld",
+                 ull(model->n()), ull(model->n_merged()), ull(model->n_pairs()), ull(pool.n_merged - merged0),
+                 ull(pool.n_pairs - pairs0), static_cast<long long>(model->percentile(25)),
+                 static_cast<long long>(model->percentile(50)), static_cast<long long>(model->percentile(75)),
+                 static_cast<long long>(model->percentile(99)), model->max_merged(),
+                 static_cast<long long>(model->tail_start()), model->tail_rate(), a.full_len, b.full_len,
+                 static_cast<long long>(t), static_cast<long long>(model->bound(t)));
+        if (!opt.force_isize) isize.lengths = std::move(model);
+    } else {
+        e.failure = "too few molecule-length samples";
+        log_info("molecule lengths: %llu samples so far (%llu merged reads, %llu pairs), fewer than %lld: pairs "
+                 "bounded by --max-insert, no mate rescue",
+                 ull(pool.n), ull(pool.n_merged), ull(pool.n_pairs), static_cast<long long>(MoleculeLengthModel::kMinSamples));
+    }
+    e.model = isize;
+    if (isize.lengths) pairs.prev = isize;
     job.isize = isize;
     ++job.stats.isize_batches;
     job.stats.isize_failed += !e.ok;
@@ -1365,7 +1462,7 @@ void Engine::Impl::pair_unit(Worker& w, const ReadUnit& u, MateState* m, const I
     // Mate rescue: an unpaired pair with one end of MAPQ >= 17 (SW_MIN_MAPQ).
     int fixed = -1;
     SwAln sw_fixed;
-    if (opt.mate_sw && isize.avg >= 0.0 && (e[0].mapq >= 17 || e[1].mapq >= 17) && !e[0].proper) {
+    if (opt.mate_sw && (isize.avg >= 0.0 || isize.lengths) && (e[0].mapq >= 17 || e[1].mapq >= 17) && !e[0].proper) {
         const bool singleton = !e[0].mapped() || !e[1].mapped();
         ++(singleton ? w.stats.sw_singletons : w.stats.sw_discordant);
         RescueTry tries[2];
@@ -1376,7 +1473,8 @@ void Engine::Impl::pair_unit(Worker& w, const ReadUnit& u, MateState* m, const I
             const int64_t contig_beg = ref.offset(anchor.tid);
             const int64_t contig_end = contig_beg + ref.seqs()[static_cast<size_t>(anchor.tid)].length;
             int64_t beg = 0, end = 0;
-            rescue_window(anchor, len, isize, contig_beg, contig_end, beg, end);
+            if (isize.lengths) rescue_window(anchor, e[k], *isize.lengths, contig_beg, contig_end, beg, end);
+            else rescue_window(anchor, len, isize, contig_beg, contig_end, beg, end);
             const int64_t reglen = end - beg;
             if (reglen < 20 || ref.l_pac() - beg < len) continue;  // bwa_sw_core's window checks
             w.ref_window.resize(static_cast<size_t>(reglen));
@@ -1488,6 +1586,24 @@ void Engine::cancel_pending() {
 size_t Engine::speculative_batches() const { return impl_->opt.n_threads > 1 ? kSpeculativeBatches : 0; }
 
 InsertSizeEstimate Engine::last_insert_size() const { return impl_->pairs.last; }
+
+void Engine::add_molecule_lengths(std::vector<int32_t> lengths) {
+    Impl& im = *impl_;
+    if (im.opt.bwa_compat) return;
+    im.pending_lengths.insert(im.pending_lengths.end(), lengths.begin(), lengths.end());
+}
+
+int64_t molecule_length_sample(const ReadUnit& unit, const UnitResult& result) {
+    const AlnResult& r = result.r1;
+    if (unit.paired || unit.r1.kind != ReadKind::Merged || !r.mapped || r.mapq < 20) return -1;
+    if (r.cigar.empty()) return static_cast<int64_t>(unit.r1.length());
+    int64_t span = 0;  // reference span, plus the soft-clipped ends (-q trimming)
+    for (const uint32_t c : r.cigar) {
+        const uint32_t op = bam_cigar_op(c);
+        if (op == BAM_CSOFT_CLIP || (bam_cigar_type(op) & 2)) span += bam_cigar_oplen(c);
+    }
+    return span;
+}
 
 EngineStats Engine::stats() const {
     EngineStats total = impl_->totals;

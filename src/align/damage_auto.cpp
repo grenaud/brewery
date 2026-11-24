@@ -499,8 +499,9 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
         if (f.split) {
             // The iteration may be reused, but its pairs depend on their batch and are aligned again
             // for the output: they are aligned on their own here, without the aligner's statistics
-            // (file comment). Their results are those of the whole sub-chunk (the insert-size model
-            // comes from the pairs alone; unpaired units do not depend on their batch).
+            // (file comment). Their results are those of the whole sub-chunk (the unpaired units,
+            // submitted first, add their molecule lengths to the pool before the pairs' model is
+            // built, DESIGN §7.1; unpaired units do not depend on their batch).
             std::vector<ReadUnit> singles, pairs;
             for (ReadUnit& u : chunk) {
                 f.paired.push_back(u.paired);

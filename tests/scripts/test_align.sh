@@ -112,4 +112,78 @@ aln "$TMP/pairs_backtrack.sam" --search backtrack "${OPTS[@]}" "$IDX" "${PAIRS[@
 compare same-records "$TMP/pairs_default.sam" "$TMP/pairs_backtrack.sam"
 pass "pairs: --ry-err 0.02 maps every mate bwa maps, the default all but 2; -t 3, interleaved FASTQ and --search backtrack give the same records"
 
+# 6. Merged reads and pairs in one input (DESIGN 7.1): 400 merged reads (FF:i:3) of 30-89 bp and 80
+#    pairs of 2x50 bp from 90-250 bp molecules of rCRS (log-normal lengths, median 55 bp; no damage
+#    or errors), as leeHom leaves a 2x50 library. Default mode: one molecule-length model, every pair
+#    proper at its place; threads and small batches do not change it; merged reads are unchanged
+#    by the pairs. --bwa-compat: the merged reads do not enter sampe's model.
+"$PYTHON" -I - "$DATA/rCRS.fa" "$TMP/mixed.sam" "$TMP/merged_only.sam" "$TMP/pairs_only.sam" <<'EOF'
+import math, random, sys
+ref = "".join(l.strip() for l in open(sys.argv[1]) if not l.startswith(">")).upper()
+comp = str.maketrans("ACGT", "TGCA")
+rng = random.Random(29)
+out = [open(p, "w") for p in sys.argv[2:5]]
+for o in out:
+    o.write("@HD\tVN:1.4\tSO:unsorted\n")
+def molecule(lo, hi):
+    while True:
+        n = int(round(math.exp(rng.gauss(math.log(55), 0.45))))
+        if lo <= n <= hi:
+            break
+    while True:
+        p = rng.randrange(len(ref) - n)
+        if "N" not in ref[p:p + n]:
+            return p, n
+merged, pairs = 0, 0
+while merged < 400 or pairs < 80:
+    if merged < 400 and (pairs >= 80 or rng.random() < 0.83):
+        p, n = molecule(30, 89)
+        rec = "mrg_%d_%d\t4\t*\t0\t0\t*\t*\t0\t0\t%s\t%s\tFF:i:3\n" % (p, n, ref[p:p + n], "I" * n)
+        out[0].write(rec)
+        out[1].write(rec)
+        merged += 1
+    else:
+        p, n = molecule(90, 250)
+        m = ref[p:p + n]
+        r2 = m.translate(comp)[::-1][:50]
+        for o in (out[0], out[2]):
+            o.write("pair_%d_%d\t77\t*\t0\t0\t*\t*\t0\t0\t%s\t%s\n" % (p, n, m[:50], "I" * 50))
+            o.write("pair_%d_%d\t141\t*\t0\t0\t*\t*\t0\t0\t%s\t%s\n" % (p, n, r2, "I" * 50))
+        pairs += 1
+EOF
+aln "$TMP/mixed_default.sam" "${OPTS[@]}" "$IDX" "$TMP/mixed.sam"
+grep -q 'molecule lengths: .* (400 merged reads, 80 pairs' "$TMP/stderr" ||
+    { cat "$TMP/stderr" >&2; die "mixed: no molecule-length model of 400 merged reads and 80 pairs"; }
+"$PYTHON" -I - "$TMP/mixed_default.sam" <<'EOF' || die "mixed: pairs not all proper at their place"
+import sys
+bad = 0
+for line in open(sys.argv[1]):
+    f = line.split("\t")
+    if line.startswith("@") or not int(f[1]) & 1:
+        continue
+    _, p, n = f[0].split("_")
+    want = int(p) + 1 if int(f[1]) & 64 else int(p) + int(n) - 50 + 1
+    bad += not (int(f[1]) & 2) or int(f[3]) != want
+sys.exit(1 if bad else 0)
+EOF
+aln "$TMP/mixed_t3.sam" -t 3 --batch-size 60 "${OPTS[@]}" "$IDX" "$TMP/mixed.sam"
+aln "$TMP/mixed_t1.sam" -t 1 --batch-size 60 "${OPTS[@]}" "$IDX" "$TMP/mixed.sam"
+compare same-records "$TMP/mixed_t1.sam" "$TMP/mixed_t3.sam"
+aln "$TMP/merged_only_default.sam" "${OPTS[@]}" "$IDX" "$TMP/merged_only.sam"
+grep -v '^@' "$TMP/mixed_default.sam" | awk -F'\t' 'int($2 % 2) == 0' > "$TMP/a.txt"
+grep -v '^@' "$TMP/merged_only_default.sam" > "$TMP/b.txt"
+cmp -s "$TMP/a.txt" "$TMP/b.txt" || die "mixed: merged reads differ from a run without the pairs"
+aln "$TMP/mixed_compat.sam" --bwa-compat "${OPTS[@]}" "$IDX" "$TMP/mixed.sam"
+aln "$TMP/pairs_only_compat.sam" --bwa-compat "${OPTS[@]}" "$IDX" "$TMP/pairs_only.sam"
+grep -v '^@' "$TMP/mixed_compat.sam" | awk -F'\t' 'int($2 % 2) == 1' > "$TMP/a.txt"
+grep -v '^@' "$TMP/pairs_only_compat.sam" > "$TMP/b.txt"
+cmp -s "$TMP/a.txt" "$TMP/b.txt" || die "mixed: --bwa-compat pairs depend on the merged reads"
+aln "$TMP/mixed_q50.sam" --proper-quantile 0.5 "${OPTS[@]}" "$IDX" "$TMP/mixed.sam"
+n_proper=$(grep -v '^@' "$TMP/mixed_q50.sam" | awk -F'\t' 'int($2 / 64) % 2 == 1 && int($2 / 2) % 2 == 1' | wc -l)
+[[ $n_proper -gt 10 && $n_proper -lt 70 ]] || die "mixed: --proper-quantile 0.5 left $n_proper of 80 pairs proper"
+aln "$TMP/mixed_compat_q.sam" --bwa-compat --proper-quantile 0.5 "${OPTS[@]}" "$IDX" "$TMP/mixed.sam"
+grep -q -- '--proper-quantile ignored' "$TMP/stderr" || die "mixed: no warning for --proper-quantile with --bwa-compat"
+compare same-records "$TMP/mixed_compat.sam" "$TMP/mixed_compat_q.sam"
+pass "merged reads + pairs: one molecule-length model, all 80 pairs proper at their place; -t 3 = -t 1 (--batch-size 60); merged reads independent of the pairs; --bwa-compat pairs independent of the merged reads; --proper-quantile"
+
 finish

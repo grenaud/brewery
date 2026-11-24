@@ -65,6 +65,137 @@ bool occ_less(const Occ& a, const Occ& b) { return a.x < b.x || (a.x == b.x && a
 
 }  // namespace
 
+// ---------------------------------------------------------------------------------------
+// The molecule-length model (outside --bwa-compat; DESIGN §7.1)
+// ---------------------------------------------------------------------------------------
+
+void MoleculeLengthPool::add(int64_t len, bool merged) {
+    if (len < 1 || len >= static_cast<int64_t>(kMaxIsize)) return;
+    ++counts[static_cast<int32_t>(len)];
+    ++n;
+    if (merged) {
+        ++n_merged;
+        max_merged = std::max(max_merged, static_cast<int32_t>(len));
+    } else {
+        ++n_pairs;
+    }
+}
+
+namespace {
+
+constexpr int64_t kMinTailSamples = 80;    // K is at least this
+constexpr int64_t kMinEmpiricalTail = 20;  // k_e is at least this
+constexpr double kMinRate = 1e-4, kMaxRate = 2.0;
+
+}  // namespace
+
+MoleculeLengthModel::MoleculeLengthModel(const MoleculeLengthPool& pool, double ap_prior, int64_t l_pac,
+                                         double quantile)
+    : n_(pool.n), n_merged_(pool.n_merged), n_pairs_(pool.n_pairs), max_merged_(pool.max_merged) {
+    if (pool.n < static_cast<uint64_t>(kMinSamples)) return;
+    const auto n = static_cast<int64_t>(pool.n);
+    const int64_t big_k = std::min(n, std::max(kMinTailSamples, static_cast<int64_t>(std::ceil(std::sqrt(static_cast<double>(n))))));
+    const int64_t k_e = std::min(n, std::max(kMinEmpiricalTail, big_k / 4));
+    // From the longest sample down: x_K and x_e, the longest lengths with at least K and k_e
+    // samples at or above them, and the counts at or above them.
+    int64_t x_big = -1, x_e = -1, at_big = 0, at_e = 0, above = 0, next_above_e = -1;
+    int64_t prev_len = -1;
+    for (auto it = pool.counts.rbegin(); it != pool.counts.rend(); ++it) {
+        above += static_cast<int64_t>(it->second);
+        if (x_e < 0 && above >= k_e) {
+            x_e = it->first;
+            at_e = above;
+            next_above_e = prev_len;
+        }
+        if (x_big < 0 && above >= big_k) {
+            x_big = it->first;
+            at_big = above;
+            break;
+        }
+        prev_len = it->first;
+    }
+    double rate = kMaxRate;
+    if (x_e > x_big) {
+        rate = std::log(static_cast<double>(at_big) / static_cast<double>(at_e)) / static_cast<double>(x_e - x_big);
+    } else if (next_above_e > x_e) {  // ties at x_e: from x_e to the next longer length
+        int64_t beyond = 0;
+        for (auto it = pool.counts.upper_bound(static_cast<int32_t>(x_e)); it != pool.counts.end(); ++it)
+            beyond += static_cast<int64_t>(it->second);
+        rate = std::log(static_cast<double>(at_e) / static_cast<double>(std::max<int64_t>(beyond, 1))) /
+               static_cast<double>(next_above_e - x_e);
+    }
+    lambda_ = std::clamp(rate, kMinRate, kMaxRate);
+    x_e_ = x_e;
+    // ln S(l) for l in [0, x_e]: S(l) = (samples >= l) / n.
+    log_surv_.assign(static_cast<size_t>(x_e + 1), 0.0);
+    int64_t below = 0;  // samples < l
+    auto it = pool.counts.begin();
+    for (int64_t l = 0; l <= x_e; ++l) {
+        while (it != pool.counts.end() && it->first < l) {
+            below += static_cast<int64_t>(it->second);
+            ++it;
+        }
+        log_surv_[static_cast<size_t>(l)] = std::log(static_cast<double>(n - below) / static_cast<double>(n));
+    }
+    // Percentiles for the log: the smallest l with at least q% of the samples at or below it.
+    const int qs[4] = {25, 50, 75, 99};
+    int64_t cum = 0;
+    int qi = 0;
+    for (const auto& [len, c] : pool.counts) {
+        cum += static_cast<int64_t>(c);
+        while (qi < 4 && cum * 100 >= static_cast<int64_t>(qs[qi]) * n) pct_[qi++] = len;
+    }
+    if (quantile > 0.0 && quantile < 1.0) log_quantile_tail_ = std::log1p(-quantile);
+    log_prior_ = std::log(ap_prior / static_cast<double>(std::max<int64_t>(l_pac, 1)));
+    ok_ = true;
+}
+
+double MoleculeLengthModel::log_survival(int64_t l) const {
+    if (l <= 0) return 0.0;
+    if (l <= x_e_) return log_surv_[static_cast<size_t>(l)];
+    return log_surv_[static_cast<size_t>(x_e_)] - lambda_ * static_cast<double>(l - x_e_);
+}
+
+int64_t MoleculeLengthModel::threshold(int full_len0, int full_len1) const {
+    const int64_t own = std::max(full_len0, full_len1);
+    if (max_merged_ <= 0) return own;
+    return std::max<int64_t>(own, std::min<int64_t>(int64_t{max_merged_} + 1, int64_t{full_len0} + full_len1));
+}
+
+int64_t MoleculeLengthModel::bound(int64_t t) const {
+    const double at_t = log_survival(t);
+    const auto beyond = [&](int64_t l) {
+        const double limit = log_quantile_tail_ < 0.0 ? log_quantile_tail_ : log_prior_ + std::log(static_cast<double>(l));
+        return log_survival(l) - at_t < limit;
+    };
+    int64_t lo = std::max<int64_t>(t, 1), hi = static_cast<int64_t>(kMaxIsize);
+    if (lo >= hi || !beyond(hi)) return hi;
+    while (lo < hi) {  // the conditional tail decreases and the limit does not: one change point
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (beyond(mid)) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
+}
+
+int MoleculeLengthModel::penalty(int64_t l, int64_t t) const {
+    l = std::max(l, t);
+    const double at_t = log_survival(t);
+    const double upper = std::exp(log_survival(l) - at_t);           // P(L >= l | L >= t)
+    const double lower = -std::expm1(log_survival(l + 1) - at_t);    // P(L <= l | L >= t)
+    const double p = std::max(std::min(upper, lower), 1e-300);
+    return static_cast<int>(-4.343 * std::log(p) + .499);
+}
+
+int64_t MoleculeLengthModel::percentile(int q) const {
+    switch (q) {
+        case 25: return pct_[0];
+        case 50: return pct_[1];
+        case 75: return pct_[2];
+        default: return pct_[3];
+    }
+}
+
 InsertSizeEstimate infer_insert_size(const std::vector<PairSample>& pairs, double ap_prior, int64_t l_pac) {
     InsertSizeEstimate est;
     InsertSizeModel& ii = est.model;
@@ -156,6 +287,10 @@ int pair_ends(PairEnd p[2], const std::vector<MateHit>& hits0, const std::vector
     std::sort(arr.begin(), arr.end(), occ_less);
 
     const uint64_t max_len = static_cast<uint64_t>(std::max(p[0].full_len, p[1].full_len));
+    // The molecule-length model: this pair's threshold and bound (DESIGN §7.1).
+    const MoleculeLengthModel* ml = ii.lengths.get();
+    const int64_t t = ml ? ml->threshold(p[0].full_len, p[1].full_len) : 0;
+    const int64_t bound = ml ? ml->bound(t) : 0;
     const auto hit_of = [&](const Occ& o) -> const MateHit& { return (*hits[o.y & 1])[o.y >> 2]; };
     uint64_t o_score = kNone, subo_score = kNone;
     int o_n = 0, subo_n = 0;
@@ -165,13 +300,18 @@ int pair_ends(PairEnd p[2], const std::vector<MateHit>& hits0, const std::vector
         if (u.x == kNone || v.x <= u.x) return;
         const uint64_t l = v.x + static_cast<uint64_t>(p[v.y & 1].len) - u.x;
         if (l < max_len) return;
-        if (!((ii.high && static_cast<int64_t>(l) <= ii.high_bayesian) ||
-              (ii.high == 0 && static_cast<int64_t>(l) <= prm.max_insert)))
+        if (ml) {
+            if (static_cast<int64_t>(l) > bound) return;
+        } else if (!((ii.high && static_cast<int64_t>(l) <= ii.high_bayesian) ||
+                     (ii.high == 0 && static_cast<int64_t>(l) <= prm.max_insert))) {
             return;
+        }
         const MateHit &hu = hit_of(u), &hv = hit_of(v);
         if (hu.tid != hv.tid) return;
         uint64_t s = static_cast<uint64_t>(hv.score) + static_cast<uint64_t>(hu.score);
-        if (ii.high)
+        if (ml)
+            s += static_cast<uint64_t>(ml->penalty(static_cast<int64_t>(l), t));
+        else if (ii.high)
             s += static_cast<uint64_t>(static_cast<int>(
                 -4.343 * std::log(.5 * std::erfc(M_SQRT1_2 * std::fabs(static_cast<double>(l) - ii.avg) / ii.std)) + .499));
         s = s << 32 | static_cast<uint32_t>(hash_64(u.x << 32 | v.x));
@@ -343,6 +483,23 @@ void rescue_window(const PairEnd& anchor, int mate_len, const InsertSizeModel& i
         if (end < 0 || end > apos) end = apos;
     }
     beg = std::max(beg, contig_beg);
+    end = std::min(end, contig_end);
+}
+
+void rescue_window(const PairEnd& anchor, const PairEnd& mate, const MoleculeLengthModel& m, int64_t contig_beg,
+                   int64_t contig_end, int64_t& beg, int64_t& end) {
+    const int64_t shortest = std::max(anchor.full_len, mate.full_len);
+    const int64_t longest = m.bound(m.threshold(anchor.full_len, mate.full_len));
+    const auto apos = static_cast<int64_t>(anchor.fpos);
+    if (!anchor.reverse) {  // the mate is downstream, on the reverse strand, and ends the molecule
+        beg = apos + shortest - mate.len;
+        end = apos + longest;
+    } else {  // upstream, on the forward strand; the anchor ends the molecule
+        const int64_t right = apos + anchor.len;
+        beg = right - longest;
+        end = right - shortest + mate.len;
+    }
+    beg = std::max({beg, contig_beg, int64_t{0}});
     end = std::min(end, contig_end);
 }
 

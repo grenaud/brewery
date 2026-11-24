@@ -68,6 +68,11 @@ public:
     /// the pairs of an estimation iteration whose unpaired units it may reuse, since the pairs are
     /// aligned again for the output (damage_auto.hpp). An aligner without statistics ignores it.
     virtual void count_statistics(bool on) { (void)on; }
+    /// Molecule lengths of merged reads aligned earlier with the current options, whose results the
+    /// caller writes instead of submitting them again (--damage auto's reuse): they join the
+    /// molecule-length samples (DESIGN §7.1) with the next batch submitted, as if aligned in it.
+    /// Called from the thread that submits. The default ignores them.
+    virtual void add_molecule_lengths(std::vector<int32_t> lengths) { (void)lengths; }
     /// The constant model with rate `delta`.
     void restart_with_damage(double delta) { restart_with_damage(delta, 0.0, 0.0); }
 

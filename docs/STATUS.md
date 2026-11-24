@@ -979,6 +979,56 @@ gets MAPQ 0** whenever `--bwa-compat` is off (it keeps 25 and bwa's records). Fo
 Dev tooth M2_T: 167,062 -> 166,837 reads at MAPQ >= 25 (the 224 reads of the class), estimate 0.0769 / 0.26 /
 0.0058 -> 0.0765 / 0.26 / 0.0057.
 
+### 6.15 Insert sizes from merged reads and pairs (2026-11-24)
+
+Outside `--bwa-compat` the insert-size model is now one empirical distribution of molecule lengths, sampled by
+the merged reads (reference span, MAPQ ≥ 20) and the pairs (insert, both ends MAPQ ≥ 20), pooled over the
+batches in submission order; a pair is scored, bounded and rescued with that distribution conditional on the
+molecule being too long to have been merged (DESIGN §7.1, the author's decision). `--bwa-compat` keeps
+sampe's per-batch Gaussian of the pairs. New option `--proper-quantile` (default: sampe's Bayesian bound).
+
+Validation (development data only): 100,000 molecules cut from hg38 chr21 with the cth842 length distribution
+(gargammel `cth842.isize.gz`), double-stranded damage (30% at the ends, decaying by 35% per base), 0.3%
+sequencing errors, Illumina adapters, merged with `leeHom --ancientdna --seed 42` (BAM, FF flags kept);
+2x50, 2x75 and 2x125 reads, and a 2x125 set with 1,000 more molecules of 230 bp or more (cth842 tail),
+since 100,000 molecules leave only 3 pairs at 2x125. Truth from the read names (an end is correct within 5
+bp of its molecule end). `-n 0.01 -o 2 -l 16500 -t 1`, default damage model (estimated); index
+`data/paper/idx_dev/chr21`. CPU seconds for the whole run (merged reads included), one thread. "packed-sa":
+the code before this change (Gaussian of the pairs, per batch); "molecule lengths": this change.
+
+| set (pairs) | model | CPU s | proper | both ends correct | correct but not proper | mean end MAPQ | ends MAPQ ≥ 20 (wrong) |
+|---|---|---:|---:|---:|---:|---:|---|
+| 2x50 (4,310) | packed-sa | 17.2 | 4,285 (99.42%) | 3,978 | 20 | 50.56 | 7,453 (0) |
+| 2x50 (4,310) | molecule lengths | 16.4 | 4,310 (100%) | 3,983 | 0 | 50.65 | 7,454 (0) |
+| 2x75 (126) | packed-sa | 13.3 | 123 (97.62%) | 117 | 2 | 51.46 | 219 (0) |
+| 2x75 (126) | molecule lengths | 13.4 | 126 (100%) | 118 | 0 | 51.94 | 220 (0) |
+| 2x125 (3) | packed-sa | 12.9 | 3 (100%; no estimate, `--max-insert`) | 3 | 0 | 60.00 | 6 (0) |
+| 2x125 (3) | molecule lengths | 12.3 | 3 (100%) | 3 | 0 | 60.00 | 6 (0) |
+| 2x125 + long (710) | packed-sa | 15.9 | 710 (100%) | 681 | 0 | 54.14 | 1,299 (0) |
+| 2x125 + long (710) | molecule lengths | 15.7 | 710 (100%) | 681 | 0 | 54.14 | 1,299 (0) |
+
+* **Proper pairs.** The pairs that sampe's Gaussian left improper are the long tail it cannot describe: 2x50
+  molecules of 174-283 bp (its bound: 171 bp), 2x75 molecules of 230, 240 and 289 bp. The molecule-length
+  model's thresholds and bounds (log): 2x50 T = 90, B = 479; 2x75 T = 140, B = 503; 2x125 T = 239, B = 617;
+  2x125 + long T = 240, B = 601 (tail rate 0.058-0.065 per bp, from the longest 0.35% of the samples).
+* **Placement and pair MAPQ.** 5 (2x50) and 1 (2x75) more pairs with both ends correct (repeat ends placed
+  by the conditional insert penalty), no wrong end at MAPQ ≥ 20 in either model, mean end MAPQ equal or
+  slightly higher. On the 2x125 sets the records are byte for byte those of packed-sa.
+* **Merged reads** are byte for byte unchanged on every set; **`--bwa-compat`** output is byte for byte
+  that of packed-sa on every set. CPU time is unchanged within noise.
+* **Batches.** With `--batch-size 10000` (ten batches) the molecule-length model gives the same pairs as with
+  one batch on all sets (it pools the batches); sampe's model changes with the batch size (2x75: 13 pairs a
+  batch, so no estimate, and every pair is proper by `--max-insert`; one batch: 3 improper).
+* **Tests.** Unit: the model's empirical part and percentiles, the geometric tail and its robustness to
+  chimeric inserts, the threshold, the conditional bound (Bayesian and `--proper-quantile`; on an aDNA-like
+  distribution, bwa's Gaussian of all lengths bounds pairs below 200 bp, the conditional bound above every
+  2x75 and 2x125 pair), the penalty's monotonicity, the rescue window, the fallback; engine: merged reads and
+  pairs share one pool whether in one batch, two batches or as lengths only (`add_molecule_lengths`), and
+  `--bwa-compat` ignores merged reads. CLI (`cli.align` 6, `cli.damage_auto` 4c): a mixed rCRS input (every
+  pair proper at its place, `-t 3` = `-t 1`, merged records independent of the pairs, `--bwa-compat` pairs
+  independent of the merged reads), and `--damage auto` with reused merged reads equal to the plain run
+  (it fails if the reused merged reads' lengths are not pooled).
+
 ## 7. Known gaps and open decisions
 
 * **`--damage auto-const` (§6.11; `--damage auto` at the time).** The constant rate at the library mean loses damaged reads against the

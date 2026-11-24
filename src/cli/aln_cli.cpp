@@ -36,6 +36,7 @@ enum LongOnly : int {
     kOptApPrior,
     kOptNoMateSw,
     kOptForceIsize,
+    kOptProperQuantile,
     kOptTextMode,
     kOptHiRows,
     kOptRyErr,
@@ -92,6 +93,7 @@ const option kLongOpts[] = {
     {"ap-prior", required_argument, nullptr, kOptApPrior},
     {"no-mate-sw", no_argument, nullptr, kOptNoMateSw},
     {"force-isize", no_argument, nullptr, kOptForceIsize},
+    {"proper-quantile", required_argument, nullptr, kOptProperQuantile},
     {"io-threads", required_argument, nullptr, kOptIoThreads},
     {"cram-ref", required_argument, nullptr, kOptCramRef},
     {"batch-size", required_argument, nullptr, kOptBatchSize},
@@ -253,6 +255,14 @@ std::string aln_usage() {
         "  --ap-prior FLOAT      prior of a chimeric pair (sampe -c) [%g]\n"
         "  --no-mate-sw          disable the Smith-Waterman mate rescue (sampe -s)\n"
         "  --force-isize         ignore the insert-size estimate (sampe -A)\n"
+        "  --proper-quantile FLOAT  proper pairs up to this quantile of the conditional\n"
+        "                        molecule lengths instead of sampe's Bayesian bound from\n"
+        "                        --ap-prior; not with --bwa-compat [Bayesian]\n"
+        "  Insert sizes: by default merged reads and pairs are samples of one empirical\n"
+        "  molecule-length distribution, pooled over the batches so far; a pair is scored\n"
+        "  against it conditional on the molecule being too long to have been merged (longer\n"
+        "  than the longest merged read, at most the two mates' length; docs/DESIGN.md 7.1).\n"
+        "  --bwa-compat: sampe's Gaussian of each batch's pairs.\n"
         "\n"
         "BreWeRY options:\n"
         "  --damage auto|FLOAT|auto-const\n"
@@ -551,6 +561,11 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
                 break;
             case kOptNoMateSw: a.mate_sw = false; break;
             case kOptForceIsize: a.force_isize = true; break;
+            case kOptProperQuantile:
+                a.proper_quantile = parse_double(optarg, c);
+                if (a.proper_quantile <= 0.0 || a.proper_quantile >= 1.0)
+                    throw UsageError(strprintf("--proper-quantile %s: must be in (0, 1)", optarg));
+                break;
             case kOptIoThreads: cl.io_threads = parse_int(optarg, c, 0, 1024); break;
             case kOptCramRef: cl.input.cram_reference = optarg; break;
             case kOptBatchSize: cl.batch_size = static_cast<size_t>(parse_long(optarg, c, 1, 1L << 30)); break;
@@ -624,6 +639,10 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
                                                 : " (a fixed damage model is used: --damage FLOAT, --damage-decay or "
                                                   "--damage-floor given)"));
         ignored.clear();
+    }
+    if (a.bwa_compat && was_given(kOptProperQuantile)) {
+        cl.warnings.push_back("--proper-quantile ignored: --bwa-compat keeps sampe's Gaussian insert-size model");
+        a.proper_quantile = 0.0;
     }
     if (a.bwa_compat) {
         for (const auto& [o, name] : {std::pair<int, const char*>{kOptDamageDecay, "--damage-decay"},

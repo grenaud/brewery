@@ -85,6 +85,9 @@ struct AlnOptions {
     double ap_prior = 1e-5;     ///< sampe -c: prior of a chimeric pair
     bool mate_sw = true;        ///< sampe -s clears it: Smith-Waterman mate rescue
     bool force_isize = false;   ///< sampe -A: ignore the insert-size estimate (no rescue)
+    /// --proper-quantile: outside --bwa-compat, proper pairs reach up to this quantile of the
+    /// molecule lengths long enough to be a pair (DESIGN §7.1); 0 = bwa's Bayesian bound (-c).
+    double proper_quantile = 0.0;
 
     // ---- BreWeRY ------------------------------------------------------------
     /// --damage: constant probability that a reference C reads as T (or a G as A,
