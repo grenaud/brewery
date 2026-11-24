@@ -1320,12 +1320,12 @@ void Engine::Impl::infer_molecule_lengths_of_batch(Job& job) {
         const PairEnd& b = job.mates[1].end;
         const int64_t t = model->threshold(a.full_len, b.full_len);
         log_info("molecule lengths: %llu samples so far (%llu merged reads, %llu pairs; this batch %llu and %llu): "
-                 "(25, 50, 75, 99) percentiles (%lld, %lld, %lld, %lld), longest merged read %d, tail beyond %lld "
+                 "(25, 50, 75, 99) percentiles (%lld, %lld, %lld, %lld), merge limit %d, tail beyond %lld "
                  "decaying by %.4f per bp; %d+%d bp mates: molecules of at least %lld bp, proper up to %lld",
                  ull(model->n()), ull(model->n_merged()), ull(model->n_pairs()), ull(pool.n_merged - merged0),
                  ull(pool.n_pairs - pairs0), static_cast<long long>(model->percentile(25)),
                  static_cast<long long>(model->percentile(50)), static_cast<long long>(model->percentile(75)),
-                 static_cast<long long>(model->percentile(99)), model->max_merged(),
+                 static_cast<long long>(model->percentile(99)), model->merge_limit(),
                  static_cast<long long>(model->tail_start()), model->tail_rate(), a.full_len, b.full_len,
                  static_cast<long long>(t), static_cast<long long>(model->bound(t)));
         if (!opt.force_isize) isize.lengths = std::move(model);

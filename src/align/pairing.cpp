@@ -75,7 +75,7 @@ void MoleculeLengthPool::add(int64_t len, bool merged) {
     ++n;
     if (merged) {
         ++n_merged;
-        max_merged = std::max(max_merged, static_cast<int32_t>(len));
+        ++merged_counts[static_cast<int32_t>(len)];
     } else {
         ++n_pairs;
     }
@@ -86,12 +86,24 @@ namespace {
 constexpr int64_t kMinTailSamples = 80;    // K is at least this
 constexpr int64_t kMinEmpiricalTail = 20;  // k_e is at least this
 constexpr double kMinRate = 1e-4, kMaxRate = 2.0;
+constexpr int64_t kBoundTailScales = 10;   // bound() <= T + 10 x_e
 
 }  // namespace
 
 MoleculeLengthModel::MoleculeLengthModel(const MoleculeLengthPool& pool, double ap_prior, int64_t l_pac,
                                          double quantile)
-    : n_(pool.n), n_merged_(pool.n_merged), n_pairs_(pool.n_pairs), max_merged_(pool.max_merged) {
+    : n_(pool.n), n_merged_(pool.n_merged), n_pairs_(pool.n_pairs) {
+    // M: the m-th longest merged read (DESIGN §7.1).
+    if (pool.n_merged > 0) {
+        const auto m = std::max<uint64_t>(
+            kMergeLimitRank, static_cast<uint64_t>(std::ceil(kMergeLimitFraction * static_cast<double>(pool.n_merged))));
+        uint64_t seen = 0;
+        for (auto it = pool.merged_counts.rbegin(); it != pool.merged_counts.rend(); ++it) {
+            merge_limit_ = it->first;
+            seen += it->second;
+            if (seen >= m) break;  // fewer than m merged reads: the shortest of them
+        }
+    }
     if (pool.n < static_cast<uint64_t>(kMinSamples)) return;
     const auto n = static_cast<int64_t>(pool.n);
     const int64_t big_k = std::min(n, std::max(kMinTailSamples, static_cast<int64_t>(std::ceil(std::sqrt(static_cast<double>(n))))));
@@ -124,7 +136,10 @@ MoleculeLengthModel::MoleculeLengthModel(const MoleculeLengthPool& pool, double 
         rate = std::log(static_cast<double>(at_e) / static_cast<double>(std::max<int64_t>(beyond, 1))) /
                static_cast<double>(next_above_e - x_e);
     }
-    lambda_ = std::clamp(rate, kMinRate, kMaxRate);
+    // No heavier than an exponential distribution of mean x_e: a pure exponential reaches x_e at
+    // the k_e / n quantile with rate ln(n / k_e) / x_e >= ln(4) / x_e, so this floor binds only on
+    // ties or a flat stretch, where the two order statistics say little about the tail.
+    lambda_ = std::clamp(std::max(rate, 1.0 / static_cast<double>(std::max<int64_t>(x_e, 1))), kMinRate, kMaxRate);
     x_e_ = x_e;
     // ln S(l) for l in [0, x_e]: S(l) = (samples >= l) / n.
     log_surv_.assign(static_cast<size_t>(x_e + 1), 0.0);
@@ -158,8 +173,8 @@ double MoleculeLengthModel::log_survival(int64_t l) const {
 
 int64_t MoleculeLengthModel::threshold(int full_len0, int full_len1) const {
     const int64_t own = std::max(full_len0, full_len1);
-    if (max_merged_ <= 0) return own;
-    return std::max<int64_t>(own, std::min<int64_t>(int64_t{max_merged_} + 1, int64_t{full_len0} + full_len1));
+    if (merge_limit_ <= 0) return own;
+    return std::max<int64_t>(own, std::min<int64_t>(int64_t{merge_limit_} + 1, int64_t{full_len0} + full_len1));
 }
 
 int64_t MoleculeLengthModel::bound(int64_t t) const {
@@ -168,7 +183,11 @@ int64_t MoleculeLengthModel::bound(int64_t t) const {
         const double limit = log_quantile_tail_ < 0.0 ? log_quantile_tail_ : log_prior_ + std::log(static_cast<double>(l));
         return log_survival(l) - at_t < limit;
     };
-    int64_t lo = std::max<int64_t>(t, 1), hi = static_cast<int64_t>(kMaxIsize);
+    // At most T + 10 x_e: sampe's high_bayesian stops at avg + 10 sd, and 10 x_e is ten means of the
+    // heaviest tail the rate floor allows.
+    int64_t lo = std::max<int64_t>(t, 1);
+    const int64_t hi_cap = std::max<int64_t>(t, 0) + kBoundTailScales * std::max<int64_t>(x_e_, 1);
+    int64_t hi = std::min(static_cast<int64_t>(kMaxIsize), hi_cap);
     if (lo >= hi || !beyond(hi)) return hi;
     while (lo < hi) {  // the conditional tail decreases and the limit does not: one change point
         const int64_t mid = lo + (hi - lo) / 2;
@@ -182,7 +201,9 @@ int MoleculeLengthModel::penalty(int64_t l, int64_t t) const {
     l = std::max(l, t);
     const double at_t = log_survival(t);
     const double upper = std::exp(log_survival(l) - at_t);           // P(L >= l | L >= t)
-    const double lower = -std::expm1(log_survival(l + 1) - at_t);    // P(L <= l | L >= t)
+    double lower = -std::expm1(log_survival(l + 1) - at_t);          // P(L <= l | L >= t)
+    // In the empirical part this is 0 up to the first sample at or above t: count half a sample.
+    if (t <= x_e_) lower = std::max(lower, 0.5 / (static_cast<double>(n_) * std::exp(at_t)));
     const double p = std::max(std::min(upper, lower), 1e-300);
     return static_cast<int>(-4.343 * std::log(p) + .499);
 }

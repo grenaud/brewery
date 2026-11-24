@@ -737,7 +737,7 @@ TEST_CASE("align.engine.batches_do_not_depend_on_threads") {
 }
 
 TEST_CASE("align.engine.pairs_follow_sampe") {
-    // 50 FR pairs of 40 bp mates from 230-270 bp fragments of chrA's unique parts give the
+    // 80 FR pairs of 40 bp mates from 230-270 bp fragments of chrA's unique parts give the
     // batch's insert-size model; planted pairs exercise a mate rescue, a repeat mate placed by
     // its pair, a discordant pair and a pair with an unmappable mate.
     const Fixture& f = fixture();
@@ -760,7 +760,8 @@ TEST_CASE("align.engine.pairs_follow_sampe") {
         u.r2 = mate(name, dna::reverse_complement_copy(s2), ReadKind::Mate2);
         units.push_back(std::move(u));
     };
-    while (truth.size() < 50) {
+    constexpr size_t kPairs = 80;
+    while (truth.size() < kPairs) {
         const size_t len = 230 + rng() % 41, start = rng() % (f.chr_a.size() - len);
         if (in_repeat(start, start + 40) || in_repeat(start + len - 40, start + len)) continue;
         add_pair("p" + std::to_string(truth.size()), f.chr_a.substr(start, 40), f.chr_a.substr(start + len - 40, 40));
@@ -797,7 +798,7 @@ TEST_CASE("align.engine.pairs_follow_sampe") {
         for (size_t i = 0; i < truth.size(); ++i) CHECK(rc[i].pair.proper);
     }
 
-    // Default: the molecule-length model of the 50 good pairs (no merged reads: no conditioning
+    // Default: the molecule-length model of the 80 good pairs (at least 80 samples) (no merged reads: no conditioning
     // beyond the mates' own length).
     Engine e(f.prefix, adna_options());
     std::vector<UnitResult> res;
@@ -806,7 +807,7 @@ TEST_CASE("align.engine.pairs_follow_sampe") {
     REQUIRE(est.ok);
     REQUIRE(est.model.lengths);
     const MoleculeLengthModel& ml = *est.model.lengths;
-    CHECK_EQ(ml.n_pairs(), uint64_t{50});
+    CHECK_EQ(ml.n_pairs(), uint64_t{kPairs});
     CHECK_EQ(ml.n_merged(), uint64_t{0});
     CHECK_EQ(ml.threshold(40, 40), int64_t{40});
     CHECK(est.p50 >= 240 && est.p50 <= 260);
@@ -823,7 +824,7 @@ TEST_CASE("align.engine.pairs_follow_sampe") {
         CHECK_EQ(r.r1.sm, 37);
         CHECK_EQ(r.r2.am, 37);
     }
-    const UnitResult& rescue = res[50];
+    const UnitResult& rescue = res[kPairs];
     REQUIRE(rescue.r2.mapped);
     CHECK(rescue.pair.proper);
     CHECK_EQ(rescue.r2.xt, 'M');
@@ -839,7 +840,7 @@ TEST_CASE("align.engine.pairs_follow_sampe") {
     CHECK_EQ(rescue.r1.sm, 29);
     CHECK_EQ(rescue.r2.sm, 29);
 
-    const UnitResult& rep = res[51];
+    const UnitResult& rep = res[kPairs + 1];
     REQUIRE(rep.r2.mapped);
     CHECK(rep.pair.proper);
     CHECK_EQ(rep.r2.pos, int64_t{1210});
@@ -849,7 +850,7 @@ TEST_CASE("align.engine.pairs_follow_sampe") {
     CHECK_EQ(rep.r2.sm, 0);
     CHECK_EQ(rep.r2.xa, std::string("chrA,-311,40M,0;"));  // the other copy, not the final position
 
-    const UnitResult& disc = res[52];
+    const UnitResult& disc = res[kPairs + 2];
     REQUIRE(disc.r1.mapped && disc.r2.mapped);
     CHECK(!disc.pair.proper);
     CHECK_EQ(disc.r2.tid, 1);
@@ -857,7 +858,7 @@ TEST_CASE("align.engine.pairs_follow_sampe") {
     CHECK_EQ(disc.r1.sm, 37);
     CHECK_EQ(disc.r1.am, 37);
 
-    const UnitResult& lone = res[53];
+    const UnitResult& lone = res[kPairs + 3];
     REQUIRE(lone.r1.mapped);
     CHECK(!lone.r2.mapped);
     CHECK(!lone.pair.proper);
@@ -866,8 +867,8 @@ TEST_CASE("align.engine.pairs_follow_sampe") {
     CHECK_EQ(lone.r1.am, 0);
 
     const EngineStats st = e.stats();
-    CHECK_EQ(st.pairs, uint64_t{54});
-    CHECK_EQ(st.proper, uint64_t{52});
+    CHECK_EQ(st.pairs, uint64_t{kPairs + 4});
+    CHECK_EQ(st.proper, uint64_t{kPairs + 2});
     CHECK_EQ(st.sw_singletons_mated, uint64_t{1});
 
     // Without an estimate (too few pairs) pairs are bounded by --max-insert and nothing is rescued.
@@ -880,7 +881,7 @@ TEST_CASE("align.engine.pairs_follow_sampe") {
         return c;
     };
     std::vector<ReadUnit> few;
-    for (const size_t i : {0, 1, 2, 3, 4, 50}) few.push_back(copy_unit(units[i]));
+    for (const size_t i : {size_t{0}, size_t{1}, size_t{2}, size_t{3}, size_t{4}, kPairs}) few.push_back(copy_unit(units[i]));
     AlnOptions small = adna_options();
     small.max_insert = 200;
     Engine e2(f.prefix, small);
@@ -892,7 +893,7 @@ TEST_CASE("align.engine.pairs_follow_sampe") {
 
 TEST_CASE("align.engine.merged_reads_and_pairs_share_one_length_model") {
     // Merged reads of 35-60 bp and 2x40 pairs of 100-200 bp molecules from chrA's unique parts: the
-    // pairs are scored conditional on molecules longer than the longest merged read (DESIGN §7.1).
+    // pairs are scored conditional on molecules longer than the merge limit (DESIGN §7.1).
     const Fixture& f = fixture();
     std::mt19937 rng(1357);
     const auto unique_at = [](size_t b, size_t e) {
@@ -964,8 +965,8 @@ TEST_CASE("align.engine.merged_reads_and_pairs_share_one_length_model") {
     const MoleculeLengthModel& ml = *est.model.lengths;
     CHECK_EQ(ml.n_merged(), uint64_t{150});
     CHECK_EQ(ml.n_pairs(), uint64_t{30});
-    CHECK(ml.max_merged() >= 50 && ml.max_merged() <= 60);
-    CHECK_EQ(ml.threshold(40, 40), int64_t{ml.max_merged()} + 1);
+    CHECK(ml.merge_limit() >= 50 && ml.merge_limit() <= 60);
+    CHECK_EQ(ml.threshold(40, 40), int64_t{ml.merge_limit()} + 1);
     const std::vector<UnitResult> mixed_pairs = pair_results(res);
     for (size_t i = 0; i < pairs.size(); ++i) {
         const UnitResult& r = mixed_pairs[i];

@@ -674,17 +674,29 @@ rest of their input batch (`Aligner::add_molecule_lengths`), so the pool is that
 
 **The model (`MoleculeLengthModel`).** n samples; K = max(80, ⌈√n⌉) and k_e = max(20, K/4); x_K and x_e are
 the K-th and k_e-th longest samples. The survival S(l) = P(L ≥ l) is the empirical one up to x_e, and beyond
-it a geometric tail S(x_e + d) = S(x_e) e^(−λd) with λ = ln(S(x_K)/S(x_e)) / (x_e − x_K), clamped to
-[10⁻⁴, 2]. Rationale: aDNA fragment lengths decay exponentially above the mode (random strand breaks), so
+it a geometric tail S(x_e + d) = S(x_e) e^(−λd) with λ = ln(S(x_K)/S(x_e)) / (x_e − x_K), at least 1/x_e
+and clamped to [10⁻⁴, 2]. Rationale: aDNA fragment lengths decay exponentially above the mode (random strand breaks), so
 the tail is well described by one rate, and the memoryless tail makes the conditional distribution beyond the
 data well defined. The rate is a quantile estimate (it uses two order statistics, not the mean excess), so a
 few chimeric inserts in the pool move neither λ nor the bound (unit test); with more data K/n falls and the
-tail estimate moves further out, as far as the data allow.
+tail estimate moves further out, as far as the data allow. The floor 1/x_e says the tail is no heavier than
+an exponential distribution of mean x_e. A pure exponential reaches x_e at the k_e/n quantile with rate
+ln(n/k_e)/x_e ≥ ln(4)/x_e, so the floor binds only when ties or a flat stretch between x_K and x_e leave the
+two order statistics with little to say (it never bound in the validation, where λ ≈ 0.06 against floors of
+0.004 to 0.008). Without it, a near-zero rate (a pool of 20 to 100 samples with a gap or ties) would put the
+Bayesian bound, and so the rescue window, tens of kb out. The model also needs at least 80 samples (see
+Fallback), so the rate always rests on at least 60 samples between x_K and x_e.
 
 **Conditioning.** For mates of full lengths r1, r2 the threshold is
-T = max(max(r1, r2), min(M + 1, r1 + r2)), M the longest merged read in the pool (no merged reads: T =
-max(r1, r2), sampe's own lower bound on an insert). M estimates the merger's limit (r1 + r2 minus its
-minimum overlap: 239 bp for leeHom with 2x125 reads); the cap r1 + r2 holds because mates that do not
+T = max(max(r1, r2), min(M + 1, r1 + r2)), where the merge limit M is the m-th longest merged read in the
+pool, m = max(3, ⌈10⁻⁶ n_merged⌉) (no merged reads: T = max(r1, r2), sampe's own lower bound on an insert).
+M estimates the merger's limit (r1 + r2 minus its minimum overlap: 239 bp for leeHom with 2x125 reads). It
+is not the longest merged read: the pool is cumulative, so one outlier (a read labeled merged that was not, a
+large deletion in the alignment) would raise T for the rest of the input. The m-th longest ignores up to
+m − 1 such reads, and m grows with the pool, because the outliers grow with it, as do the merged reads near a
+real limit (on cth842, 8.5 molecules per million lie within 10 bp of the 2x125 limit, so at 10⁷ merged reads
+m = 10 against about 85 such reads). The cost is a T a little low where few molecules reach the limit
+(realistic 2x125: the 3rd longest merged read is 219 bp, the longest 238). The cap r1 + r2 holds because mates that do not
 overlap cannot be merged (it also keeps a short-read pair from being conditioned on the longest merged reads
 of longer reads in the same input). The conditional distribution is S_G(l) = S(l)/S(T) for l ≥ T. A T that is
 too high only makes the bound more permissive; a T that is too low (few molecules near the merge limit)
@@ -694,11 +706,17 @@ lowers the bound by at most the gap.
 conditional distribution at the insert l: p = min(P(L ≤ l | L ≥ T), P(L ≥ l | L ≥ T)). For a Gaussian this is
 sampe's penalty; it is about 3 at the conditional median and rises on both sides (monotone, unit test). An
 insert below T (mates that should have been merged, a failed merge) costs as much as T: the model has no
-merge-failure rate to say how much less likely it is. Candidates are FR inserts in [max(r1, r2), B], as sampe.
+merge-failure rate to say how much less likely it is. Where T lies in the empirical part, the lower tail
+P(L ≤ l | L ≥ T) is 0 up to the first sample at or above T (T = M + 1 below the shortest pair insert, or a T
+lowered by the cap r1 + r2); it is then counted as half a sample, at least 0.5/N_T with N_T the samples at or
+above T, so such an insert costs about 4.343 ln(2 N_T) (24 for 126 samples) and not an unbounded penalty
+that would decide the pair and its MAPQ on its own. Beyond x_e the geometric tail is never 0. Candidates are FR inserts in [max(r1, r2), B], as sampe.
 
 **Proper-pair bound.** B = the smallest l ≥ T at which the conditional tail drops below the prior of a
 chimeric pair at that distance, S_G(l) < ap_prior · l / l_pac (sampe's `high_bayesian` rule, `-c`), at most
-100,000. `--proper-quantile q` replaces it by the q quantile of the conditional distribution
+100,000, and at most T + 10 x_e: sampe's `high_bayesian` loop stops at avg + 10 sd, and 10 x_e is ten
+means of the heaviest tail the rate floor allows (the cap never binds in the validation, where B − T is
+below 3 x_e). `--proper-quantile q` replaces it by the q quantile of the conditional distribution
 (S_G(l) < 1 − q); it is meant for libraries where the Bayesian bound is too permissive.
 
 **Mate rescue.** The Smith-Waterman window covers the mate's place for every insert in [max(r1, r2), B] (on
@@ -706,13 +724,14 @@ the strand sampe looks at), clipped to the anchor's contig. The chimeric prior o
 is estimated as in `infer_isize`: max(0.01 (n_ap + 0.01)/n_good, `-c`), n_ap the batch's good pairs beyond
 their bound.
 
-**Fallback.** With fewer than 20 samples in the pool (sampe's minimum of good pairs) there is no model: pairs
-are bounded by `--max-insert`, with no insert penalty and no rescue, as sampe without an estimate.
+**Fallback.** With fewer than 80 samples in the pool (K's minimum, so that λ always rests on at least 60
+samples between x_K and x_e; sampe asks for 20 good pairs, but merged reads count here) there is no model:
+pairs are bounded by `--max-insert`, with no insert penalty and no rescue, as sampe without an estimate.
 `--force-isize` (sampe `-A`) does the same. Since the pool only grows, sampe's "previous batch's model" is
 part of it.
 
 **Log.** Each batch with pairs logs the pool (samples, merged reads, pairs), its quartiles and 99th
-percentile, M, x_e and λ, and the threshold and bound of the batch's first pair.
+percentile, the merge limit M, x_e and λ, and the threshold and bound of the batch's first pair.
 
 Validation on simulated leeHom libraries of 100,000 cth842 molecules (STATUS §6.15): every pair proper on
 2x50, 2x75 and 2x125 (sampe's model: 99.42% and 97.62% on 2x50 and 2x75, where the improper pairs are the
@@ -729,7 +748,7 @@ and no locks on the index. Output is written in input order.
 **Pipelined batches (2026-11-15).** The per-read cost is extremely heavy-tailed on hg38 (a real tooth:
 median 0.5 ms, p99.99 36 s, single reads up to 40 min: near-homopolymers in RY space and Alu-like
 repeats with 10^5-10^7 candidate rows), so a barrier at the end of every batch left the other threads
-idle behind one read (6 threads: 56% utilisation with `--damage 0.3`, 78% with the estimate). The
+idle behind one read (6 threads: 56% utilization with `--damage 0.3`, 78% with the estimate). The
 batches are therefore pipelined (`Aligner::submit` / `collect`, `Engine`'s worker pool):
 * The engine keeps `-t` pool threads for the whole run. Every submitted batch is a job cut into chunks of
   64 units; a thread takes the next chunk of the *oldest* job that has one, so threads move on to the
@@ -754,7 +773,7 @@ batches are therefore pipelined (`Aligner::submit` / `collect`, `Engine`'s worke
   parameters (reset Worker state, RNG seeded from the read name), and pairs on the batches before
   theirs, in order. The output equals the unpipelined code byte for byte for any `-t` and batch size
   (`cli.threads`, `unit.damage_auto` pipelined_batches / speculative_sub_chunks); the log's
-  `worker threads:` line reports the pool's utilisation.
+  `worker threads:` line reports the pool's utilization.
 * Single reads that take many minutes remain the limit: once the window of 3 batches is drained, the
   threads wait for the oldest. The cure for those is a lower per-read cost (STATUS §6.13).
 

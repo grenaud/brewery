@@ -34,11 +34,11 @@ class Reference;
 /// have MAPQ >= 20 and lie on one contig in FR orientation; lengths of 100,000 or more are left
 /// out, as in infer_isize. The engine adds a batch's samples in pass 2, in submission order.
 struct MoleculeLengthPool {
-    std::map<int32_t, uint64_t> counts;  ///< length -> samples
+    std::map<int32_t, uint64_t> counts;         ///< length -> samples
+    std::map<int32_t, uint64_t> merged_counts;  ///< length -> merged-read samples (for the merge limit)
     uint64_t n = 0;
     uint64_t n_merged = 0;
     uint64_t n_pairs = 0;
-    int32_t max_merged = 0;              ///< the longest merged read sampled (0: none)
 
     /// Adds one sample (ignored if not in [1, 100000)).
     void add(int64_t len, bool merged);
@@ -50,11 +50,17 @@ struct MoleculeLengthPool {
 /// S(x_e + d) = S(x_e) exp(-lambda d), whose rate comes from the empirical survival between the
 /// K-th and the k_e-th longest samples: lambda = ln(S(x_K) / S(x_e)) / (x_e - x_K) (aDNA fragment
 /// lengths decay exponentially above the mode; a quantile estimate, which a few chimeric inserts
-/// do not move). A pair of mates of full lengths r1, r2 is scored with the distribution of L
-/// conditional on L >= T, T = threshold(r1, r2).
+/// do not move), at least 1 / x_e (no heavier than an exponential distribution of mean x_e). A pair of mates of full lengths r1, r2
+/// is scored with the distribution of L conditional on L >= T, T = threshold(r1, r2).
 class MoleculeLengthModel {
 public:
-    static constexpr int64_t kMinSamples = 20;  ///< fewer: no model (as infer_isize's 20 good pairs)
+    /// Fewer samples: no model (pairs are bounded by --max-insert). K's minimum, so the tail rate
+    /// always rests on at least 60 samples between x_K and x_e.
+    static constexpr int64_t kMinSamples = 80;
+    /// The merge limit M is the m-th longest merged read, m = max(3, ceil(1e-6 n_merged)): a few
+    /// outliers (a read labeled merged that was not, a large deletion) do not raise it.
+    static constexpr int64_t kMergeLimitRank = 3;
+    static constexpr double kMergeLimitFraction = 1e-6;
 
     /// `ap_prior` and `l_pac` give bwa's Bayesian bound (bound()); `quantile` in (0, 1) replaces it
     /// by that quantile of the conditional distribution (--proper-quantile; 0 = Bayesian).
@@ -65,22 +71,24 @@ public:
     double log_survival(int64_t l) const;
     /// T: a pair of mates of full lengths r1, r2 is a molecule of at least max(r1, r2) bp (sampe's
     /// own lower bound) and, when the pool has merged reads, one too long to have been merged: longer
-    /// than the longest merged read, at most r1 + r2 (mates that do not overlap cannot be merged).
+    /// than the merge limit M, at most r1 + r2 (mates that do not overlap cannot be merged).
     int64_t threshold(int full_len0, int full_len1) const;
     /// The maximum insert of a proper pair with threshold t: the smallest l >= t at which the
     /// conditional tail S(l) / S(t) drops below ap_prior * l / l_pac (bwa's high_bayesian rule), or
-    /// below 1 - quantile; at most 100,000.
+    /// below 1 - quantile; at most t + 10 x_e (sampe's 10 sd ceiling) and 100,000.
     int64_t bound(int64_t t) const;
     /// The pair score's insert penalty, bwa's form -4.343 ln(p) (rounded), p the smaller tail of the
     /// conditional distribution at l: min(P(L <= l | L >= t), P(L >= l | L >= t)). Inserts below t
-    /// (mates that should have been merged) cost as much as t.
+    /// (mates that should have been merged) cost as much as t. Where t lies in the empirical part,
+    /// the lower tail is at least half a sample, 0.5 / (samples >= t), so a stretch above t without
+    /// samples costs about 4.343 ln(2 N_t), not an infinite penalty.
     int penalty(int64_t l, int64_t t) const;
 
     // Diagnostics (log, tests).
     uint64_t n() const { return n_; }
     uint64_t n_merged() const { return n_merged_; }
     uint64_t n_pairs() const { return n_pairs_; }
-    int32_t max_merged() const { return max_merged_; }
+    int32_t merge_limit() const { return merge_limit_; }  ///< M (0: no merged reads)
     int64_t tail_start() const { return x_e_; }       ///< x_e
     double tail_rate() const { return lambda_; }      ///< lambda
     int64_t percentile(int q) const;                  ///< 25, 50, 75 or 99 (empirical)
@@ -88,7 +96,7 @@ public:
 private:
     bool ok_ = false;
     uint64_t n_ = 0, n_merged_ = 0, n_pairs_ = 0;
-    int32_t max_merged_ = 0;
+    int32_t merge_limit_ = 0;
     int64_t x_e_ = 0;
     double lambda_ = 0.0;
     std::vector<double> log_surv_;  ///< ln S(l) for l in [0, x_e]

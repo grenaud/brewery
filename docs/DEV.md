@@ -482,7 +482,7 @@ default 262,144 units = sampe's 0x40000 reads):
    estimate the previous batch's model is used, else pairs are bounded by `--max-insert` and nothing is
    rescued. Otherwise the batch's merged reads and pairs join the molecule-length pool
    (`MoleculeLengthPool`, every batch so far) and the batch gets its `MoleculeLengthModel` (DESIGN §7.1;
-   fewer than 20 samples: the `--max-insert` fallback). A batch with merged reads but no pairs runs this
+   fewer than 80 samples: the `--max-insert` fallback). A batch with merged reads but no pairs runs this
    pass too, to add its samples.
 3. Per pair, `pair_ends` (bwa's `pairing`: FR orientation, best pair score = both scores + insert
    penalty, sampe's MAPQ rules; an end moves to its hit in the best pair), XA as sampe chooses it, then

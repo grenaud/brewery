@@ -1009,8 +1009,9 @@ the code before this change (Gaussian of the pairs, per batch); "molecule length
 
 * **Proper pairs.** The pairs that sampe's Gaussian left improper are the long tail it cannot describe: 2x50
   molecules of 174-283 bp (its bound: 171 bp), 2x75 molecules of 230, 240 and 289 bp. The molecule-length
-  model's thresholds and bounds (log): 2x50 T = 90, B = 479; 2x75 T = 140, B = 503; 2x125 T = 239, B = 617;
-  2x125 + long T = 240, B = 601 (tail rate 0.058-0.065 per bp, from the longest 0.35% of the samples).
+  model's thresholds and bounds (log): 2x50 T = 90, B = 479; 2x75 T = 140, B = 503; 2x125 T = 220, B = 598
+  (merge limit 219 bp, the 3rd longest merged read; the longest is 238); 2x125 + long T = 240, B = 601 (tail
+  rate 0.058-0.065 per bp, from the longest 0.35% of the samples; B − T below 3 x_e everywhere).
 * **Placement and pair MAPQ.** 5 (2x50) and 1 (2x75) more pairs with both ends correct (repeat ends placed
   by the conditional insert penalty), no wrong end at MAPQ ≥ 20 in either model, mean end MAPQ equal or
   slightly higher. On the 2x125 sets the records are byte for byte those of packed-sa.
@@ -1028,6 +1029,17 @@ the code before this change (Gaussian of the pairs, per batch); "molecule length
   pair proper at its place, `-t 3` = `-t 1`, merged records independent of the pairs, `--bwa-compat` pairs
   independent of the merged reads), and `--damage auto` with reused merged reads equal to the plain run
   (it fails if the reused merged reads' lengths are not pooled).
+* **Review fixes (2026-11-24).** (1) The model needs 80 samples, not 20, so the tail rate always rests on at
+  least 60 samples between x_K and x_e; the rate is at least 1/x_e and the bound at most T + 10 x_e (sampe's
+  10 sd ceiling), so a pool with a gap or ties can no longer put the bound and the rescue window tens of kb
+  out. (2) The penalty's lower tail counts half a sample where the empirical part has none between T and the
+  insert (it was 0, a penalty of about 3,000). (3) The merge limit M is the m-th longest merged read,
+  m = max(3, ⌈10⁻⁶ n_merged⌉), not the longest, so one outlier merged read does not raise T for the rest of the
+  input. On the four validation sets (default, `--bwa-compat` and `--batch-size 10000`) the records are byte for
+  byte those before the fixes; only the 2x125 log changes (T 239 to 220, B 617 to 598). New unit tests:
+  `molecule_model_fallback` (20 to 79 samples give no model), `molecule_model_tail_floor_and_cap`,
+  `molecule_model_merge_limit_outliers`, and a sparse stretch above T in `molecule_model_penalty`;
+  `pairs_follow_sampe` now has 80 pairs.
 
 ## 7. Known gaps and open decisions
 

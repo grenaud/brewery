@@ -191,7 +191,8 @@ Without a mode, BreWeRY uses `--fast` (`-n 0.02 -o 2 -l 16500`) with the estimat
 - **Insert sizes** (docs/DESIGN.md §7.1): by default merged reads and pairs are samples of one empirical
   molecule-length distribution, pooled over the batches so far. leeHom merges every molecule whose mates
   overlap, so the pairs are its long tail: a pair is scored against the distribution conditional on the
-  molecule being longer than the longest merged read (at most the two mates' length), and is proper up
+  molecule being longer than the merge limit (the 3rd longest merged read; at most the two mates'
+  length), and is proper up
   to sampe's Bayesian bound on that conditional distribution (`--ap-prior`), or up to its
   `--proper-quantile`. `--bwa-compat` keeps sampe's Gaussian of each batch's pairs.
 - **Read group:** `-r '@RG\tID:..'`.

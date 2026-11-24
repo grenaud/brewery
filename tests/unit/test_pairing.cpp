@@ -913,9 +913,10 @@ TEST_CASE("align.pairing.molecule_model_empirical_part") {
     pool.add(0, true);       // ignored
     pool.add(100000, true);  // ignored, as infer_isize's inserts of 100,000 or more
     CHECK_EQ(pool.n, uint64_t{100});
-    CHECK_EQ(pool.max_merged, 100);
+    CHECK_EQ(pool.merged_counts.size(), size_t{100});
     const MoleculeLengthModel m(pool, 1e-5, kChr21);
     REQUIRE(m.ok());
+    CHECK_EQ(m.merge_limit(), 98);  // the 3rd longest merged read
     CHECK_EQ(m.percentile(25), int64_t{25});
     CHECK_EQ(m.percentile(50), int64_t{50});
     CHECK_EQ(m.percentile(75), int64_t{75});
@@ -950,8 +951,14 @@ TEST_CASE("align.pairing.molecule_model_geometric_tail") {
 }
 
 TEST_CASE("align.pairing.molecule_model_fallback") {
+    // Below 80 samples (K's minimum) there is no model: the tail rate would rest on one gap or tie.
+    for (int n = 20; n < 80; ++n) {
+        MoleculeLengthPool small;
+        for (int k = 0; k < n; ++k) small.add(40 + (k * 37) % 60, k % 7 != 0);
+        CHECK(!MoleculeLengthModel(small, 1e-5, kChr21).ok());
+    }
     MoleculeLengthPool pool;
-    for (int k = 0; k < 19; ++k) pool.add(60 + k, true);
+    for (int k = 0; k < 79; ++k) pool.add(60 + k % 30, true);
     CHECK(!MoleculeLengthModel(pool, 1e-5, kChr21).ok());
     pool.add(200, false);
     const MoleculeLengthModel m(pool, 1e-5, kChr21);
@@ -981,16 +988,82 @@ TEST_CASE("align.pairing.molecule_model_fallback") {
 
 TEST_CASE("align.pairing.molecule_model_threshold") {
     MoleculeLengthPool pairs_only;
-    for (int k = 0; k < 30; ++k) pairs_only.add(200 + k, false);
+    for (int k = 0; k < 80; ++k) pairs_only.add(200 + k, false);
     const MoleculeLengthModel p(pairs_only, 1e-5, kChr21);
+    REQUIRE(p.ok());
+    CHECK_EQ(p.merge_limit(), 0);
     CHECK_EQ(p.threshold(50, 60), int64_t{60});  // no merged reads: the mates' own length
     MoleculeLengthPool mixed = pairs_only;
     mixed.add(89, true);
     const MoleculeLengthModel m(mixed, 1e-5, kChr21);
-    CHECK_EQ(m.max_merged(), 89);
-    CHECK_EQ(m.threshold(50, 50), int64_t{90});   // longer than the longest merged read
+    CHECK_EQ(m.merge_limit(), 89);  // fewer than 3 merged reads: the shortest of them
+    CHECK_EQ(m.threshold(50, 50), int64_t{90});   // longer than the merge limit
     CHECK_EQ(m.threshold(40, 40), int64_t{80});   // mates that do not overlap cannot be merged
     CHECK_EQ(m.threshold(100, 30), int64_t{100});  // at least the longer mate
+}
+
+TEST_CASE("align.pairing.molecule_model_merge_limit_outliers") {
+    // 2x50 reads, merged up to 89 bp. One or two outlier merged reads (a read labeled merged that was
+    // not, a large deletion) do not raise the merge limit, so T and the bound stay put; the pool is
+    // cumulative, so a single maximum would keep T = r1 + r2 for the rest of the input.
+    const MoleculeLengthPool pool = adna_pool(1e5, 89);
+    const MoleculeLengthModel m(pool, 1e-5, kChr21);
+    REQUIRE(m.ok());
+    CHECK_EQ(m.merge_limit(), 89);
+    const int64_t t = m.threshold(50, 50), b = m.bound(t);
+    CHECK_EQ(t, int64_t{90});
+    MoleculeLengthPool one = pool;
+    one.add(5000, true);
+    const MoleculeLengthModel m1(one, 1e-5, kChr21);
+    CHECK_EQ(m1.merge_limit(), 89);
+    CHECK_EQ(m1.threshold(50, 50), t);
+    CHECK(std::llabs(m1.bound(t) - b) <= 10);
+    MoleculeLengthPool two = one;
+    two.add(97, true);
+    const MoleculeLengthModel m2(two, 1e-5, kChr21);
+    CHECK_EQ(m2.merge_limit(), 89);
+    CHECK_EQ(m2.threshold(50, 50), t);
+    // A third one counts: three merged reads beyond 89 bp is a merge limit, not an outlier, at this
+    // pool size; the cap r1 + r2 still holds.
+    MoleculeLengthPool three = two;
+    three.add(95, true);
+    const MoleculeLengthModel m3(three, 1e-5, kChr21);
+    CHECK_EQ(m3.merge_limit(), 95);
+    CHECK_EQ(m3.threshold(50, 50), int64_t{96});
+    CHECK_EQ(m3.threshold(40, 40), int64_t{80});
+    // m grows with the merged reads: at 3 million merged reads, the 3rd longest is not enough.
+    MoleculeLengthPool big;
+    for (int k = 0; k < 3000000; ++k) big.add(30 + k % 60, true);  // 30 to 89 bp
+    for (const int l : {300, 400, 500}) big.add(l, true);
+    CHECK_EQ(MoleculeLengthModel(big, 1e-5, kChr21).merge_limit(), 89);
+}
+
+TEST_CASE("align.pairing.molecule_model_tail_floor_and_cap") {
+    // A pool of 100 with 79 samples tied at 1,000 bp and 21 at 10 bp: the two order statistics give a
+    // rate of ln(100 / 79) / 990, about 2.4e-4 per bp, and the Bayesian bound would be about 1000 +
+    // 20 / 2.4e-4, about 85 kb. The floor 1 / x_e and the cap T + 10 x_e keep it within 11 kb.
+    MoleculeLengthPool pool;
+    for (int k = 0; k < 21; ++k) pool.add(10, false);
+    for (int k = 0; k < 79; ++k) pool.add(1000, false);
+    const MoleculeLengthModel m(pool, 1e-5, kChr21);
+    REQUIRE(m.ok());
+    CHECK_EQ(m.tail_start(), int64_t{1000});
+    CHECK(m.tail_rate() >= 1.0 / 1000 - 1e-15);
+    CHECK(m.bound(m.threshold(50, 50)) <= 50 + 10 * 1000);
+    CHECK(m.bound(1000) <= 1000 + 10 * 1000);
+    PairEnd anchor, mate;
+    anchor.type = EndType::Unique;
+    anchor.fpos = 100000;
+    anchor.len = anchor.full_len = mate.len = mate.full_len = 50;
+    int64_t beg = 0, end = 0;
+    rescue_window(anchor, mate, m, 0, 10000000, beg, end);
+    CHECK(end - beg <= 10 * 1000 + 50);
+    // On aDNA lengths the floor and the cap do not bind (lambda about 0.06 per bp, B - T < 3 x_e).
+    const MoleculeLengthModel a(adna_pool(1e5, 139), 1e-5, kChr21);
+    REQUIRE(a.ok());
+    CHECK(a.tail_rate() > 5.0 / static_cast<double>(a.tail_start()));
+    const int64_t ta = a.threshold(75, 75);
+    CHECK(a.bound(ta) - ta < 3 * a.tail_start());
 }
 
 TEST_CASE("align.pairing.molecule_model_conditional_bound") {
@@ -1062,6 +1135,24 @@ TEST_CASE("align.pairing.molecule_model_penalty") {
     for (int64_t l = argmin; l < b; ++l) CHECK(m.penalty(l, t) <= m.penalty(l + 1, t));
     CHECK(m.penalty(argmin, t) <= 3);  // -4.343 ln(0.5), as bwa's penalty at the mean
     CHECK(m.penalty(b, t) > 90);       // phred of the chimeric prior per base at the bound
+
+    // A stretch without samples just above T (T = M + 1, the first pair a few bp longer): the lower
+    // tail counts half a sample there, not zero (which costs about 3,000).
+    MoleculeLengthPool sparse;
+    for (int k = 0; k < 2000; ++k) sparse.add(30 + k % 60, true);   // merged, 30 to 89 bp
+    for (int k = 0; k < 40; ++k) sparse.add(96 + 3 * k, false);     // pairs from 96 bp
+    const MoleculeLengthModel s(sparse, 1e-5, kChr21);
+    REQUIRE(s.ok());
+    const int64_t ts = s.threshold(50, 50);
+    CHECK_EQ(ts, int64_t{90});
+    REQUIRE(ts <= s.tail_start());
+    const int nt = 40;  // samples at or above T
+    for (int64_t l = 90; l <= 95; ++l) {
+        CHECK_EQ(s.penalty(l, ts), static_cast<int>(-4.343 * std::log(0.5 / nt) + .499));
+        CHECK(s.penalty(l, ts) < 30);
+    }
+    CHECK(s.penalty(96, ts) <= s.penalty(95, ts));
+    CHECK_EQ(s.penalty(96, ts), static_cast<int>(-4.343 * std::log(1.0 / nt) + .499));
     // pair_ends: of two placements of the reverse mate, the likelier insert wins; one beyond the
     // bound is not a pair.
     InsertSizeModel ii;
