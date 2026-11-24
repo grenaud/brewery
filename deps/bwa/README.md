@@ -10,9 +10,9 @@ the BWT of the RY text; `brewery aln` uses `ksw.c` for bwa sampe's Smith-Waterma
   `for f in deps/bwa/*.[ch] deps/bwa/COPYING; do cmp "$f" "<bwa checkout>/$(basename "$f")"; done`.
 - Only `README.md`, this file, is new.
 
-## Files and licenses
+## Files and licences
 
-| file | used for | license (file header) |
+| file | used for | licence (file header) |
 |---|---|---|
 | `bntseq.c`, `bntseq.h` | `bns_fasta2bntseq`: FASTA to `.pac/.ann/.amb`, N runs replaced by `lrand48()&3` after `srand48(11)` | MIT, Genome Research Ltd 2008 |
 | `is.c` | `is_bwt`: SA-IS (sais-lite) BWT for texts below 2^31 symbols | MIT-style, Yuta Mori 2008 |
@@ -20,12 +20,12 @@ the BWT of the RY text; `brewery aln` uses `ksw.c` for bwa sampe's Smith-Waterma
 | `QSufSort.c`, `QSufSort.h` | suffix sorting inside `bwt_gen.c` | N. Jesper Larsson 1999 (free use; keep the notice, state the source, mark alterations), modified by Wong Chi Kwong 2004 |
 | `bwt.c`, `bwt.h` | `bwt_t`, `bwt_restore_bwt` (reads `bwt_gen`'s output), `bwt_destroy` | MIT, Genome Research Ltd 2008 |
 | `utils.c`, `utils.h` | `xopen`, `err_*` file helpers used by the above | MIT, Genome Research Ltd 2008 |
-| `malloc_wrap.c`, `malloc_wrap.h` | allocation wrappers (`USE_MALLOC_WRAPPERS`, as upstream builds) | no header (GPLv3, bwa's package license) |
+| `malloc_wrap.c`, `malloc_wrap.h` | allocation wrappers (`USE_MALLOC_WRAPPERS`, as upstream builds) | no header (GPLv3, bwa's package licence) |
 | `ksw.c`, `ksw.h` | `ksw_align`: the SSE2 local Smith-Waterman (best and second-best score, start and end) of `bwa_sw_core`, sampe's mate rescue (`src/align/pairing.cpp`) | MIT, Attractive Chaos 2011 |
 | `kseq.h`, `khash.h`, `ksort.h`, `kvec.h` | klib headers included by the files above | MIT, Attractive Chaos 2008-2011 |
-| `COPYING` | bwa's package license | GPLv3 |
+| `COPYING` | bwa's package licence | GPLv3 |
 
-All of these licenses are compatible with BreWeRY's GPLv3 (`docs/research/bwa_aln_spec.md` §7). The headers
+All of these licences are compatible with BreWeRY's GPLv3 (`docs/research/bwa_aln_spec.md` §7). The headers
 and notices are kept as they are.
 
 ## Build
@@ -49,7 +49,7 @@ Upstream files that `bwa index` uses but BreWeRY does not need are left out: `bw
 `src/align/pairing.cpp` calls `ksw_align` exactly as `bwa_sw_core` (`bwape.c:409-494`) does; the global
 re-alignment of the local hit uses BreWeRY's port of `ksw_global2` (`src/align/refine.hpp`).
 
-## Behavior to know about
+## Behaviour to know about
 
 - bwa's helpers call `exit()` on fatal errors: a failed allocation (malloc wrappers), a failed write, or an
   unreadable file inside `bwt_gen`. BreWeRY checks what it can beforehand (input readable, prefix writable,
@@ -64,4 +64,4 @@ re-alignment of the local hit uses BreWeRY's port of `ksw_global2` (`src/align/r
 
 Copy the same file list from a new bwa release, rerun the index tests (`build/tests/brewery_tests index.`), and
 update the commit and table above. If a file ever has to be changed, mark the change in the file and list it
-here, as the QSufSort license requires.
+here, as the QSufSort licence requires.
