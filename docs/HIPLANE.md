@@ -185,7 +185,7 @@ array of text mode (`bound_rows`) is the bound D(i) the row thresholds use.
 ### 2.5 Memory
 
 Row sets live in a per-searcher `rowset::Arena`: power-of-2 size classes with free lists over one buffer
-of `hi_arena_words` words (2^22 words = 32 MB), allocated uninitialised on first use, so only the words
+of `hi_arena_words` words (2^22 words = 32 MB), allocated uninitialized on first use, so only the words
 touched become resident. A set is freed when its entry is popped. When the arena is full, a child is
 pushed without rows (`row_fallbacks`), exactly as without row mode, which is lossless, and may get a
 fresh set later. The queue itself is unchanged: `Entry` stays 32 bytes, its former score field

@@ -385,7 +385,7 @@ AlnCommandLine parse_aln_command_line(int argc, char** argv) {
     AlnCommandLine cl;
     AlnOptions& a = cl.aln;
 
-    optind = 0;  // GNU: full re-initialisation, so repeated calls work
+    optind = 0;  // GNU: full re-initialization, so repeated calls work
     opterr = 0;
     int c;
     std::vector<int> given;  // the options on the command line, for the presets

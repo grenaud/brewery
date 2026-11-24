@@ -22,7 +22,7 @@ using namespace verify_test;
 namespace {
 
 // ksw.c:376-378 and 490-606 of bwa 0.7.17 (MIT license, Copyright (c) 2011 Attractive Chaos),
-// verbatim apart from C++ casts and calloc for the backtrack matrix (bwa's is uninitialised;
+// verbatim apart from C++ casts and calloc for the backtrack matrix (bwa's is uninitialized;
 // the traceback never reads an unwritten cell).
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wshadow"  // the local `m` of bwa's code shadows the parameter

@@ -70,7 +70,7 @@ Rule (b) (DESIGN §5.4) accepts an alignment beyond bwa's budget when its non-da
 and its `d` damage events (ref C→T, G→A) at `m` damageable sites (ref C read C/T, ref G read G/A)
 satisfy `d ≤ d_max(m)`, the binomial quantile of `Binomial(m, δ)` at the `-n` tail. The model stays the
 user's constant-δ model; the knobs only calibrate around it. All of them are per read, cost O(1) per
-candidate (table lookups), and default to the current behaviour (default output is bit-identical to
+candidate (table lookups), and default to the current behavior (default output is bit-identical to
 the Step-1 build: record md5 on the 8 datasets both ran). With `--bwa-compat` rule (b) is off and they do nothing.
 
 | option | default | test added to rule (b) |

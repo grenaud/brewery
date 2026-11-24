@@ -309,7 +309,7 @@ struct Engine::Impl {
         uint64_t batch_rows[kLocateBatch], batch_pos[kLocateBatch];  ///< one locate batch (on_hit)
         EngineStats stats;
         /// The cancel flag of the job whose chunk the Worker runs: once set, on_hit stops the
-        /// search, so that a cancelled slow read does not hold up the pool (its result is dropped).
+        /// search, so that a canceled slow read does not hold up the pool (its result is dropped).
         const std::atomic<bool>* cancelled = nullptr;
     };
 
@@ -1666,7 +1666,7 @@ void Engine::log_summary() const {
         log_info("mate rescue: %llu of %llu singletons mated (MAPQ >= 17), %llu of %llu discordant pairs fixed",
                  ull(s.sw_singletons_mated), ull(s.sw_singletons), ull(s.sw_discordant_fixed), ull(s.sw_discordant));
     }
-    // The pool's utilisation: thread time in chunks (cancelled work included) over its threads' wall
+    // The pool's utilization: thread time in chunks (canceled work included) over its threads' wall
     // time from the first batch submitted to the last collected (the time its threads could work).
     const Impl& im = *impl_;
     if (!im.threads.empty() && im.last_collect > im.first_submit) {

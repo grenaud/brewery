@@ -1564,7 +1564,7 @@ TEST_CASE("align.damage_auto.pipelined_batches") {
     // Batches submitted together (several pending: pass 1 of a batch overlaps the passes of the batch
     // before it) give the results of align_batch one batch at a time, on 1, 2 and 4 threads: pairs
     // pass their insert-size model on in submission order. Batches with no pairs and an empty batch in
-    // between leave it alone. cancel_pending undoes the cancelled batches' insert-size models and
+    // between leave it alone. cancel_pending undoes the canceled batches' insert-size models and
     // statistics: submitting them again gives the same results. count_statistics(false) applies to
     // the batches submitted while it is set.
     const SynthGenome& g = genome();
@@ -1624,7 +1624,7 @@ TEST_CASE("align.damage_auto.pipelined_batches") {
         CHECK_EQ(e.last_insert_size().model.avg, want_isize.model.avg);
         CHECK_THROWS_AS(e.collect(units, results), std::logic_error);
 
-        // Cancelled: batches 3.. are given up after batch 2 was collected, then submitted again.
+        // Canceled: batches 3.. are given up after batch 2 was collected, then submitted again.
         Engine c(g.prefix, constant_options(0.3, threads));
         for (size_t k = 0; k < 3; ++k) {
             std::vector<ReadUnit> b = std::move(batches[k]);

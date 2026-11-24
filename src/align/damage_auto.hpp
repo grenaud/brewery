@@ -28,7 +28,7 @@
 // (n_b sites, e_b events; f_b = f(dist_b), floor for the flat bin), with 0 <= floor <= end <= 0.95
 // and decay on the grid 0.005, 0.010, ..., 0.950 (fit_damage_curve). For a fixed decay the
 // log-likelihood is concave in (end, floor) (f is linear in them, the binomial log-likelihood is
-// concave in f), so it is maximised by coordinate ascent: floor starts from the interior sites
+// concave in f), so it is maximized by coordinate ascent: floor starts from the interior sites
 // (dist >= kInteriorDist or flat; all sites if there are fewer than kMinInteriorSites of them),
 // then, alternately, the best (decay, end) for that floor (every grid decay, end by golden-section
 // search) and the best floor for that (decay, end) (golden-section search), until the floor stops
@@ -110,7 +110,7 @@
 // slowest read of a sub-chunk. They are those the loop would take next (within the units pulled
 // already during the first pass), aligned at the iteration's parameters after the sub-chunks before
 // them, so their results are those the loop would get; when the iteration ends, the ones it did not
-// need are cancelled (Aligner::cancel_pending) and their units put back before the restart. Nothing
+// need are canceled (Aligner::cancel_pending) and their units put back before the restart. Nothing
 // the estimate or the output depends on changes.
 #pragma once
 

@@ -93,7 +93,7 @@ public:
     /// Aligner::collect; rethrows the first exception a worker met in that batch.
     void collect(std::vector<ReadUnit>& units, std::vector<UnitResult>& results) override;
     size_t pending() const override;
-    /// Aligner::cancel_pending: the workers stop at their next read unit of a cancelled batch.
+    /// Aligner::cancel_pending: the workers stop at their next read unit of a canceled batch.
     void cancel_pending() override;
     /// Aligner::speculative_batches: kSpeculativeBatches with more than one thread (a single thread
     /// would gain nothing from them), else 0.

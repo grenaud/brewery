@@ -40,7 +40,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("per_read", nargs="+")
     ap.add_argument("--n", type=float, default=0.01, help="bwa aln -n (fraction form) [0.01]")
-    ap.add_argument("--cls", default="merged", help="read class to analyse [merged]")
+    ap.add_argument("--cls", default="merged", help="read class to analyze [merged]")
     ap.add_argument("--src", default="mt")
     a = ap.parse_args()
     print("dataset\tlen_bin\tbudget\tn\tover_budget_pct\tcorrect_pct\tcorrect_within_budget_pct\tcorrect_over_budget_pct")

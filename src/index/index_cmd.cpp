@@ -82,7 +82,7 @@ int index_main(int argc, char** argv) {
                                           {nullptr, 0, nullptr, 0}};
     bool add_hi = false, build_option = false;
     uint32_t resample = 0;
-    optind = 0;  // GNU: full re-initialisation, so repeated calls work
+    optind = 0;  // GNU: full re-initialization, so repeated calls work
     opterr = 0;
     int c;
     while ((c = getopt_long(argc, argv, ":a:s:b:p:v:h", kLongOptions, nullptr)) != -1) {

@@ -166,7 +166,7 @@ uint32_t Arena::alloc(uint64_t n) {
     const uint64_t words = (1 + static_cast<uint64_t>(planes_)) << c;
     if (top_ + words > cap_) return kNone;
     if (!pool_) {
-        // The whole cap at once, uninitialised: row sets are written before they are read, so
+        // The whole cap at once, uninitialized: row sets are written before they are read, so
         // untouched words cost no memory, and handles and pointers never move.
         pool_.reset(new (std::nothrow) uint64_t[cap_]);
         if (!pool_) return kNone;

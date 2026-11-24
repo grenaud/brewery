@@ -96,7 +96,7 @@ void split_portable(const ParentBits& pb, const uint64_t* parent, int planes, Ch
 
 /// Storage for the row sets of queued search entries: power-of-2 size classes with free lists
 /// on one buffer of `cap_words` words, so that the row sets of one search never take more than
-/// that. The buffer is allocated uninitialised on first use, so only the words actually used
+/// that. The buffer is allocated uninitialized on first use, so only the words actually used
 /// become resident. alloc() returns kNone once the cap is reached (the searcher then keeps the
 /// entry without rows, which is lossless). Handles and pointers stay valid until free() or
 /// reset().

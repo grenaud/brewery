@@ -185,7 +185,7 @@ never turn an accepted alignment into a rejected one.
   `len(contig) − e` on `rc(F)`. This is the SAM POS and the merge key of DESIGN §5.5.
 * A **span** is a locus plus the number of reference bases `e − s0`. Spans are bwa's
   "occurrences": one SA row of one aligned reference string (spec §4.2).
-* The **representative** of a locus minimises, in this order: `S`; `diffs`; `all_diffs`; `go`;
+* The **representative** of a locus minimizes, in this order: `S`; `diffs`; `all_diffs`; `go`;
   `ge`; `−m`; then the canonical gap placement. That is the op string read from the read's 3' end
   being lexicographically smallest under M < D < I (forward strand) or D < I < M (reverse
   strand), which places every gap as far left on the forward reference as possible (as
@@ -506,7 +506,7 @@ rCRS, `-n 0.01 -o 2 -l 16500`, one thread, Cascade Lake: 3,100-3,300 reads/s in 
 5,600-6,700 reads/s with `--bwa-compat` (vi_dhigh, vi_extreme, perfect_vi_dhigh). With `-t 4`:
 12,400 reads/s on vi_dhigh. Memory is about 15 MB. Per read, about 59% of the time is the band
 DP (Pareto insertion is quadratic in the labels of a cell, which carry the start position) and 32%
-the filter. Sorting the labels of a cell by `s0` would be the next optimisation if needed.
+the filter. Sorting the labels of a cell by `s0` would be the next optimization if needed.
 
 ## 8. Notes for engine developers
 

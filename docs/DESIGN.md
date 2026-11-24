@@ -401,7 +401,7 @@ above that of most libraries and lets contaminant reads align through interior C
   filled for every printed primary (`Engine::Impl::report()` and `moved_alignment()` call
   `Verifier::fill_md` before `set_alignment`), which is the path the estimation reads; the unit test
   `align.damage_auto.estimates_a_positional_model` checks, for every informative engine alignment, that
-  the binned sites and events add up to its damageable sites and YD. The fit maximises the binomial
+  the binned sites and events add up to its damageable sites and YD. The fit maximizes the binomial
   log-likelihood
 
       ℓ(δ_end, λ, floor) = Σ_bins e_b log f(x_b) + (n_b − e_b) log(1 − f(x_b)),
@@ -766,7 +766,7 @@ batches are therefore pipelined (`Aligner::submit` / `collect`, `Engine`'s worke
   than one thread, submits up to 16 of the sub-chunks that would follow in the same iteration
   speculatively (not beyond where the units in flight should complete the iteration, at the observed
   rate of informative reads, with a 25% margin). When an iteration ends, the sub-chunks it did not need
-  are cancelled (`Aligner::cancel_pending`: threads stop at their next unit, the cancelled batches'
+  are canceled (`Aligner::cancel_pending`: threads stop at their next unit, the canceled batches'
   insert-size models and statistics are undone) and their units put back. The estimate is computed
   from the same sub-chunks, in the same order, as before.
 * Determinism is unchanged: a read's result depends only on the read, the options and the damage
@@ -824,5 +824,5 @@ batches are therefore pipelined (`Aligner::submit` / `collect`, `Engine`'s worke
   * the memory budget, which sets s;
   * the shortest read length that must be fast on hg38;
   * whether hg38-scale speed is a near-term target.
-* Exact bwa behaviours to mirror (holes, contig-spanning reads, trimming `-q`, `-B`, `-I`, XA/`-n` in
+* Exact bwa behaviors to mirror (holes, contig-spanning reads, trimming `-q`, `-B`, `-I`, XA/`-n` in
   samse): see `bwa_aln_spec.md`.

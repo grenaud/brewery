@@ -27,7 +27,7 @@ mkdir -p "$REFDIR" "$SRC" "$MAT" "$LEN"
 
 log() { echo "[prepare_sources] $*" >&2; }
 
-# normalise a downloaded single-record FASTA: new name, upper case, 60 columns
+# normalize a downloaded single-record FASTA: new name, upper case, 60 columns
 norm_fasta() {  # in out header
   python3 -I -c '
 import sys

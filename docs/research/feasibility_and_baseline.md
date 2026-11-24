@@ -241,7 +241,7 @@ Indel-free endogenous reads of the 200k simulation were compared with their true
 
 | | default damage (0.30 / decay 0.65 / interior 0.01) | heavy damage (0.50 / 0.75 / 0.03) |
 |---|---|---|
-| reads analysed | 139,442 | 139,442 |
+| reads analyzed | 139,442 | 139,442 |
 | 0 transversions (RY-exact) | 90.34 % | 90.34 % |
 | <= 1 transversion | 99.46 % | 99.46 % |
 | DNA diffs <= bwa max diff | 99.85 % | 97.16 % |

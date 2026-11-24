@@ -33,7 +33,7 @@ Downloaded documents are in `data/`: `safari_paper_pmc/`, `safari_supp/`, `safar
 
    This vectorizes easily: compare, AND, then popcount over 2-bit packed lanes.
 5. **Where damage can occur depends on how the read was made, and the input conventions say how.** A merged or adapter-trimmed read covers the whole molecule. Double-stranded (ds) libraries show C→T near the 5' end and G→A near the 3' end. Single-stranded (ss) libraries show C→T at both ends. In an unmerged pair, both mates start at a molecule end, so each mate shows C→T near its own 5' start. Their 3' ends are inside the molecule. These read types are flagged differently by leeHom (`FF` tag), AdapterRemoval (`M_`/`MT_` prefixes or BAM flag 4), fastp (`merged_x_y` in the comment) and BAM flags (0x1, 0x40, 0x80). BreWeRY should parse all of these and pass the read type to the damage model.
-6. **Mixed BAM input:** pairs must be adjacent (R1 then R2 with the same QNAME, as in MPI raw BAMs, leeHom output and network-aware-bwa input), and merged reads are singletons. network-aware-bwa is the closest existing tool. It reads one BAM containing both singletons and pairs and copies each input record to the output, keeping all aux tags except a fixed list of alignment tags (Section 3.7). BreWeRY should match this behaviour.
+6. **Mixed BAM input:** pairs must be adjacent (R1 then R2 with the same QNAME, as in MPI raw BAMs, leeHom output and network-aware-bwa input), and merged reads are singletons. network-aware-bwa is the closest existing tool. It reads one BAM containing both singletons and pairs and copies each input record to the output, keeping all aux tags except a fixed list of alignment tags (Section 3.7). BreWeRY should match this behavior.
 
 ---
 
@@ -44,7 +44,7 @@ Downloaded documents are in `data/`: `safari_paper_pmc/`, `safari_supp/`, `safar
 - **Journal version:** Rubin J, van Waaij J, Kraft L, Sirén J, Sackett PW, Renaud G. "SAFARI: pangenome alignment of ancient DNA using purine/pyrimidine encodings." *NAR Genomics and Bioinformatics* 7(4):lqaf170, 2025 (published 2025-12-10). doi:10.1093/nargab/lqaf170. PMID 41383830, PMCID PMC12693626. https://pmc.ncbi.nlm.nih.gov/articles/PMC12693626/
 - **Preprint:** bioRxiv doi:10.1101/2024.08.12.607489. The PMC page says it was posted on 2024-10-08. Preprint copy: PMC11482861.
 - **Software:** "SAFARI (Sensitive Alignments From A RYmer Index)".
-  - Code: https://github.com/grenaud/SAFARI. MIT licence for the source, GPL for the software (paper, "Availability").
+  - Code: https://github.com/grenaud/SAFARI. MIT license for the source, GPL for the software (paper, "Availability").
   - Zenodo doi:10.5281/zenodo.14035517. RRID SCR_026028.
   - Modified from vg 1.44.0 "Solara". Exposed as `vg safari` plus a new `vg rymer` indexing subcommand.
   - The supplement links the benchmark data repo https://github.com/JoshuaDanielRubin/SAFARI_paper_data (about 18 GB; not cloned).
@@ -165,7 +165,7 @@ These matter if BreWeRY reuses SAFARI's code or model.
   - median F1 0.628 → 0.678 (+7.96%) (Fig. 4);
   - mito reads aligned: 123,588 → 138,471 out of 270,163 (Table 1).
 - **Chagyrskaya, same settings:** median sensitivity 0.686 → 0.833 (+21.4%); specificity 0.9999 → 0.9997 (Fig. S6).
-- **Sensitivity-optimised (k,w)=(10,2):** 269,425 → 269,527 out of 270,163. SAFARI and giraffe are both near the maximum at small k.
+- **Sensitivity-optimized (k,w)=(10,2):** 269,425 → 269,527 out of 270,163. SAFARI and giraffe are both near the maximum at small k.
 - **Linear aligners**, same high-damage dataset (Table 1, mito aligned out of 270,163; bacterial FP out of 90,235; NuMT FP out of 360):
 
   | aligner | mito aligned | bacterial FP | NuMT FP |
@@ -239,7 +239,7 @@ This is my suggestion, not from the paper. In the ordinary DNA FM-index, at a re
 
 ### 2.5 Damage geometry by read type (needed for the likelihood)
 
-| read type (how to recognise it) | 5' end of read | 3' end of read | ds library expectation | ss library expectation |
+| read type (how to recognize it) | 5' end of read | 3' end of read | ds library expectation | ss library expectation |
 |---|---|---|---|---|
 | merged (leeHom FF=2/3; AR `M_`/`MT_`; fastp `merged_*`; flag without 0x1) | molecule 5' end | molecule 3' end | C→T at 5', G→A at 3' | C→T at both ends |
 | adapter-trimmed single end (leeHom FF=1; biohazard `T_`) | molecule 5' end | molecule 3' end | as merged | as merged |
@@ -322,7 +322,7 @@ FASTQ only. Source: `data/fastp_readme/README.md:372-383, 441-448`.
 - `--include_unmerged` sends unmerged and unpaired reads to the same file, giving mixed single and paired data in one FASTQ. Whether mates are adjacent there is UNVERIFIED.
 - `--stdin`/`--stdout` and `--interleaved_in` exist; stdout output is interleaved.
 
-### 3.6 Ordering guarantees, summarised
+### 3.6 Ordering guarantees, summarized
 
 | source | merged representation | pairs adjacent? | lone mates possible? |
 |---|---|---|---|
@@ -368,7 +368,7 @@ Source: README.md, `bam2bam.txt`. Unmaintained since 2017; needs ZeroMQ.
   - `--drop-aligned` skips records that are already mapped (466-473). `--skip-duplicates` skips 0x400 records (`bam2bam.c:595-603`).
 - **Output keeps the original record.** It updates flags and position in place, so QNAME, QC flag and all other aux tags (XI, YI, XJ, YJ, RG, FF, ZQ, ...) survive.
   - It first erases `AM NM CM SM MD X0 X1 XA XC XG XM XN XO XT YQ` (`erase_unwanted_tags`, `bwaseqio.c:413-464`).
-  - It then writes XT, NM (CM in colour space), XN, SM, AM, X0, X1, XM, XO, XG, MD and XA as in samse/sampe (`bam2bam.c:508-571`).
+  - It then writes XT, NM (CM in color space), XN, SM, AM, X0, X1, XM, XO, XG, MD and XA as in samse/sampe (`bam2bam.c:508-571`).
   - Flags cleared or set are listed at 425-456.
 - **Header:** `@HD VN:1.4`, a new `@PG` chained to the input's last PG with `PP:`, `@SQ` from the index, then every input header line except @HD and @SQ, so @RG and @PG survive (`bam2bam.c:161-198`).
 - **Insert size:** estimated **per read group** in a first pass; mates are rescued in a second pass (`bam2bam.txt`).
@@ -411,7 +411,7 @@ Source: README.md, `bam2bam.txt`. Unmaintained since 2017; needs ZeroMQ.
   - a patched `art_illumina` adds Illumina errors and qualities (`-ss HS25 -amp -na [-p] -l RL -c 1`).
   - `gargammel.pl` drives all of these for a mix of `endo/`, `cont/` and `bact/` sources (`--comp e,c,b`, `-n` or `-c`).
 - **Damage options:**
-  - Briggs `-damage v,l,d,s`. Briggs' Neandertal estimates are `0.024,0.36,0.0097,0.68`, giving about 21-22% C→T at the first base. Versions ≤1.1.4 doubled this; `-damagelegacy` reproduces the old behaviour.
+  - Briggs `-damage v,l,d,s`. Briggs' Neandertal estimates are `0.024,0.36,0.0097,0.68`, giving about 21-22% C→T at the first base. Versions ≤1.1.4 doubled this; `-damagelegacy` reproduces the old behavior.
   - mapDamage `misincorporation.txt` (`-mapdamage file single|double`).
   - Matrix files (`-matfile prefix` reading `prefix5.dat`/`prefix3.dat`).
   - deamSim `-profile prefix` reading `prefix5p.prof`/`prefix3p.prof`. This is the same format as SAFARI and bam2prof. `gargammel.pl` itself does not accept `.prof`.
@@ -457,7 +457,7 @@ Suggested benchmark matrix, mirroring SAFARI so results can be compared:
 - The coordinate base (0 or 1) and half-open convention in fragSim deflines.
 - Mate adjacency in fastp `--include_unmerged` output, and AR3 single-file BAM ordering when multithreaded (inferred from code only).
 - The gargammel `examples_damage_inserts/` directory described in the README (missing from the tree).
-- The runtime behaviour of any tool here; nothing was built or executed.
+- The runtime behavior of any tool here; nothing was built or executed.
 - The RY-versus-DNA hit-count table (Section 2.2) is an analytic estimate under a uniform random genome. Real genomes have repeats and compositional bias.
 - Whether NGSNGS builds against the htslib version we vendor.
 

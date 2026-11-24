@@ -475,7 +475,7 @@ DamageEstimate estimate_damage(Aligner& aligner, const DamageAutoOptions& o, con
     // so that the aligner's threads go on while the slowest read of a sub-chunk finishes. Only the
     // timing depends on them: a sub-chunk is aligned at the parameters of its iteration, after the
     // ones before it (the pairs' insert-size models), whether speculatively or not; when an iteration
-    // ends, the sub-chunks it did not need are cancelled (Aligner::cancel_pending, which undoes their
+    // ends, the sub-chunks it did not need are canceled (Aligner::cancel_pending, which undoes their
     // insert-size models) and their units put back before the aligner is restarted.
     struct Flight {
         uint64_t pos = 0;  // set position of its first unit

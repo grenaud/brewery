@@ -13,7 +13,7 @@ How this document was checked. These are not just claims from reading the code:
 | Python oracle `work/bwa_spec/oracle/bwa_oracle.py` | Line-by-line re-implementation of `aln` + `samse`; small index | `.sai` **byte-identical** to `/usr/bin/bwa` for 12 option sets (3,000 reads each, synthetic 4-contig reference with Ns, IUPAC codes, repeats, damage, indels, trimming, `N` in reads, `/1` names). `samse -n 3` and `samse -n 10` SAM byte-identical. |
 | C++ probe `work/bwa_spec/src/aln_probe.cpp` | Independent re-implementation of `aln`, written from this spec, with instrumentation | `.sai` byte-identical to `/usr/bin/bwa` on **hg38** for 7 option sets x 14 read classes (98 runs, 98,000 reads; `work/bwa_spec/perf/probe_vs_bwa.tsv`), and for the same 12 option sets on the synthetic reference. |
 | completeness experiments | `work/bwa_spec/oracle/completeness.py` | see section 3.11 |
-| targeted experiments | seed off-by-one, gap left-alignment, sampe behaviour, BWT construction on a binary (RY) text up to hg38 size | sections 3.6, 4.5, 5.9, 1.7 |
+| targeted experiments | seed off-by-one, gap left-alignment, sampe behavior, BWT construction on a binary (RY) text up to hg38 size | sections 3.6, 4.5, 5.9, 1.7 |
 
 Things that come from reading the code only, not from an executed check, are marked **(code reading)**.
 Anything unverified is listed in section 10.
@@ -66,7 +66,7 @@ Anything unverified is listed in section 10.
     hg38 RY (6.18 G symbols) took 55.8 min and 1.75 GB RSS with the default 10 M block (section 1.7).
 12. **Licenses.** `bntseq.[ch]`, `bwt.[ch]`, `bwtindex.c`, `utils.[ch]`, `ksw.c`, `kseq.h` and
     `khash.h` are MIT. `is.c` is MIT (Yuta Mori). `bwt_gen.c` is GPLv2-or-later and needs `QSufSort.c`,
-    which has Larsson's attribution licence. Files without a header (bwtaln, bwtgap, bwase, bwape,
+    which has Larsson's attribution license. Files without a header (bwtaln, bwtgap, bwase, bwape,
     bwaseqio, bwa.c, bamlite) fall under bwa's GPLv3 (section 7). All are compatible with a GPLv3
     BreWeRY.
 
@@ -1193,7 +1193,7 @@ bwa as a package is GPLv3 (`COPYING`; `README.md:28`). Per-file headers:
 | file | license (header) | copyright | notes for a GPLv3 BreWeRY |
 |---|---|---|---|
 | `bwt_gen.c` | **GPL v2 or later** | Wong Chi Kwong 2004 (BWT-SW) | compatible (use under GPLv3); keep the header |
-| `QSufSort.c`, `QSufSort.h` (required by `bwt_gen.c`) | Larsson's licence: "may be used freely for any purpose", but source distributions must state the original source, retain the notice and **clearly mark alterations** | N. Jesper Larsson 1999, modified by Wong Chi Kwong 2004 | compatible; mark any changes |
+| `QSufSort.c`, `QSufSort.h` (required by `bwt_gen.c`) | Larsson's license: "may be used freely for any purpose", but source distributions must state the original source, retain the notice and **clearly mark alterations** | N. Jesper Larsson 1999, modified by Wong Chi Kwong 2004 | compatible; mark any changes |
 | `is.c` | MIT-style (sais-lite) | Yuta Mori 2008 | keep the notice |
 | `bntseq.c`, `bntseq.h` | MIT | Genome Research Ltd 2008 | keep the notice |
 | `bwt.c`, `bwt.h` | MIT | Genome Research Ltd 2008 | keep the notice |
@@ -1202,8 +1202,8 @@ bwa as a package is GPLv3 (`COPYING`; `README.md:28`). Per-file headers:
 | `ksw.c` | MIT | Attractive Chaos 2011 | `ksw.h` has no header (GPLv3 by package; upstream klib is MIT) |
 | `kseq.h`, `khash.h`, `kvec.h`, `ksort.h` | MIT | Attractive Chaos 2008-2011 | keep the notice |
 | `kstring.c/h` | no header | - | GPLv3 by package (the upstream klib copy is MIT) |
-| `bwtaln.c/h`, `bwtgap.c/h`, `bwase.c/h`, `bwape.c`, `bwaseqio.c`, `bwa.c/h`, `bamlite.c/h`, `main.c` | no header | Heng Li | GPLv3 (package licence) |
-| `rope.c`, `rle.c` (rb2 builder) | no header | - | GPLv3 by package. NEWS 0.7.13 says ropebwt2 has a permissive licence upstream |
+| `bwtaln.c/h`, `bwtgap.c/h`, `bwase.c/h`, `bwape.c`, `bwaseqio.c`, `bwa.c/h`, `bamlite.c/h`, `main.c` | no header | Heng Li | GPLv3 (package license) |
+| `rope.c`, `rle.c` (rb2 builder) | no header | - | GPLv3 by package. NEWS 0.7.13 says ropebwt2 has a permissive license upstream |
 
 Every option is compatible with a GPLv3 BreWeRY. Obligations: keep the MIT, sais and Larsson notices,
 and mark modifications to QSufSort. htslib (MIT/BSD) is handled by the scaffold track.

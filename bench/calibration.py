@@ -135,7 +135,7 @@ def summarize(rows):
 
 
 def pareto(points):
-    """points: {key: (gain, cost)}; maximise gain, minimise cost. Returns the set of non-dominated keys."""
+    """points: {key: (gain, cost)}; maximize gain, minimize cost. Returns the set of non-dominated keys."""
     keys = list(points)
     front = set()
     for k in keys:

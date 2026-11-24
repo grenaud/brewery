@@ -257,7 +257,7 @@ struct GappedAligner::Impl {
     bool pos_dmg = false;
     std::vector<int32_t> row_dmg;
     /// Whether the counting layers of fill() count damage events (rule (a)) or not (the
-    /// positional rule-(b) pre-check, which minimises damage events under the other-differences cap).
+    /// positional rule-(b) pre-check, which minimizes damage events under the other-differences cap).
     bool fill_counts_damage = true;
     int32_t cell_cost(int cls, int i) const { return cls == 1 && pos_dmg ? row_dmg[static_cast<size_t>(i - 1)] : cost[cls]; }
     std::vector<int> gap_lo, gap_hi;  // indexed by t (gap ops before): allowed read index range

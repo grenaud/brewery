@@ -127,7 +127,7 @@ inline uint64_t sa_sample(const uint64_t* words, uint32_t bits, uint64_t i) {
     if (sh + bits > 64) v |= words[w + 1] << (64 - sh);
     return bits == 64 ? v : v & ((uint64_t{1} << bits) - 1);
 }
-/// Writes sample i (bits < 64) into a zero-initialised packed array.
+/// Writes sample i (bits < 64) into a zero-initialized packed array.
 inline void sa_put(uint64_t* words, uint32_t bits, uint64_t i, uint64_t v) {
     const uint64_t bit = i * bits, w = bit >> 6;
     const unsigned sh = static_cast<unsigned>(bit & 63);

@@ -11,7 +11,7 @@ cut-off moved from ~35 bp down to 20 bp so that the <30 bp bin is populated):
   ch  "Chagyrskaya-like": 0.97 LogNormal(4.00, 0.50) + 0.03 LogNormal(5.52, 0.30), 20..500 bp
                           (mode ~43, median ~56, heavier tail; ~2% > 240 bp, which stay
                           unmerged with 2x125 reads and give real read pairs)
-Frequencies are the log-normal density integrated over [L-0.5, L+0.5), renormalised.
+Frequencies are the log-normal density integrated over [L-0.5, L+0.5), renormalized.
 
 Damage matrices (gargammel .dat format: 12 substitution columns, 5' file rows = distance
 from the 5' end 0..n-1, 3' file rows listed interior..terminal; deamSim uses the last row
