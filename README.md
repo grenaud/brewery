@@ -20,8 +20,9 @@ substitutions are scored as ordinary mismatches.
 - **Faster than `bwa aln` with aDNA settings.** On 524,288 reads of a real tooth (hg38, 2 threads, idle machine,
   measured 2026-11-23 with the paper binary), BreWeRY used 0.43x the CPU time of `bwa aln -n 0.01 -o 2 -l 16500`
   with the estimated damage model and 0.25x with the fixed one (`--damage 0.3`), and aligned 10% more reads with
-  MAPQ >= 25. On 10 million simulated molecules per dataset it used 0.37x on human (GRCh38) and 0.14x on the giant
-  sequoia genome, placing more reads correctly with fewer wrong placements (manuscript Supplement).
+  MAPQ >= 25. On 10 million simulated molecules per dataset it used 0.37x the CPU time on GRCh38, 0.33x on T2T-CHM13
+  and 0.14x on the giant sequoia genome, placing more reads correctly with fewer wrong placements in total
+  (manuscript Supplement).
 - **bwa-compatible.** It takes `bwa aln`'s options, with the same meanings and defaults. `--adna` sets the
   usual aDNA settings. `--bwa-compat` reproduces `bwa aln` + `samse`/`sampe` record by record. Pairs get
   bwa sampe's pairing and mate rescue; outside `--bwa-compat` the insert sizes come from merged reads and
@@ -39,7 +40,9 @@ substitutions are scored as ordinary mismatches.
 `brewery index`, the single-end engine and bwa sampe's paired-end logic work. On rCRS
 simulations the engine equals an exact oracle, and `--bwa-compat` reproduces `bwa aln` + `samse`/`sampe`
 record by record up to documented bwa quirks. With bwa's aDNA settings (`--adna`) BreWeRY rescues damaged
-reads bwa misses and is faster than bwa: on simulated hg38 chr1 sets it places 85.4% of the endogenous
+reads bwa misses. In the paper (binary 16a9bed, estimated damage model), `--adna` used 0.65x to 1.74x
+bwa's CPU time on the three teeth and 0.89x on yeast. On the development sets (older binaries, fixed
+damage models) it was faster than bwa: on simulated hg38 chr1 sets it placed 85.4% of the endogenous
 reads correctly against bwa's 75.1% at 0.48x bwa's CPU time (constant damage model: 0.38x, `--fast`: 0.25x),
 on rCRS 0.93x (constant model 0.36x) and on chr21 0.62x ([docs/STEPS.md](docs/STEPS.md)). Its own RY difference budget gives up a few bwa hits with several
 transversions or indels (0-0.1% of bwa's correctly placed reads). On the whole of hg38 primary (simulated,
@@ -150,8 +153,8 @@ brewery index ref.fa                 # ref.fa.{pac,ann,amb} (as bwa index) + ref
 brewery index -p idx/rCRS rCRS.fa    # any prefix
 brewery aln [options] <idxbase> <in1> [in2] > out.sam
 brewery aln --adna -t 0 -f out.bam ref.fa leeHom_output.bam   # aDNA settings (-n 0.01 -o 2 -l 16500), all cores
-brewery aln --fast -t 0 -f out.bam ref.fa leeHom_output.bam   # 4x faster than bwa aln on hg38 chr1
-brewery aln --sensitive -t 0 -f out.bam ref.fa in.bam          # more RY differences, about bwa's CPU time
+brewery aln --fast -t 0 -f out.bam ref.fa leeHom_output.bam   # the default; 0.31-0.43x the CPU of bwa aln -n 0.01 -o 2 -l 16500 on GRCh38 (paper)
+brewery aln --sensitive -t 0 -f out.bam ref.fa in.bam          # more RY differences, slower (5x that CPU on yeast in the paper)
 samtools view -u raw.bam | brewery aln --adna ref.fa - > out.sam              # any one-shot stream
 brewery aln --adna ref.fa reads_r1.fq.gz reads_r2.fq.gz > out.sam             # two-file paired FASTQ
 brewery aln --bwa-compat -n 0.01 -o 2 -l 16500 ref.fa in.bam > out.sam        # bwa aln + samse/sampe's records
@@ -159,7 +162,7 @@ brewery aln --bwa-compat -n 0.01 -o 2 -l 16500 ref.fa in.bam > out.sam        # 
 
 **Modes.** One flag replaces bwa's aDNA incantation (explicit options override a mode's settings):
 
-| mode | settings | hg38 chr1 sets: CPU vs `bwa aln -n 0.01 -o 2 -l 16500` | endogenous reads placed correctly (bwa: 21,312) | decoys at MAPQ ≥ 25 (bwa: 388) |
+| mode | settings | hg38 chr1 development sets: CPU vs `bwa aln -n 0.01 -o 2 -l 16500` | endogenous reads placed correctly (bwa: 21,312) | decoys at MAPQ ≥ 25 (bwa: 388) |
 |---|---|---:|---:|---:|
 | `--adna` | `-n 0.01 -o 2 -l 16500` | 0.48x | 24,238 | 913 |
 | `--sensitive` | `--adna` with `--ry-err 0.01` | 1.11x | 24,242 | 889 |
@@ -267,8 +270,11 @@ design is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Acknowledgements
 
-Some of the ideas in BreWeRY came from Udo Stenzel (Max Planck Institute for Evolutionary Anthropology,
-Leipzig), for example converting the reads to BAM and trimming them while mapping.
+BreWeRY builds on `bwa aln`, written by Heng Li and Richard Durbin (Li and Durbin, 2009, Bioinformatics
+25:1754), whose backtracking search it reimplements. Some of the ideas in BreWeRY came from Udo Stenzel (Max
+Planck Institute for Evolutionary Anthropology, Leipzig), for example converting the reads to BAM and trimming
+them while mapping. The code of BreWeRY was written with Claude (Anthropic), an AI coding assistant, under the
+author's direction, and the author verified the results manually.
 
 ## License
 
