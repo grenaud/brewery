@@ -1,0 +1,15 @@
+# T2T-CHM13 on the desktop: commands to run ON THE DESKTOP (2026-11-24)
+
+# 1. Fetch the setup script from the server and run it (copies scripts, paper binary, CHM13 reference, VCFs and
+#    indexes; checks everything; then simulates and aligns the nine CHM13 datasets with 16 threads, and afterwards
+#    re-measures strobealign's indexing cost on the giant sequoia):
+scp -i ~/.ssh/id_ed25519 user@server:/home/gabriel/projects/BreWeRY/manuscript/pipeline/chm13_desktop_setup.sh ~/
+bash ~/chm13_desktop_setup.sh run
+
+# 2. Follow progress (about a day; done when it says "all desktop runs finished"):
+tail -f /home/gabriel/projects/BreWeRY/data/paper/logs/human_desktop.log
+
+# 3. When finished, send the results back to the server (prints SENT at the end):
+D=/home/gabriel/projects/BreWeRY/data/paper; K="ssh -i $HOME/.ssh/id_ed25519"; S=user@server; rsync -e "$K" -aR --exclude=out.bam --exclude=merged.fq.gz $D/./runs/human $D/./runs/sequoia/index $D/./sim/human $D/./idx/human/brewery/index.log $D/./idx/human/brewery/index.time $S:$D/ && rsync -e "$K" -a $D/logs/ $S:$D/logs/desktop/ && echo SENT
+
+# If a step fails, rerun step 1: copies resume and finished runs are kept.

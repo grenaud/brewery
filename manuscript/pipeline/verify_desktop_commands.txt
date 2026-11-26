@@ -1,0 +1,14 @@
+# Verify one GRCh38 result yourself, ON THE DESKTOP (dataset hg38_divhigh_dmghigh: Neanderthal divergence, high damage)
+
+# 1. Get the script, then copy the indexes, reads, truth and binaries from the server into ~/brewery_verify (~8 GB):
+scp -i ~/.ssh/id_ed25519 user@server:/home/gabriel/projects/BreWeRY/manuscript/pipeline/verify_desktop.sh ~/
+bash ~/verify_desktop.sh fetch
+
+# 2. Align with bwa aln -n 0.01 -o 2 -l 16500 + samse and with BreWeRY (6 threads, as in the paper; about 1.5 h),
+#    each under /usr/bin/time -v (written to ~/brewery_verify/time.*.txt), then count with an independent check:
+nohup bash ~/verify_desktop.sh run > ~/brewery_verify/run.log 2>&1 &
+tail -f ~/brewery_verify/run.log
+
+# 3. Results: ~/brewery_verify/results.txt (reads placed correctly / wrongly at MAPQ >= 25, bacterial reads at
+#    MAPQ >= 25, CPU and wall time, peak memory), next to the paper's numbers for this dataset.
+#    More threads: T=16 bash ~/verify_desktop.sh run  (CPU time stays comparable; wall time does not).
