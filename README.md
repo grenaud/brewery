@@ -273,8 +273,8 @@ design is in [docs/DESIGN.md](docs/DESIGN.md).
 BreWeRY builds on `bwa aln`, written by Heng Li and Richard Durbin (Li and Durbin, 2009, Bioinformatics
 25:1754), whose backtracking search it reimplements. Some of the ideas in BreWeRY came from Udo Stenzel (Max
 Planck Institute for Evolutionary Anthropology, Leipzig), for example converting the reads to BAM and trimming
-them while mapping. The code of BreWeRY was written with Claude (Anthropic), an AI coding assistant, under the
-author's direction, and the author verified the results manually.
+them while mapping. While the original idea is from the author, the code of BreWeRY was written with Claude
+(Anthropic) under the author's direction, and the author verified the main results independently.
 
 ## License
 
