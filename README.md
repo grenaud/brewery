@@ -81,6 +81,34 @@ Options:
 - `-DCMAKE_BUILD_TYPE=ASan` builds with AddressSanitizer + LeakSanitizer + UBSan.
 - `-DCMAKE_BUILD_TYPE=UBSan` builds with UBSan only.
 - `Debug` and `RelWithDebInfo` work as usual.
+- `-DBREWERY_STATIC=ON` links `brewery` fully statically (glibc, libstdc++, zlib, bzip2, liblzma), which
+  needs their `.a` archives (`libc6-dev`, `zlib1g-dev`, `libbz2-dev`, `liblzma-dev` on Debian and Ubuntu).
+
+## Static executable
+
+Each [GitHub release](https://github.com/grenaud/brewery/releases) has a static executable for Linux
+x86-64 that needs nothing installed: no compiler, no htslib, no shared libraries. It runs on any x86-64
+CPU with POPCNT (every one since 2008) and any Linux kernel since 3.2. There is no build for macOS, Windows
+or ARM; build from source there.
+
+```sh
+tar xzf brewery-v1.0.0-linux-x86_64.tar.gz
+cd brewery-v1.0.0-linux-x86_64
+chmod +x brewery                     # tar keeps the mode; needed only if the binary was copied without it
+./brewery version
+```
+
+Then use `./brewery` (or copy it to a directory in your `PATH`) wherever the Quick start below says
+`./build/brewery`. `BUILD-INFO.txt` in the archive gives the commit, compiler and flags. The archives are
+built with
+
+```sh
+tools/release/build_static.sh <commit-ish> <outdir> [name]   # e.g. tools/release/build_static.sh HEAD dist v1.0.0
+```
+
+which builds the commit in a scratch worktree (Release, `BREWERY_NATIVE=OFF`, `BREWERY_POPCNT=ON`, no
+tests) and writes `<outdir>/brewery-<name>-linux-x86_64.tar.gz`. It also builds commits older than the
+`BREWERY_STATIC` option, such as the paper binary 16a9bed.
 
 ## Quick start
 

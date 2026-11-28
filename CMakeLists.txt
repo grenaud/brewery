@@ -18,6 +18,7 @@ option(BREWERY_NATIVE "Compile BreWeRY sources with -march=native" OFF)
 option(BREWERY_POPCNT "Compile BreWeRY sources with -mpopcnt (x86-64; every CPU since 2008 has it)" ON)
 option(BREWERY_WERROR "Treat compiler warnings as errors" OFF)
 option(BREWERY_BUILD_TESTS "Build the unit tests and register CTest tests" ON)
+option(BREWERY_STATIC "Link the brewery executable fully statically (portable Linux binary)" OFF)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -44,6 +45,11 @@ set(CMAKE_SHARED_LINKER_FLAGS_UBSAN "${BREWERY_UBSAN_FLAGS}")
 # out of tree with its own configure. Features whose headers are missing on
 # the build host (libcurl, libdeflate) and the plugin/GCS/S3 machinery are off.
 # ---------------------------------------------------------------------------
+# A static build looks for the .a archives of zlib, bzip2 and liblzma, not the .so files
+# find_package returns by default (tools/release/build_static.sh).
+if(BREWERY_STATIC)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES .a)
+endif()
 find_package(ZLIB REQUIRED)
 find_package(BZip2 REQUIRED)
 find_package(LibLZMA REQUIRED)
@@ -158,6 +164,13 @@ target_link_libraries(brewery_core
 add_executable(brewery ${PROJECT_SOURCE_DIR}/src/main.cpp)
 target_link_libraries(brewery PRIVATE brewery_core brewery_warnings)
 set_target_properties(brewery PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+if(BREWERY_STATIC)
+    # Fully static: glibc, libstdc++ and libgcc too. Before glibc 2.34 libpthread is a separate
+    # archive whose weak symbols libstdc++ tests at run time, so the whole archive is linked in
+    # (from 2.34 on it is an empty stub and this is a no-op).
+    target_link_options(brewery PRIVATE -static)
+    target_link_libraries(brewery PRIVATE -Wl,--whole-archive -lpthread -Wl,--no-whole-archive)
+endif()
 install(TARGETS brewery RUNTIME DESTINATION bin)
 
 # ---------------------------------------------------------------------------
@@ -169,4 +182,5 @@ if(BREWERY_BUILD_TESTS)
 endif()
 
 message(STATUS "BreWeRY ${PROJECT_VERSION}: build type ${CMAKE_BUILD_TYPE}, "
-               "native=${BREWERY_NATIVE}, popcnt=${BREWERY_POPCNT}, tests=${BREWERY_BUILD_TESTS}")
+               "native=${BREWERY_NATIVE}, popcnt=${BREWERY_POPCNT}, static=${BREWERY_STATIC}, "
+               "tests=${BREWERY_BUILD_TESTS}")
