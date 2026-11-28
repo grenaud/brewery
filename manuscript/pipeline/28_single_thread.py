@@ -98,7 +98,8 @@ def main():
         o.write("\\begin{table}[H]\\centering\\small\n\\caption{One thread: 500,000 merged reads of each medium-divergence "
                 "GRCh38 dataset aligned with a single thread. CPU time (user and system) of the alignment, relative to "
                 "\\texttt{bwa aln -n 0.01 -o 2 -l 16500} on the same reads; peak resident memory; endogenous reads placed "
-                "correctly and bacterial reads aligned, both with a mapping quality of at least 25.}\\label{tab:singlethread}\n")
+                "correctly and bacterial reads aligned, both with a mapping quality of at least 25. strobealign-HRY was run with its "
+                "release settings (Supplementary Section~\\ref{supp-sec:strobeks}).}\\label{tab:singlethread}\n")
         o.write("\\begin{tabular}{llrrrrr}\n\\toprule\nDamage & Aligner & CPU (s) & Relative & Memory (GB) & Correct & Bacterial \\\\\n\\midrule\n")
         for dm in F.LEVELS:
             for r in [x for x in rows if x["damage"] == dm]:

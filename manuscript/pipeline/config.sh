@@ -64,4 +64,6 @@ declare -A GSEED=([yeast]=11 [human]=12 [sequoia]=13 [dev21]=14 [hg38]=15)
 # bowtie2: Poullet & Orlando (2020) recommend the end-to-end mode with the "sensitive" preset (bowtie2's default)
 BT2_ARGS="--end-to-end --sensitive"
 # strobealign-HRY: the authors' benchmark command (github.com/Itolstoganov/adna_bench, simx/config/config.yaml)
-STROBE_ARGS="--adna --ry-len 8 -M 500 --ssw"
+# 2026-11-26: -k 17 -s 15 added, the best --adna parameters of its authors (I. Tolstoganov, personal communication;
+# their benchmark scans k and s, so its config omits them). Runs with the earlier setting: <method>.default_ks.
+STROBE_ARGS=${STROBE_ARGS:-"--adna --ry-len 8 -M 500 --ssw -k 17 -s 15"}   # override: STROBE_ARGS=... (earlier setting)
