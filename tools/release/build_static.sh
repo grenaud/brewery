@@ -132,7 +132,7 @@ cmake:      -DCMAKE_BUILD_TYPE=Release -DBREWERY_NATIVE=OFF -DBREWERY_POPCNT=ON 
 cxx flags:  $COMPILE_FLAGS
 htslib:     CFLAGS $HTS_CFLAGS
 link:       $LINK_FLAGS
-libraries:  glibc ${GLIBC:-?}, libstdc++ and libgcc of the compiler, zlib, bzip2, liblzma, htslib 1.24, all linked statically
+libraries:  glibc ${GLIBC:-?}, libstdc++ and libgcc of the compiler, zlib, bzip2, liblzma, $("$BIN" version | grep -o 'htslib [0-9.]*' || echo htslib), all linked statically
 binary:     static, x86-64 with POPCNT (stripped); runs on any Linux x86-64 CPU since 2008, no other dependency
 script:     tools/release/build_static.sh
 INFO

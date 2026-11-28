@@ -99,7 +99,8 @@ chmod +x brewery                     # tar keeps the mode; needed only if the bi
 ```
 
 Then use `./brewery` (or copy it to a directory in your `PATH`) wherever the Quick start below says
-`./build/brewery`. `BUILD-INFO.txt` in the archive gives the commit, compiler and flags. The archives are
+`./build/brewery`; the Quick start data are in `tests/data` of the repository
+(`git clone https://github.com/grenaud/brewery`), so run it from the clone. `BUILD-INFO.txt` in the archive gives the commit, compiler and flags. The archives are
 built with
 
 ```sh
