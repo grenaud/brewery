@@ -24,7 +24,7 @@ void print_usage(FILE* out) {
                  "Usage:   brewery <command> [options]\n"
                  "\n"
                  "Commands:\n"
-                 "  index     build the RY index of a reference (not implemented yet)\n"
+                 "  index     build the RY index of a reference\n"
                  "  aln       align reads, writing SAM/BAM in one pass\n"
                  "  version   print the version\n"
                  "\n",

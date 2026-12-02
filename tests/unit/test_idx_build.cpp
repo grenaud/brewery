@@ -10,7 +10,10 @@
 #include <cstring>
 #include <filesystem>
 #include <random>
+#include <thread>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 using namespace brewery;
 using namespace brewery_test;
@@ -274,6 +277,110 @@ TEST_CASE("index.build.gzip_input_and_existing_index") {
     set_log_level(LogLevel::Info);
     check_index(dir.file("gz"), expected_reference(other), rng);
     for (const std::string& name : list_dir(dir)) CHECK(name.find("brewery-tmp") == std::string::npos);
+}
+
+TEST_CASE("index.build.gzip_input_must_be_complete") {
+    // zlib >= 1.3.2 no longer reports the end of a truncated stream through gzerror(); the build
+    // must not depend on it. Every cut inside a gzip file is an error, whatever the zlib.
+    TempDir dir;
+    std::mt19937_64 rng(31);
+    const std::vector<Contig> contigs = random_reference(rng, 5, 3000);
+    const std::vector<Contig> first(contigs.begin(), contigs.begin() + 2), rest(contigs.begin() + 2, contigs.end());
+    write_gzip(dir.file("one.gz"), to_fasta(contigs, 60));
+    const std::string gz = read_file(dir.file("one.gz"));
+    REQUIRE(gz.size() > 64);
+
+    // Concatenated members (what bgzip writes) and bytes after the last member are read.
+    write_gzip(dir.file("a.gz"), to_fasta(first, 60));
+    write_gzip(dir.file("b.gz"), to_fasta(rest, 60));
+    write_file(dir.file("multi.fa.gz"), read_file(dir.file("a.gz")) + read_file(dir.file("b.gz")));
+    set_log_level(LogLevel::Quiet);
+    build_index(dir.file("multi.fa.gz"), dir.file("multi"), {});
+    write_file(dir.file("padded.fa.gz"), gz + std::string(5, '\0'));
+    build_index(dir.file("padded.fa.gz"), dir.file("padded"), {});
+    set_log_level(LogLevel::Info);
+    check_index(dir.file("multi"), expected_reference(contigs), rng);
+    check_index(dir.file("padded"), expected_reference(contigs), rng);
+
+    // A cut anywhere in the file: inside the header, the data, the trailer and between the members.
+    set_log_level(LogLevel::Quiet);
+    const std::string two = read_file(dir.file("a.gz")) + read_file(dir.file("b.gz"));
+    const size_t cuts[] = {1, 3, 9, 12, gz.size() / 3, gz.size() / 2, gz.size() - 8, gz.size() - 4, gz.size() - 1};
+    for (size_t cut : cuts) {
+        write_file(dir.file("cut.fa.gz"), gz.substr(0, cut));
+        CHECK_THROWS_AS(build_index(dir.file("cut.fa.gz"), dir.file("x"), {}), Error);
+    }
+    const size_t boundary = read_file(dir.file("a.gz")).size();
+    for (size_t cut : {boundary + 1, boundary + 12, two.size() - 1}) {
+        write_file(dir.file("cut2.fa.gz"), two.substr(0, cut));
+        CHECK_THROWS_AS(build_index(dir.file("cut2.fa.gz"), dir.file("x"), {}), Error);
+    }
+    // Corrupt data in the middle.
+    std::string bad = gz;
+    bad[gz.size() / 2] = static_cast<char>(bad[gz.size() / 2] ^ 0x55);
+    write_file(dir.file("bad.fa.gz"), bad);
+    CHECK_THROWS_AS(build_index(dir.file("bad.fa.gz"), dir.file("x"), {}), Error);
+
+    // Standard input is checked the same way.
+    const int saved = dup(STDIN_FILENO);
+    REQUIRE(saved >= 0);
+    auto from_stdin = [&](const std::string& path, const std::string& prefix) {
+        const int fd = open(path.c_str(), O_RDONLY);
+        REQUIRE(fd >= 0);
+        dup2(fd, STDIN_FILENO);
+        close(fd);
+        try {
+            build_index("-", prefix, {});
+        } catch (...) {
+            dup2(saved, STDIN_FILENO);
+            throw;
+        }
+        dup2(saved, STDIN_FILENO);
+    };
+    write_file(dir.file("cut_stdin.fa.gz"), gz.substr(0, gz.size() / 2));
+    CHECK_THROWS_AS(from_stdin(dir.file("cut_stdin.fa.gz"), dir.file("y")), Error);
+    CHECK_NOTHROW(from_stdin(dir.file("one.gz"), dir.file("stdin")));
+    write_file(dir.file("plain.fa"), to_fasta(contigs, 60));
+    CHECK_NOTHROW(from_stdin(dir.file("plain.fa"), dir.file("stdin_plain")));
+    close(saved);
+
+    // A named pipe can be read only once, so it is spooled like standard input: nothing may be lost.
+    auto through_fifo = [&](const std::string& content, const std::string& prefix) {
+        const std::string fifo = dir.file("input.fifo");
+        REQUIRE_EQ(mkfifo(fifo.c_str(), 0600), 0);
+        std::thread writer([&] {
+            const int fd = open(fifo.c_str(), O_WRONLY);
+            size_t done = 0;
+            while (fd >= 0 && done < content.size()) {
+                const ssize_t n = write(fd, content.data() + done, content.size() - done);
+                if (n <= 0) break;
+                done += static_cast<size_t>(n);
+            }
+            if (fd >= 0) close(fd);
+        });
+        try {
+            build_index(fifo, prefix, {});
+        } catch (...) {
+            // unblock the writer if the build gave up before opening the pipe
+            const int fd = open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+            if (fd >= 0) close(fd);
+            writer.join();
+            std::remove(fifo.c_str());
+            throw;
+        }
+        writer.join();
+        std::remove(fifo.c_str());
+    };
+    CHECK_NOTHROW(through_fifo(read_file(dir.file("plain.fa")), dir.file("fifo_plain")));
+    CHECK_NOTHROW(through_fifo(gz, dir.file("fifo_gz")));
+    CHECK_THROWS_AS(through_fifo(gz.substr(0, gz.size() / 2), dir.file("fifo_cut")), Error);
+    set_log_level(LogLevel::Info);
+    check_index(dir.file("fifo_plain"), expected_reference(contigs), rng);
+    check_index(dir.file("fifo_gz"), expected_reference(contigs), rng);
+    check_index(dir.file("stdin"), expected_reference(contigs), rng);
+    check_index(dir.file("stdin_plain"), expected_reference(contigs), rng);
+    for (const std::string& name : list_dir(dir)) CHECK(name.find("brewery-tmp") == std::string::npos);
+    CHECK(list_dir(dir).size() > 0);
 }
 
 TEST_CASE("index.build.errors_leave_no_files") {

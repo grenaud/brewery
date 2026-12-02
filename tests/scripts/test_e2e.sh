@@ -30,7 +30,7 @@ aln "$TMP/leehom.sam" "$REF" "$LEEHOM_BAM"
 compare passthrough "$LEEHOM_SAM" "$TMP/leehom.sam" --expect 150 --tags FF,XI,YI
 compare header "$TMP/leehom.sam" --sq "$REF_SQ" --pp leeHom --input "$LEEHOM_SAM"
 grep -q "100 units = 0 single + 50 merged + 50 pairs" "$TMP/stderr" || die "leeHom summary: $(cat "$TMP/stderr")"
-[[ $(awk '!/^@/ && and($2, 512)' "$TMP/leehom.sam" | wc -l) -eq 2 ]] || die "QC-fail flags not preserved"
+[[ $(awk '!/^@/ && int($2 / 512) % 2 == 1' "$TMP/leehom.sam" | wc -l) -eq 2 ]] || die "QC-fail flags not preserved"
 pass "leeHom BAM: 50 merged + 50 pairs, FF tags, QC-fail flag, @PG PP:leeHom"
 
 # 4. BAM output to a file and to stdout; reading it back gives the same records.

@@ -25,6 +25,7 @@
 #include "bntseq.h"
 #include "bwt.h"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -80,6 +81,7 @@ constexpr const char* kOutputExts[] = {".pac", ".ann", ".amb", ".rybwt", ".rysa"
 constexpr const char kHiExt[] = ".ryhi";          // optional (IndexBuildOptions::hi_plane)
 constexpr const char kRyPacExt[] = ".rypac";      // the RY text for the BWT builders
 constexpr const char kBwtgenExt[] = ".rybwtgen";  // bwt_gen's output, read back with bwt_restore_bwt
+constexpr const char kStdinExt[] = ".rystdin";    // standard input, spooled so that it can be checked
 
 void remove_existing(const std::string& path);
 
@@ -94,6 +96,7 @@ public:
         std::remove(tmp(kHiExt).c_str());
         std::remove(tmp(kRyPacExt).c_str());
         std::remove(tmp(kBwtgenExt).c_str());
+        std::remove(tmp(kStdinExt).c_str());
     }
     StagedIndex(const StagedIndex&) = delete;
     StagedIndex& operator=(const StagedIndex&) = delete;
@@ -161,19 +164,128 @@ GzPtr open_fasta(const std::string& path) {
     return GzPtr(fp);
 }
 
-/// FASTA -> <prefix>.pac/.ann/.amb via bwa; returns l_pac. kseq treats a read error as the
-/// end of the file, so a truncated or corrupt gzip stream is detected here afterwards.
+/// Copies `input` ("-" for standard input; otherwise a pipe, FIFO or device that can be read only once) to `path`.
+void spool_input(const std::string& input, const std::string& path) {
+    const int fd = input == "-" ? STDIN_FILENO : open(input.c_str(), O_RDONLY);
+    if (fd < 0) fail("cannot open '%s': %s", input.c_str(), errno_message(errno).c_str());
+    struct FdCloser {
+        int fd;
+        ~FdCloser() { if (fd != STDIN_FILENO) close(fd); }
+    } closer{fd};
+    std::FILE* out = std::fopen(path.c_str(), "wb");
+    if (!out) fail("cannot write '%s': %s", path.c_str(), errno_message(errno).c_str());
+    std::vector<char> buf(1 << 20);
+    for (;;) {
+        const ssize_t n = read(fd, buf.data(), buf.size());
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            const std::string why = errno_message(errno);
+            std::fclose(out);
+            fail("error reading '%s': %s", input.c_str(), why.c_str());
+        }
+        if (std::fwrite(buf.data(), 1, static_cast<size_t>(n), out) != static_cast<size_t>(n)) {
+            const std::string why = errno_message(errno);
+            std::fclose(out);
+            fail("cannot write '%s': %s", path.c_str(), why.c_str());
+        }
+    }
+    if (std::fclose(out) != 0) fail("cannot write '%s': %s", path.c_str(), errno_message(errno).c_str());
+}
+
+/// Why a gzip file cannot be read to its end, or an empty string if it can (or is not gzip).
+/// gzread() is no use for this: since zlib 1.3.2 it forgets the "unexpected end of file" error of
+/// a truncated stream, so gzerror() reports nothing afterwards and the index would be built
+/// from the part before the cut. This inflates the whole file once and requires every member
+/// to end with its trailer (concatenated members, as bgzip writes them, are fine; like zlib,
+/// it ignores what follows the last member unless that starts with a gzip magic byte).
+std::string gzip_problem(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return "";  // gzopen() reports it
+    std::vector<unsigned char> in(1 << 16), out(1 << 16);
+    z_stream zs{};
+    bool in_member = false, done = false;
+    std::string problem;
+    while (!done && problem.empty()) {
+        const size_t n = std::fread(in.data(), 1, in.size(), f);
+        if (n == 0) {
+            if (std::ferror(f)) problem = errno_message(errno);
+            else if (in_member) problem = "unexpected end of file";
+            break;
+        }
+        const unsigned char* p = in.data();
+        size_t left = n;
+        while (left > 0 && !done && problem.empty()) {
+            if (!in_member) {
+                if (p[0] != 0x1f) {  // plain text, or trailing data after the last member
+                    done = true;
+                    break;
+                }
+                zs = z_stream{};
+                if (inflateInit2(&zs, 15 + 16) != Z_OK) {
+                    problem = "cannot initialize zlib";
+                    break;
+                }
+                in_member = true;
+            }
+            zs.next_in = const_cast<unsigned char*>(p);
+            zs.avail_in = static_cast<uInt>(left);
+            int rc;
+            do {
+                zs.next_out = out.data();
+                zs.avail_out = static_cast<uInt>(out.size());
+                rc = inflate(&zs, Z_NO_FLUSH);
+            } while (rc == Z_OK && zs.avail_out == 0);
+            p += left - zs.avail_in;
+            left = zs.avail_in;
+            if (rc == Z_STREAM_END) {
+                inflateEnd(&zs);
+                in_member = false;
+            } else if (rc == Z_OK || rc == Z_BUF_ERROR) {
+                left = 0;  // all of the chunk is consumed; the member goes on in the next one
+            } else if (rc == Z_DATA_ERROR && zs.msg && std::strcmp(zs.msg, "incorrect header check") == 0) {
+                done = true;  // no 1f 8b magic: plain text, or trailing data after the last member (as gzread)
+            } else {
+                problem = zs.msg ? zs.msg : "corrupt gzip data";
+            }
+        }
+    }
+    if (in_member) inflateEnd(&zs);
+    std::fclose(f);
+    return problem;
+}
+
+/// FASTA -> <prefix>.pac/.ann/.amb via bwa; returns l_pac. bwa's reader treats a truncated gzip
+/// stream as the end of the file (or exits on a corrupt one), so the file is checked beforehand
+/// by gzip_problem(). Input that can be read only once (standard input, a pipe, a FIFO) is first
+/// copied to a temporary file for that. Only an I/O error, or a file that changes between the
+/// check and the read, can still reach bwa's own error handling.
 int64_t pack_fasta(const std::string& fasta, const std::string& prefix) {
-    GzPtr fp = open_fasta(fasta);
+    std::string source = fasta;
+    bool spool = fasta == "-";
+    if (!spool) {
+        struct stat st {};
+        if (stat(fasta.c_str(), &st) != 0) fail("cannot open '%s': %s", fasta.c_str(), errno_message(errno).c_str());
+        if (S_ISDIR(st.st_mode)) fail("'%s' is a directory, not a FASTA file", fasta.c_str());
+        spool = !S_ISREG(st.st_mode);  // <(...), /dev/stdin, a FIFO: gzip_problem() would consume it
+    }
+    if (spool) {
+        source = prefix + kStdinExt;
+        spool_input(fasta, source);
+    }
+    const std::string problem = gzip_problem(source);
+    if (!problem.empty()) fail("error reading '%s': %s", fasta.c_str(), problem.c_str());
+    GzPtr fp = open_fasta(source);
     const int64_t l_pac = bns_fasta2bntseq(fp.get(), prefix.c_str(), 1);
     int z_err = Z_OK;
     std::string z_msg = gzerror(fp.get(), &z_err);
     if (z_err != Z_OK && z_err != Z_STREAM_END) {
         if (z_err == Z_ERRNO) z_msg = errno_message(errno);
-        if (z_msg.compare(0, fasta.size() + 2, fasta + ": ") == 0) z_msg.erase(0, fasta.size() + 2);  // zlib prefixes the path
+        if (z_msg.compare(0, source.size() + 2, source + ": ") == 0) z_msg.erase(0, source.size() + 2);  // zlib prefixes the path
         fail("error reading '%s': %s", fasta.c_str(), z_msg.c_str());
     }
     if (l_pac == 0) fail("'%s' contains no sequence (expected FASTA, optionally gzipped)", fasta.c_str());
+    if (source != fasta) std::remove(source.c_str());
     return l_pac;
 }
 

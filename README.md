@@ -97,8 +97,8 @@ CPU with POPCNT (every one since 2008) and any Linux kernel since 3.2. There is 
 or ARM; build from source there.
 
 ```sh
-tar xzf brewery-v1.0.1-linux-x86_64.tar.gz
-cd brewery-v1.0.1-linux-x86_64
+tar xzf brewery-v1.0.2-linux-x86_64.tar.gz
+cd brewery-v1.0.2-linux-x86_64
 chmod +x brewery                     # tar keeps the mode; needed only if the binary was copied without it
 ./brewery version
 ```
@@ -109,7 +109,7 @@ Then use `./brewery` (or copy it to a directory in your `PATH`) wherever the Qui
 built with
 
 ```sh
-tools/release/build_static.sh <commit-ish> <outdir> [name]   # e.g. tools/release/build_static.sh HEAD dist v1.0.1
+tools/release/build_static.sh <commit-ish> <outdir> [name]   # e.g. tools/release/build_static.sh HEAD dist v1.0.2
 ```
 
 which builds the commit in a scratch worktree (Release, `BREWERY_NATIVE=OFF`, `BREWERY_POPCNT=ON`, no
