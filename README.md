@@ -92,8 +92,8 @@ CPU with POPCNT (every one since 2008) and any Linux kernel since 3.2. There is 
 or ARM; build from source there.
 
 ```sh
-tar xzf brewery-v1.0.0-linux-x86_64.tar.gz
-cd brewery-v1.0.0-linux-x86_64
+tar xzf brewery-v1.0.1-linux-x86_64.tar.gz
+cd brewery-v1.0.1-linux-x86_64
 chmod +x brewery                     # tar keeps the mode; needed only if the binary was copied without it
 ./brewery version
 ```
@@ -104,7 +104,7 @@ Then use `./brewery` (or copy it to a directory in your `PATH`) wherever the Qui
 built with
 
 ```sh
-tools/release/build_static.sh <commit-ish> <outdir> [name]   # e.g. tools/release/build_static.sh HEAD dist v1.0.0
+tools/release/build_static.sh <commit-ish> <outdir> [name]   # e.g. tools/release/build_static.sh HEAD dist v1.0.1
 ```
 
 which builds the commit in a scratch worktree (Release, `BREWERY_NATIVE=OFF`, `BREWERY_POPCNT=ON`, no
@@ -297,6 +297,18 @@ Without a mode, BreWeRY uses `--fast` (`-n 0.02 -o 2 -l 16500`) with the estimat
 Developer documentation (layout, module contracts, tests) is in [docs/DEV.md](docs/DEV.md). The algorithm
 design is in [docs/DESIGN.md](docs/DESIGN.md).
 
+## How to cite
+
+If you use BreWeRY in your work, please cite the preprint:
+
+> Renaud G. BreWeRY: fast and accurate ancient DNA mapping using a Burrows-Wheeler encoding of RYmers. *bioRxiv* 2026. [doi:10.64898/2026.11.28.769906](https://doi.org/10.64898/2026.11.28.769906)
+
+BibTeX, as given by doi.org:
+
+```bibtex
+@article{Renaud_2026, title={BreWeRY: fast and accurate ancient DNA mapping using a Burrows-Wheeler encoding of RYmers}, url={http://dx.doi.org/10.64898/2026.11.28.769906}, DOI={10.64898/2026.11.28.769906}, publisher={openRxiv}, author={Renaud, Gabriel}, year={2026}, month=Dec }
+```
+
 ## Acknowledgements
 
 BreWeRY builds on `bwa aln`, written by Heng Li and Richard Durbin (Li and Durbin, 2009, Bioinformatics
@@ -307,5 +319,7 @@ them while mapping. While the original idea is from the author, the code of BreW
 
 ## License
 
-GPLv3. See [LICENSE](LICENSE). The vendored htslib is MIT/BSD licensed (`deps/htslib/LICENSE`); the
-vendored bwa files are GPLv3 / MIT (`deps/bwa/README.md`).
+Copyright Gabriel Renaud. BreWeRY is free software, released under the GNU General Public License, version 3 or
+later (GPL-3.0-or-later). See [LICENSE](LICENSE). The vendored htslib is MIT/BSD licensed
+(`deps/htslib/LICENSE`); the vendored bwa files are GPLv3 / MIT (`deps/bwa/README.md`), so a built binary
+that includes them is distributed under GPLv3.
