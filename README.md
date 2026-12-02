@@ -1,5 +1,10 @@
 # BreWeRY
 
+[![GitHub release](https://img.shields.io/github/v/release/grenaud/brewery)](https://github.com/grenaud/brewery/releases/latest)
+[![License](https://img.shields.io/github/license/grenaud/brewery)](LICENSE)
+[![bioRxiv](https://img.shields.io/badge/bioRxiv-10.64898%2F2026.11.28.769906-blue.svg)](https://doi.org/10.64898/2026.11.28.769906)
+[![How to cite](https://img.shields.io/badge/how%20to-cite-blue.svg)](#how-to-cite)
+
 BreWeRY is a `bwa aln`-style short-read aligner for ancient DNA. Its FM-index is built over the two-letter
 RY alphabet: A,G → R and C,T → Y, which is the low bit of the 2-bit code. Under this alphabet, C→T and G→A
 deamination is invisible to the backward search. Candidate hits are then verified in DNA space against the
