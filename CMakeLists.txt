@@ -80,13 +80,20 @@ else()
     set(HTSLIB_MAKE ${HTSLIB_MAKE} -j${BREWERY_NPROC})
 endif()
 
+# htslib is built with its own generated config.h, so keep the caller's include-path variables out of its compiles.
+# A system htslib directory in C_INCLUDE_PATH, especially with a trailing ':' (which makes '.' a system directory,
+# so gcc drops htslib's -I.), makes <config.h> resolve to the system copy; with libcurl enabled there, the final
+# link fails with an undefined reference to hfile_plugin_init_libcurl. The compiler is therefore run through
+# env -u (the build command itself must stay "$(MAKE) ..." to keep the parent's job server).
+set(HTSLIB_CC "env -u C_INCLUDE_PATH -u CPLUS_INCLUDE_PATH -u CPATH ${CMAKE_C_COMPILER}")
+
 ExternalProject_Add(htslib_build
     SOURCE_DIR        ${HTSLIB_SOURCE_DIR}
     BINARY_DIR        ${HTSLIB_BINARY_DIR}
     CONFIGURE_COMMAND ${HTSLIB_SOURCE_DIR}/configure
                       --disable-libcurl --disable-gcs --disable-s3 --disable-plugins
                       --without-libdeflate --enable-bz2 --enable-lzma
-                      CC=${CMAKE_C_COMPILER} "CFLAGS=-O2 -g -fPIC"
+                      "CC=${HTSLIB_CC}" "CFLAGS=-O2 -g -fPIC"
     BUILD_COMMAND     ${HTSLIB_MAKE} lib-static
     INSTALL_COMMAND   ""
     BUILD_BYPRODUCTS  ${HTSLIB_LIBRARY}
