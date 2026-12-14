@@ -87,14 +87,28 @@ endif()
 # env -u (the build command itself must stay "$(MAKE) ..." to keep the parent's job server).
 set(HTSLIB_CC "env -u C_INCLUDE_PATH -u CPLUS_INCLUDE_PATH -u CPATH ${CMAKE_C_COMPILER}")
 
+# Cross compiling (a toolchain file sets CMAKE_SYSTEM_NAME): htslib's configure must be told the
+# host triplet, or it tries to run a test program built for the target and stops; its Makefile
+# hard-codes AR = ar, so the toolchain's archiver is passed to make.
+set(HTSLIB_CONFIGURE_HOST "")
+if(CMAKE_CROSSCOMPILING)
+    if(CMAKE_C_COMPILER_TARGET)
+        set(HTSLIB_HOST_TRIPLET ${CMAKE_C_COMPILER_TARGET})
+    else()
+        execute_process(COMMAND ${CMAKE_C_COMPILER} -dumpmachine
+                        OUTPUT_VARIABLE HTSLIB_HOST_TRIPLET OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
+    set(HTSLIB_CONFIGURE_HOST --host=${HTSLIB_HOST_TRIPLET})
+endif()
+
 ExternalProject_Add(htslib_build
     SOURCE_DIR        ${HTSLIB_SOURCE_DIR}
     BINARY_DIR        ${HTSLIB_BINARY_DIR}
-    CONFIGURE_COMMAND ${HTSLIB_SOURCE_DIR}/configure
+    CONFIGURE_COMMAND ${HTSLIB_SOURCE_DIR}/configure ${HTSLIB_CONFIGURE_HOST}
                       --disable-libcurl --disable-gcs --disable-s3 --disable-plugins
                       --without-libdeflate --enable-bz2 --enable-lzma
-                      "CC=${HTSLIB_CC}" "CFLAGS=-O2 -g -fPIC"
-    BUILD_COMMAND     ${HTSLIB_MAKE} lib-static
+                      "CC=${HTSLIB_CC}" AR=${CMAKE_AR} RANLIB=${CMAKE_RANLIB} "CFLAGS=-O2 -g -fPIC"
+    BUILD_COMMAND     ${HTSLIB_MAKE} AR=${CMAKE_AR} lib-static
     INSTALL_COMMAND   ""
     BUILD_BYPRODUCTS  ${HTSLIB_LIBRARY}
     LOG_CONFIGURE     ON
@@ -127,6 +141,10 @@ add_library(bwa STATIC
     ${BWA_SOURCE_DIR}/utils.c
     ${BWA_SOURCE_DIR}/malloc_wrap.c)
 target_include_directories(bwa INTERFACE ${BWA_SOURCE_DIR})
+# ksw.c includes <emmintrin.h> (SSE2). On AArch64 a NEON shim of the intrinsics it uses stands in.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    target_include_directories(bwa BEFORE PRIVATE ${PROJECT_SOURCE_DIR}/deps/compat/neon)
+endif()
 target_compile_definitions(bwa PRIVATE USE_MALLOC_WRAPPERS)
 target_compile_options(bwa PRIVATE -w -UNDEBUG)
 target_link_libraries(bwa PUBLIC ZLIB::ZLIB m)
