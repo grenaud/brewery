@@ -191,6 +191,13 @@ leeHom --ancientdna -u -o /dev/stdout raw.bam \
 
 Drop `samtools sort` and write `-f aligned.bam --ubam` (or `> aligned.bam`) to keep the input order.
 
+**Threads.** BreWeRY uses all cores by default (`-t 0`); leeHom uses one thread unless given `-t`. How many
+it needs depends on the reference. Against a human genome one is enough, with no core reserved for it: on 1M
+simulated 2x75 bp pairs against T2T-CHM13 (BreWeRY 1.0.2, default mode, 20 cores), leeHom alone took 5.3 s,
+BreWeRY alone 46 s, and the pipe 49 s with either `-t 1` or `-t 2` for leeHom. Against a small reference
+such as mtDNA, leeHom is the slower step, so give it `-t 4`: on 1M simulated pairs against rCRS the pipe
+took 5.9 s with `-t 1` and 2.3 s with `-t 4`, and little less with more.
+
 ## Usage
 
 ```sh
