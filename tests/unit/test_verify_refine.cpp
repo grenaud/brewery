@@ -207,6 +207,63 @@ TEST_CASE("align.refine.ksw_global_matches_bwa") {
     CHECK(n_gapped > 1000);
 }
 
+TEST_CASE("align.refine.ksw_global_band_edge") {
+    // Lengths that differ by exactly w (the last cell is the band's corner) still match bwa,
+    // CIGAR included. Lengths that differ by more than w put the last cell outside the band and
+    // bwa's score is MINUS_INF; its traceback then starts outside the band (target longer) or
+    // stops short of the query's end (query longer), so only its score-only path is run here.
+    // ksw_global returns that score with an empty CIGAR; with the target longer it threw
+    // "traceback left the band" (the mate rescue's band is a fixed 50).
+    std::mt19937 rng(50);
+    int n_edge = 0, n_outside = 0, n_target_longer = 0;
+    for (int iter = 0; iter < 4000; ++iter) {
+        const int w = 1 + static_cast<int>(rng() % 60);
+        const int qlen = 1 + static_cast<int>(rng() % 160);
+        const int diff = rng() % 4 == 0 ? w : w + 1 + static_cast<int>(rng() % 40);  // |tlen - qlen|
+        const bool target_longer = rng() & 1;
+        if (!target_longer && qlen - diff < 1) continue;
+        const int tlen = target_longer ? qlen + diff : qlen - diff;
+        std::vector<uint8_t> target(static_cast<size_t>(tlen)), query(static_cast<size_t>(qlen));
+        for (auto& c : target) c = static_cast<uint8_t>(rng() % 4);
+        for (int j = 0; j < qlen; ++j)  // mostly the target (shifted), some random bases and Ns
+            query[static_cast<size_t>(j)] = rng() % 4 && j < tlen ? target[static_cast<size_t>(j)] : static_cast<uint8_t>(rng() % 5);
+        int8_t mat[25];
+        for (int i = 0, k = 0; i < 5; ++i)
+            for (int j = 0; j < 5; ++j, ++k) mat[k] = static_cast<int8_t>(i == 4 || j == 4 ? -1 : i == j ? 1 : -3);
+
+        const int s_ref = ksw_global2_ref(qlen, query.data(), tlen, target.data(), 5, mat, 5, 1, 5, 1, w, nullptr, nullptr);
+        std::vector<uint32_t> c{bam_cigar_gen(1, BAM_CMATCH)};  // must be cleared
+        int s = 0;
+        try {
+            s = ksw_global(qlen, query.data(), tlen, target.data(), 5, mat, 5, 1, 5, 1, w, &c);
+        } catch (const std::exception& e) {
+            brewery_test::record_failure(__FILE__, __LINE__, std::string("ksw_global threw: ") + e.what());
+            continue;
+        }
+        CHECK_EQ(s, s_ref);
+        CHECK_EQ(ksw_global(qlen, query.data(), tlen, target.data(), 5, mat, 5, 1, 5, 1, w, nullptr), s_ref);
+        if (diff > w) {
+            CHECK_EQ(s, -0x40000000);
+            CHECK(c.empty());
+            ++n_outside;
+            n_target_longer += target_longer;
+        } else {
+            int n_ref = 0;
+            uint32_t* c_ref = nullptr;
+            ksw_global2_ref(qlen, query.data(), tlen, target.data(), 5, mat, 5, 1, 5, 1, w, &n_ref, &c_ref);
+            const std::vector<uint32_t> expected(c_ref, c_ref + n_ref);
+            free(c_ref);
+            CHECK(c == expected);
+            CHECK_EQ(static_cast<int64_t>(bam_cigar2qlen(static_cast<int>(c.size()), c.data())), static_cast<int64_t>(qlen));
+            CHECK_EQ(static_cast<int64_t>(bam_cigar2rlen(static_cast<int>(c.size()), c.data())), static_cast<int64_t>(tlen));
+            ++n_edge;
+        }
+    }
+    CHECK(n_edge > 500);
+    CHECK(n_outside > 1500);
+    CHECK(n_target_longer > 1000);
+}
+
 TEST_CASE("align.refine.fixups_like_bwa") {
     const std::string ref = "ACGTTGCATGTCAGTCCGATACGGT";
     // Interior gaps stay; homopolymer indels go to the run's first base.

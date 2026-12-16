@@ -33,6 +33,18 @@ int ksw_global(int qlen, const uint8_t* query, int tlen, const uint8_t* target, 
     struct EH {
         int32_t h, e;
     };
+    // No path through the band reaches the last cell (tlen-1, qlen-1) when the lengths differ by
+    // more than w. bwa's DP then leaves eh[qlen].h at MINUS_INF, the score it returns, but its
+    // traceback starts outside the band (tlen > qlen + w) and reads other rows' memory, or
+    // stops short of the query's end (qlen > tlen + w). Return bwa's score and no CIGAR; the
+    // mate rescue then rejects the hit (global score != local score), as bwa_sw_core does. It
+    // happens there because that band is a fixed 50: a mate of more than about 113 bp that
+    // spans a deletion of more than 50 bp aligns locally over a target longer than the read by
+    // more than the band. (qlen 0 has no last cell; bwa scores it as the leading deletion.)
+    if (qlen > 0 && (tlen - qlen > w || qlen - tlen > w)) {
+        if (cigar) cigar->clear();
+        return kMinusInf;
+    }
     const int oe_del = o_del + e_del, oe_ins = o_ins + e_ins;
     const int n_col = qlen < 2 * w + 1 ? qlen : 2 * w + 1;  // columns of the backtrack matrix
     const auto at = [n_col](int i, int k) { return static_cast<size_t>(i) * static_cast<size_t>(n_col) + static_cast<size_t>(k); };

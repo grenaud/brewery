@@ -856,6 +856,76 @@ TEST_CASE("align.pairing.damage_aware_rescue_matrix") {
     CHECK_EQ(b.cigar.size(), size_t{1});
 }
 
+TEST_CASE("align.pairing.rescue_of_a_mate_spanning_a_long_deletion") {
+    // A 151 bp mate spanning a deletion of L bp: its best local alignment keeps both halves
+    // whenever L < min(halves) - 5 (gap 5 + L, match 1), so for L > 50 its reference span is
+    // longer than the read by more than the global re-alignment's fixed band of 50. bwa's
+    // ksw_global then scores MINUS_INF (its traceback leaves the band) and bwa_sw_core rejects
+    // the hit; brewery threw "ksw_global: traceback left the band" and aborted the run. Every
+    // decision and every rescued CIGAR must be bwa_sw_core's; up to L = 50 the hit is rescued
+    // with the deletion.
+    std::mt19937 rng(545);
+    int n_long = 0, n_short = 0;
+    for (const auto& mat : {rescue_score_matrix(), rescue_score_matrix(1)}) {
+        for (int del = 30; del <= 80; ++del) {
+            for (int rep = 0; rep < 6; ++rep) {
+                const int len = 151, reglen = 1500, split = 65 + static_cast<int>(rng() % 22);
+                const int at = 200 + static_cast<int>(rng() % 800);
+                std::vector<uint8_t> window(static_cast<size_t>(reglen)), read;
+                for (uint8_t& b : window) b = static_cast<uint8_t>(rng() & 3);
+                for (int i = 0; i < split; ++i) read.push_back(window[static_cast<size_t>(at + i)]);
+                for (int i = split; i < len; ++i) read.push_back(window[static_cast<size_t>(at + del + i)]);
+
+                // bwa_sw_core's decision, from bwa's own ksw_align and score-only ksw_global
+                const kswr_t r = ksw_align(len, read.data(), reglen, window.data(), 5, mat.data(), 5, 1,
+                                           KSW_XSUBO | KSW_XSTART | KSW_XBYTE, nullptr);
+                REQUIRE(r.qb >= 0);
+                REQUIRE(r.tb >= 0);
+                const int span_excess = (r.te - r.tb) - (r.qe - r.qb);
+                const int gscore = ksw_global(r.qe - r.qb + 1, read.data() + r.qb, r.te - r.tb + 1, window.data() + r.tb, 5,
+                                              mat.data(), 5, 1, 50, nullptr, nullptr);
+                const bool bwa_ok = r.score >= 20 && r.score2 != r.score && gscore == r.score;
+
+                SwAln a;
+                bool ours = false;
+                try {
+                    ours = sw_align_mate(read.data(), len, window.data(), reglen, mat, a);
+                } catch (const std::exception& e) {
+                    brewery_test::record_failure(__FILE__, __LINE__, std::string("sw_align_mate threw: ") + e.what());
+                    continue;
+                }
+                CHECK_EQ(ours, bwa_ok);
+                if (ours && span_excess <= 50) {  // bwa's traceback stays in the band: its CIGAR is safe to ask for
+                    int n_c = 0;
+                    uint32_t* c = nullptr;
+                    ksw_global(r.qe - r.qb + 1, read.data() + r.qb, r.te - r.tb + 1, window.data() + r.tb, 5, mat.data(), 5,
+                               1, 50, &n_c, &c);
+                    std::vector<uint32_t> expected(c, c + n_c);
+                    free(c);
+                    if (r.qb > 0) expected.insert(expected.begin(), bam_cigar_gen(static_cast<uint32_t>(r.qb), BAM_CSOFT_CLIP));
+                    if (r.qe + 1 < len) expected.push_back(bam_cigar_gen(static_cast<uint32_t>(len - r.qe - 1), BAM_CSOFT_CLIP));
+                    CHECK(a.cigar == expected);
+                }
+                if (span_excess > 50) {  // the case that threw
+                    ++n_long;
+                    CHECK(!bwa_ok);
+                    CHECK(!ours);
+                } else if (del <= 50) {
+                    ++n_short;
+                    CHECK(bwa_ok);
+                    REQUIRE(ours);
+                    CHECK_EQ(a.fpos, static_cast<uint64_t>(at));
+                    CHECK_EQ(a.n_gapo, 1);
+                    CHECK_EQ(a.n_gape, del - 1);
+                    CHECK_EQ(static_cast<int64_t>(bam_cigar2rlen(static_cast<int>(a.cigar.size()), a.cigar.data())), static_cast<int64_t>(len + del));
+                }
+            }
+        }
+    }
+    CHECK(n_long > 100);
+    CHECK(n_short > 200);
+}
+
 TEST_CASE("align.pairing.rescue_at_the_first_base") {
     // bwa takes an unmapped end to be at position 0 and so refuses a rescue there; BreWeRY's
     // default mode does not.

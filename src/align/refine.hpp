@@ -17,7 +17,9 @@ namespace brewery {
 /// target[0, tlen), codes < m, `mat` an m x m score matrix indexed [target][query], gap of
 /// length g costing o + g*e. Returns the score; `cigar` (BAM-encoded M/I/D, may be null)
 /// receives the traceback, which prefers M over D over I from the end, so equivalent gaps
-/// land leftmost.
+/// land leftmost. When qlen > 0 and |tlen - qlen| > w the band does not reach the last cell:
+/// the score is bwa's MINUS_INF (-0x40000000) and `cigar` is left empty (bwa's traceback leaves
+/// the band there, or stops short of the query's end).
 int ksw_global(int qlen, const uint8_t* query, int tlen, const uint8_t* target, int m, const int8_t* mat, int o_del,
                int e_del, int o_ins, int e_ins, int w, std::vector<uint32_t>* cigar);
 
