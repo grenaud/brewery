@@ -1,7 +1,10 @@
 # BreWeRY
 
 [![GitHub release](https://img.shields.io/github/v/release/grenaud/brewery)](https://github.com/grenaud/brewery/releases/latest)
+[![install with bioconda](https://img.shields.io/conda/vn/bioconda/brewery.svg?label=bioconda&color=brightgreen)](https://bioconda.github.io/recipes/brewery/README.html)
+[![Bioconda downloads](https://img.shields.io/conda/dn/bioconda/brewery.svg?label=bioconda%20downloads)](https://anaconda.org/bioconda/brewery)
 [![Ubuntu PPA](https://img.shields.io/badge/Ubuntu%20PPA-grenaud%2Fbrewery-E95420.svg?logo=ubuntu&logoColor=white)](https://launchpad.net/~grenaud/+archive/ubuntu/brewery)
+[![nf-core module](https://img.shields.io/badge/nf--core-module-24B064.svg)](https://nf-co.re/modules/brewery_aln)
 [![License](https://img.shields.io/github/license/grenaud/brewery)](LICENSE)
 [![bioRxiv](https://img.shields.io/badge/bioRxiv-10.64898%2F2026.11.28.769906-blue.svg)](https://doi.org/10.64898/2026.11.28.769906)
 [![How to cite](https://img.shields.io/badge/how%20to-cite-blue.svg)](#how-to-cite)
@@ -60,6 +63,12 @@ ends towards a floor (docs/CALIBRATION.md §7). Since 2026-11-14 its parameters 
 input by default (`--damage auto`); `--damage 0.3` gives the fixed default model used before. Open issues: BreWeRY still maps more decoy reads than bwa
 (hg38: 9,435 bacterial/random reads at MAPQ ≥ 25 against bwa's 3,699; chr1: 913 against 388), and mtDNA reads
 across the origin stay unmapped. Details: [docs/STATUS.md](docs/STATUS.md).
+
+## Install with Bioconda
+
+With [Bioconda](https://bioconda.github.io/) set up:
+
+    conda install -c bioconda brewery
 
 ## Install on Ubuntu
 
